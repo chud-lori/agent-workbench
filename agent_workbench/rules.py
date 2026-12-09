@@ -75,6 +75,14 @@ RULES_SCHEMA = """
         )
 """
 
+# High-water mark so a deleted rule's id is never reissued and a "rule#48" citation cannot rebind.
+RULE_SEQ_SCHEMA = """
+        create table if not exists rule_seq(
+            id integer primary key check (id = 1),
+            next_id integer not null
+        )
+"""
+
 
 def _ensure_tables(conn: sqlite3.Connection) -> None:
     """Create the rule tables and index any rule stored before they existed."""
@@ -83,13 +91,27 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
     conn.execute(SCOPE_INDEX)
     conn.execute(TRIGGER_SCHEMA)
     conn.execute(TRIGGER_INDEX)
+    conn.execute(RULE_SEQ_SCHEMA)
+    # Seeded before any delete can run, so forgetting the highest rule first cannot lower the mark.
+    seeded = conn.execute(
+        "insert or ignore into rule_seq(id, next_id) select 1, coalesce(max(id), 0) + 1 from rules"
+    ).rowcount
     unindexed = conn.execute(
         "select id, scope, trigger from rules where id not in (select rule_id from rule_scope)"
     ).fetchall()
     for row in unindexed:
         _reindex(conn, row[0], row[1], row[2])
-    if unindexed:
+    if unindexed or seeded:
         conn.commit()
+
+
+def _next_rule_id(conn: sqlite3.Connection) -> int:
+    next_id = conn.execute("select next_id from rule_seq where id=1").fetchone()[0]
+    highest = conn.execute("select coalesce(max(id), 0) from rules").fetchone()[0]
+    # An older checkout writing the same brain can insert above the mark.
+    next_id = max(next_id, highest + 1)
+    conn.execute("update rule_seq set next_id=? where id=1", (next_id + 1,))
+    return next_id
 
 
 def _unindex(conn: sqlite3.Connection, rule_id: int) -> None:
@@ -194,15 +216,16 @@ def remember_rule(
                 "scope": scope_text,
                 "note": "a rule this close already governed this scope, so it was sharpened rather than duplicated",
             }
-        cursor = conn.execute(
-            "insert into rules(statement, why, example, scope, trigger, source, created_at, updated_at) "
-            "values (?, ?, ?, ?, ?, ?, ?, ?)",
-            (statement, why, example, scope_text, trigger_text, source, now, now),
+        rule_id = _next_rule_id(conn)
+        conn.execute(
+            "insert into rules(id, statement, why, example, scope, trigger, source, created_at, updated_at) "
+            "values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (rule_id, statement, why, example, scope_text, trigger_text, source, now, now),
         )
-        _reindex(conn, cursor.lastrowid, scope_text, trigger_text)
+        _reindex(conn, rule_id, scope_text, trigger_text)
         conn.commit()
         result: dict[str, Any] = {
-            "id": cursor.lastrowid,
+            "id": rule_id,
             "stored": True,
             "amended": False,
             "scope": scope_text,

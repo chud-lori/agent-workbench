@@ -45,7 +45,7 @@ New machine? See **Harness setup** below to register the MCP and install the sta
 | `brain_amend` | correct/extend an existing note in place (append a dated addendum or replace) |
 | `brain_rule_remember` / `brain_rules_in_force` | contextual **rules** — how to behave in a context, learned from a correction. Retrieved by scope match, never text similarity |
 | `brain_rule_feedback` / `brain_context` | record that a surfaced rule failed or retire it; view one context's rules plus health flags (never surfaced, keeps being corrected) |
-| `brain_rule_forget` | delete a rule by id. Rule ids and note ids are separate sequences, so `brain_forget` deletes notes only and names the note it removed |
+| `brain_rule_forget` | delete a rule by id. Rule ids and note ids are separate sequences, so `brain_forget` deletes notes only and names the note it removed. Rule ids are never reissued (`rule_seq`, like `note_seq`) |
 | recall telemetry | every `brain_recall` hit increments that note's `recall_count` and stamps `last_recalled_at`. A rehearsed note then outranks an equally-matching note nobody has opened. Counters appear in recall output only once non-zero, and never reorder a date-ordered listing |
 | note ids | monotonic and never reissued. SQLite frees the rowid of the highest row on delete, and a note id is a reference — cited by hand as `brain#42` and by every side table — so a reused id rebinds those silently. `brain.NOTE_KEYED_TABLES` lists every table `forget()` must clear, and a test fails if a table keys on `note_id` without being listed |
 | `brain_promote` | append a proven note to a shared, git-versioned markdown reference (team playbook); stamps the note so it promotes once |

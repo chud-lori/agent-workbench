@@ -347,5 +347,31 @@ class ContextualRuleTests(unittest.TestCase):
             held = rules.rules_in_force(context=["repo:demo"], config=config)["rules"]
             self.assertEqual([held_rule["id"] for held_rule in held], [other_rule["id"]])
 
+    def test_a_forgotten_rule_id_is_never_reissued(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            first = rules.remember_rule("first", scope=["repo:a"], config=config)
+            second = rules.remember_rule("second", scope=["repo:b"], config=config)
+            self.assertEqual((first["id"], second["id"]), (1, 2))
+            rules.forget_rule(second["id"], config=config)
+            third = rules.remember_rule("third", scope=["repo:c"], config=config)
+            self.assertEqual(third["id"], 3)
+
+    def test_an_existing_brain_seeds_the_rule_sequence_before_any_delete(self) -> None:
+        from agent_workbench import brain
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            rules.remember_rule("first", scope=["repo:a"], config=config)
+            rules.remember_rule("second", scope=["repo:b"], config=config)
+            conn = brain._connect(config)
+            try:
+                conn.execute("drop table rule_seq")
+                conn.commit()
+            finally:
+                conn.close()
+            rules.forget_rule(2, config=config)
+            self.assertEqual(rules.remember_rule("third", scope=["repo:c"], config=config)["id"], 3)
+
 if __name__ == "__main__":
     unittest.main()
