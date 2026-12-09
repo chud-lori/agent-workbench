@@ -92,9 +92,13 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
         conn.commit()
 
 
-def _reindex(conn: sqlite3.Connection, rule_id: int, scope_text: str, trigger_text: str | None) -> None:
+def _unindex(conn: sqlite3.Connection, rule_id: int) -> None:
     conn.execute("delete from rule_scope where rule_id=?", (rule_id,))
     conn.execute("delete from rule_trigger where rule_id=?", (rule_id,))
+
+
+def _reindex(conn: sqlite3.Connection, rule_id: int, scope_text: str, trigger_text: str | None) -> None:
+    _unindex(conn, rule_id)
     keys = [_GLOBAL_KEY] if scope_text == GLOBAL_SCOPE else scope_text.split()
     conn.executemany(
         "insert or ignore into rule_scope(rule_id, key) values (?, ?)",
@@ -292,8 +296,7 @@ def rule_feedback(rule_id: int, outcome: str, config: WorkbenchConfig | None = N
         if outcome == "retire":
             cursor = conn.execute("update rules set retired_at=? where id=? and retired_at is null", (now, rule_id))
             if cursor.rowcount:
-                conn.execute("delete from rule_scope where rule_id=?", (rule_id,))
-                conn.execute("delete from rule_trigger where rule_id=?", (rule_id,))
+                _unindex(conn, rule_id)
         else:
             cursor = conn.execute(
                 "update rules set corrected_count = corrected_count + 1, last_corrected_at=? where id=?",
@@ -301,6 +304,29 @@ def rule_feedback(rule_id: int, outcome: str, config: WorkbenchConfig | None = N
             )
         conn.commit()
         return {"id": rule_id, "recorded": cursor.rowcount > 0, "outcome": outcome}
+    finally:
+        conn.close()
+
+
+def forget_rule(rule_id: int, config: WorkbenchConfig | None = None) -> dict[str, Any]:
+    """Delete a rule and its index rows, naming the rule so a wrong id shows."""
+    config = config or default_config()
+    if not config.brain_path.exists():
+        return {"id": rule_id, "matched": False, "warning": "no rules stored yet"}
+    conn = _connect(config)
+    try:
+        _ensure_tables(conn)
+        row = conn.execute("select statement, scope from rules where id=?", (rule_id,)).fetchone()
+        if row is None:
+            return {
+                "id": rule_id,
+                "matched": False,
+                "warning": f"no rule with id {rule_id}; note ids are separate, delete a note with brain_forget",
+            }
+        conn.execute("delete from rules where id=?", (rule_id,))
+        _unindex(conn, rule_id)
+        conn.commit()
+        return {"id": rule_id, "matched": True, "statement": row[0], "scope": row[1]}
     finally:
         conn.close()
 

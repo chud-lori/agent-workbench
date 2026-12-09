@@ -384,10 +384,20 @@ def forget(note_id: int, config: WorkbenchConfig | None = None) -> dict[str, Any
         return {"id": note_id, "deleted": False, "warning": "brain is empty"}
     conn = _connect(config)
     try:
+        row = conn.execute("select kind, project, content from notes where rowid=?", (note_id,)).fetchone()
+        if row is None:
+            return {
+                "id": note_id,
+                "deleted": False,
+                "warning": f"no note with id {note_id}; rule ids are separate, delete a rule with brain_rule_forget",
+            }
         cursor = conn.execute("delete from notes where rowid=?", (note_id,))
         _purge_note(conn, note_id)
         conn.commit()
-        return {"id": note_id, "deleted": cursor.rowcount > 0}
+        # Rule and note ids overlap, so name what went for the caller to catch a wrong id.
+        lines = row[2].strip().splitlines()
+        title = lines[0].strip()[:80] if lines else ""
+        return {"id": note_id, "deleted": cursor.rowcount > 0, "kind": row[0], "project": row[1], "title": title}
     finally:
         conn.close()
 

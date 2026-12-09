@@ -11,7 +11,7 @@ from .config import default_config
 from .graph import stats as graph_stats
 from .knowledge import brief_task, find_service_context, search_knowledge
 from .repo_state import repo_state
-from .rules import context_view, remember_rule, rule_feedback, rules_in_force
+from .rules import context_view, forget_rule, remember_rule, rule_feedback, rules_in_force
 from .scanners import doctor_report, mcp_health
 from .util import dump_json
 from .work_sources import work_sources_status
@@ -130,6 +130,15 @@ TOOLS: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
         },
     },
+    "brain_rule_forget": {
+        "description": "Delete a RULE by id (ids come from brain_rules_in_force or brain_context), with its scope and trigger index rows. Rule ids and note ids are separate sequences; brain_forget deletes notes. Returns matched plus the deleted rule's statement and scope.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "integer"}},
+            "required": ["id"],
+            "additionalProperties": False,
+        },
+    },
     "brain_context": {
         "description": "Everything known about behaving in one context: its rules most-specific-first, plus health flags — rules never surfaced there (likely mis-scoped) and rules corrected more than once after being shown (likely wrong).",
         "inputSchema": {
@@ -178,7 +187,7 @@ TOOLS: dict[str, dict[str, Any]] = {
         },
     },
     "brain_forget": {
-        "description": "Delete a brain note by id (ids come from brain_recall).",
+        "description": "Delete a brain NOTE by id (ids come from brain_recall). Not for rules: rule ids are a separate sequence, so use brain_rule_forget. Returns the deleted note's kind, project and title so a wrong id shows.",
         "inputSchema": {
             "type": "object",
             "properties": {"id": {"type": "integer"}},
@@ -347,6 +356,7 @@ def serve() -> int:
             default_config(),
         ),
         "brain_rule_feedback": lambda args: rule_feedback(args.get("id", 0), args.get("outcome", ""), default_config()),
+        "brain_rule_forget": lambda args: forget_rule(args.get("id", 0), default_config()),
         "brain_context": lambda args: context_view(args.get("key", ""), default_config()),
         "brain_amend": lambda args: amend(
             args.get("id", 0),
