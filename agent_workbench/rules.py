@@ -75,6 +75,14 @@ RULES_SCHEMA = """
         )
 """
 
+# High-water mark so a deleted rule's id is never reissued and a "rule#48" citation cannot rebind.
+RULE_SEQ_SCHEMA = """
+        create table if not exists rule_seq(
+            id integer primary key check (id = 1),
+            next_id integer not null
+        )
+"""
+
 
 def _ensure_tables(conn: sqlite3.Connection) -> None:
     """Create the rule tables and index any rule stored before they existed."""
@@ -83,18 +91,36 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
     conn.execute(SCOPE_INDEX)
     conn.execute(TRIGGER_SCHEMA)
     conn.execute(TRIGGER_INDEX)
+    conn.execute(RULE_SEQ_SCHEMA)
+    # Seeded before any delete can run, so forgetting the highest rule first cannot lower the mark.
+    seeded = conn.execute(
+        "insert or ignore into rule_seq(id, next_id) select 1, coalesce(max(id), 0) + 1 from rules"
+    ).rowcount
     unindexed = conn.execute(
         "select id, scope, trigger from rules where id not in (select rule_id from rule_scope)"
     ).fetchall()
     for row in unindexed:
         _reindex(conn, row[0], row[1], row[2])
-    if unindexed:
+    if unindexed or seeded:
         conn.commit()
 
 
-def _reindex(conn: sqlite3.Connection, rule_id: int, scope_text: str, trigger_text: str | None) -> None:
+def _next_rule_id(conn: sqlite3.Connection) -> int:
+    next_id = conn.execute("select next_id from rule_seq where id=1").fetchone()[0]
+    highest = conn.execute("select coalesce(max(id), 0) from rules").fetchone()[0]
+    # An older checkout writing the same brain can insert above the mark.
+    next_id = max(next_id, highest + 1)
+    conn.execute("update rule_seq set next_id=? where id=1", (next_id + 1,))
+    return next_id
+
+
+def _unindex(conn: sqlite3.Connection, rule_id: int) -> None:
     conn.execute("delete from rule_scope where rule_id=?", (rule_id,))
     conn.execute("delete from rule_trigger where rule_id=?", (rule_id,))
+
+
+def _reindex(conn: sqlite3.Connection, rule_id: int, scope_text: str, trigger_text: str | None) -> None:
+    _unindex(conn, rule_id)
     keys = [_GLOBAL_KEY] if scope_text == GLOBAL_SCOPE else scope_text.split()
     conn.executemany(
         "insert or ignore into rule_scope(rule_id, key) values (?, ?)",
@@ -190,15 +216,16 @@ def remember_rule(
                 "scope": scope_text,
                 "note": "a rule this close already governed this scope, so it was sharpened rather than duplicated",
             }
-        cursor = conn.execute(
-            "insert into rules(statement, why, example, scope, trigger, source, created_at, updated_at) "
-            "values (?, ?, ?, ?, ?, ?, ?, ?)",
-            (statement, why, example, scope_text, trigger_text, source, now, now),
+        rule_id = _next_rule_id(conn)
+        conn.execute(
+            "insert into rules(id, statement, why, example, scope, trigger, source, created_at, updated_at) "
+            "values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (rule_id, statement, why, example, scope_text, trigger_text, source, now, now),
         )
-        _reindex(conn, cursor.lastrowid, scope_text, trigger_text)
+        _reindex(conn, rule_id, scope_text, trigger_text)
         conn.commit()
         result: dict[str, Any] = {
-            "id": cursor.lastrowid,
+            "id": rule_id,
             "stored": True,
             "amended": False,
             "scope": scope_text,
@@ -292,8 +319,7 @@ def rule_feedback(rule_id: int, outcome: str, config: WorkbenchConfig | None = N
         if outcome == "retire":
             cursor = conn.execute("update rules set retired_at=? where id=? and retired_at is null", (now, rule_id))
             if cursor.rowcount:
-                conn.execute("delete from rule_scope where rule_id=?", (rule_id,))
-                conn.execute("delete from rule_trigger where rule_id=?", (rule_id,))
+                _unindex(conn, rule_id)
         else:
             cursor = conn.execute(
                 "update rules set corrected_count = corrected_count + 1, last_corrected_at=? where id=?",
@@ -301,6 +327,29 @@ def rule_feedback(rule_id: int, outcome: str, config: WorkbenchConfig | None = N
             )
         conn.commit()
         return {"id": rule_id, "recorded": cursor.rowcount > 0, "outcome": outcome}
+    finally:
+        conn.close()
+
+
+def forget_rule(rule_id: int, config: WorkbenchConfig | None = None) -> dict[str, Any]:
+    """Delete a rule and its index rows, naming the rule so a wrong id shows."""
+    config = config or default_config()
+    if not config.brain_path.exists():
+        return {"id": rule_id, "matched": False, "warning": "no rules stored yet"}
+    conn = _connect(config)
+    try:
+        _ensure_tables(conn)
+        row = conn.execute("select statement, scope from rules where id=?", (rule_id,)).fetchone()
+        if row is None:
+            return {
+                "id": rule_id,
+                "matched": False,
+                "warning": f"no rule with id {rule_id}; note ids are separate, delete a note with brain_forget",
+            }
+        conn.execute("delete from rules where id=?", (rule_id,))
+        _unindex(conn, rule_id)
+        conn.commit()
+        return {"id": rule_id, "matched": True, "statement": row[0], "scope": row[1]}
     finally:
         conn.close()
 

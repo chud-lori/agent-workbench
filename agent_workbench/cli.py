@@ -13,7 +13,7 @@ from .ledger import claim_path, register_session
 from .mcp_server import serve
 from .prompt_recall import pop_spawn_prompt, prompt_hits, stash_spawn_prompt
 from .repo_state import repo_state
-from .rules import context_view, remember_rule, rule_feedback, rules_in_force
+from .rules import context_view, forget_rule, remember_rule, rule_feedback, rules_in_force
 from .scanners import doctor_report, format_report, mcp_health, report_json
 from .util import dump_json
 from .work_sources import work_sources_status
@@ -120,6 +120,9 @@ def main(argv: list[str] | None = None) -> int:
     rule_feedback_cmd.add_argument("id", type=int)
     rule_feedback_cmd.add_argument("outcome", choices=["corrected", "retire"])
 
+    rule_forget_cmd = sub.add_parser("rule-forget", help="Delete a rule by id (rule ids are separate from note ids)")
+    rule_forget_cmd.add_argument("id", type=int)
+
     rule_context_cmd = sub.add_parser("rule-context", help="Rules and health flags for one context key")
     rule_context_cmd.add_argument("key")
 
@@ -156,7 +159,7 @@ def main(argv: list[str] | None = None) -> int:
     activity_cmd.add_argument("--root", action="append", dest="roots", default=None, help="Override scanned dirs (repeatable)")
     activity_cmd.add_argument("--json", action="store_true")
 
-    forget_cmd = sub.add_parser("forget", help="Delete a brain note by id")
+    forget_cmd = sub.add_parser("forget", help="Delete a brain note by id (not a rule; see rule-forget)")
     forget_cmd.add_argument("id", type=int)
 
     resolve_cmd = sub.add_parser("resolve", help="Mark a brain note resolved by id")
@@ -250,6 +253,8 @@ def main(argv: list[str] | None = None) -> int:
         print(dump_json(rules_in_force(args.prompt, args.context, args.project, args.limit, config)))
     elif args.command == "rule-feedback":
         print(dump_json(rule_feedback(args.id, args.outcome, config)))
+    elif args.command == "rule-forget":
+        print(dump_json(forget_rule(args.id, config)))
     elif args.command == "rule-context":
         print(dump_json(context_view(args.key, config)))
     elif args.command == "rules-brief":

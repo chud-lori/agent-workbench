@@ -186,7 +186,7 @@ Hand-rolled JSON-RPC 2.0 over stdio — no MCP SDK, one JSON object per line:
   JSON-RPC errors; handler exceptions become `-32603` responses instead of killing the
   loop.
 - `TOOLS` is a static name → `{description, inputSchema}` dict; `handlers` maps the
-  same names to lambdas over the domain functions. 25 tools total.
+  same names to lambdas over the domain functions. 26 tools total.
 - Results are returned twice per the MCP spec: pretty-printed JSON in
   `content[0].text` and the raw dict in `structuredContent`.
 - Every result is capped at `RESULT_BYTE_CAP` (10 KB): over it, whole items are popped

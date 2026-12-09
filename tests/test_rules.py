@@ -297,5 +297,81 @@ class ContextualRuleTests(unittest.TestCase):
             self.assertEqual(held[0]["matched_by"], "trigger")
 
 
+    def test_forgetting_a_rule_deletes_it_and_its_index_rows(self) -> None:
+        from agent_workbench import brain
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            stored = rules.remember_rule("wrong scope", scope=["repo:a"], trigger=["x"], config=config)
+            result = rules.forget_rule(stored["id"], config=config)
+            self.assertTrue(result["matched"])
+            self.assertEqual(result["statement"], "wrong scope")
+            self.assertEqual(result["scope"], "repo:a")
+            conn = brain._connect(config)
+            try:
+                for table, column in (("rules", "id"), ("rule_scope", "rule_id"), ("rule_trigger", "rule_id")):
+                    rows = conn.execute(f"select 1 from {table} where {column}=?", (stored["id"],)).fetchall()
+                    self.assertEqual(rows, [], f"{table} kept a row for a forgotten rule")
+            finally:
+                conn.close()
+
+    def test_forgetting_an_unknown_rule_reports_no_match(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            rules.remember_rule("keep me", scope=["repo:a"], config=config)
+            result = rules.forget_rule(999, config=config)
+            self.assertFalse(result["matched"])
+            self.assertIn("brain_forget", result["warning"])
+
+    def test_note_and_rule_ids_are_independent_when_deleting(self) -> None:
+        """Issue #49: brain_forget(48) meant for rule 48 silently deleted note 48."""
+        from agent_workbench import brain
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            note = brain.remember("a July decision", kind="decision", project="demo", config=config)
+            rule = rules.remember_rule("a rule", scope=["repo:demo"], config=config)
+            self.assertEqual(note["id"], rule["id"])
+
+            forgot_rule = rules.forget_rule(rule["id"], config=config)
+            self.assertEqual(forgot_rule["statement"], "a rule")
+            self.assertEqual(brain.get_notes([note["id"]], config=config)["notes"][0]["content"], "a July decision")
+
+            other_rule = rules.remember_rule("another rule", scope=["repo:demo"], config=config)
+            forgot_note = brain.forget(note["id"], config=config)
+            self.assertTrue(forgot_note["deleted"])
+            self.assertEqual(
+                (forgot_note["kind"], forgot_note["project"], forgot_note["title"]),
+                ("decision", "demo", "a July decision"),
+            )
+            held = rules.rules_in_force(context=["repo:demo"], config=config)["rules"]
+            self.assertEqual([held_rule["id"] for held_rule in held], [other_rule["id"]])
+
+    def test_a_forgotten_rule_id_is_never_reissued(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            first = rules.remember_rule("first", scope=["repo:a"], config=config)
+            second = rules.remember_rule("second", scope=["repo:b"], config=config)
+            self.assertEqual((first["id"], second["id"]), (1, 2))
+            rules.forget_rule(second["id"], config=config)
+            third = rules.remember_rule("third", scope=["repo:c"], config=config)
+            self.assertEqual(third["id"], 3)
+
+    def test_an_existing_brain_seeds_the_rule_sequence_before_any_delete(self) -> None:
+        from agent_workbench import brain
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            rules.remember_rule("first", scope=["repo:a"], config=config)
+            rules.remember_rule("second", scope=["repo:b"], config=config)
+            conn = brain._connect(config)
+            try:
+                conn.execute("drop table rule_seq")
+                conn.commit()
+            finally:
+                conn.close()
+            rules.forget_rule(2, config=config)
+            self.assertEqual(rules.remember_rule("third", scope=["repo:c"], config=config)["id"], 3)
+
 if __name__ == "__main__":
     unittest.main()

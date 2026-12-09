@@ -70,6 +70,25 @@ class NoteIdentityTests(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_forget_names_the_note_it_deleted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            stored = brain.remember("first line here\nsecond line", kind="gotcha", project="demo", config=config)
+            result = brain.forget(stored["id"], config=config)
+            self.assertEqual(result["id"], stored["id"])
+            self.assertTrue(result["deleted"])
+            self.assertEqual(result["kind"], "gotcha")
+            self.assertEqual(result["project"], "demo")
+            self.assertEqual(result["title"], "first line here")
+
+    def test_forgetting_an_unknown_note_says_so(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            brain.remember("keep me", kind="note", project="demo", config=config)
+            result = brain.forget(999, config=config)
+            self.assertFalse(result["deleted"])
+            self.assertIn("brain_rule_forget", result["warning"])
+
     def test_the_registry_lists_every_table_that_keys_on_a_note_id(self) -> None:
         """The point of the registry: adding a side table cannot skip cleanup.
 
