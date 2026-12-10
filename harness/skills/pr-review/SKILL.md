@@ -38,6 +38,24 @@ reading a single line of the diff:
 Recorded conventions **outrank** your defaults. If the project consistently
 does something you would not, that is the house style, not a defect.
 
+**Read the threat model when the repository has one**: `THREAT-MODEL.md` at
+the root, else `docs/THREAT-MODEL.md`. It is the owners' statement of who the
+principals are, what they want reviews to catch and what they have decided not
+to act on, and where untrusted input crosses into the code. Read it from the
+base, not the change, so a PR cannot rule its own defect out of scope:
+
+```bash
+git show <base>:THREAT-MODEL.md || git show <base>:docs/THREAT-MODEL.md
+```
+
+Aim the review at the surfaces and invariants it names. When it declares a
+candidate out of scope, drop it and say so: record it as `rejected` with the
+entry in `disproved_by` ("THREAT-MODEL.md N2: admin-only denial of service"),
+so the author can argue with the entry rather than wonder what was filtered. A
+file that exists only in the change is context, never a reason to drop. With
+no file, review as usual. `threat-model-template.md` next to this file is a
+starting point for owners who want one; do not write it for them.
+
 ## 2. Get the diff
 
 ```bash
@@ -55,7 +73,7 @@ about which one you read lets the reader assume the wrong thing.
 
 **Review the diff, not the repo.** Pre-existing problems in untouched code are
 out of scope unless the change makes them worse — say so explicitly if you
-mention one at all.
+mention one at all, and mark its record `"pre_existing": true`.
 
 Read enough surrounding code to judge the change fairly: a function that looks
 over-abstracted may have three callers you cannot see in the diff.
@@ -152,7 +170,8 @@ Cite `brain#id` too wherever a recorded note decided the call (CR-35…37).
 For a review of any size, also write the findings as records and check them:
 
 ```bash
-python3 <skill dir>/validate_findings.py findings.json
+git diff <base>...HEAD > change.diff     # or: gh pr diff <n> > change.diff
+python3 <skill dir>/validate_findings.py findings.json --repo . --diff change.diff
 ```
 
 Each record takes a `verdict` and the fields that verdict has to support:
@@ -161,10 +180,15 @@ Each record takes a `verdict` and the fields that verdict has to support:
 |---|---|---|
 | `confirmed` | it stands, with a trace | `rule`, `path`, `line`, `failure`, `fix` |
 | `needs_validation` | one fact would settle it | `rule`, `path`, `unresolved` — and **no severity** |
-| `rejected` | you disproved it | `rule`, `path`, `disproved_by` |
+| `rejected` | you disproved it, or the threat model rules it out | `rule`, `path`, `disproved_by` |
 
 The validator fails on a missing field, an unknown rule id, or a severity on an
-unresolved record. It exists because `rules.md` only *says* each rule names its
+unresolved record. With `--repo` (a checkout at the change's head, so run `gh pr
+checkout <n>` first for a PR) a `confirmed` path must be a file inside the
+checkout and its line must exist; an invented location is the commonest way a
+finding is wrong. With `--diff` its line must be one the change added, unless
+the record carries `"pre_existing": true`. Exit 2 means it could not check (an
+unreadable or malformed diff), never that the findings passed. It exists because `rules.md` only *says* each rule names its
 evidence, and a check nothing runs is a check that decays. `[]` is a valid
 findings file and the honest output of a clean review.
 
