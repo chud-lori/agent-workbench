@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import time
@@ -24,6 +25,8 @@ SEEN_DAYS = 7
 # A dispatcher that passes unattended_guidance() through --append-system-prompt sets this to 1,
 # so the SessionStart hook does not add the interactive block on top.
 UNATTENDED_ENV = "AGENT_WORKBENCH_UNATTENDED"
+# lead or member, set in the launch environment of a crew session.
+ROLE_ENV = "AGENT_WORKBENCH_ROLE"
 
 _ANCHOR = re.compile(r"\s*\[§([a-z0-9]+(?:-[a-z0-9]+)*)\]$")
 _SUFFIX = re.compile(r"(\[[^\]]*\]|-\d{8})$")
@@ -219,7 +222,7 @@ def agent_file_model(agent_type: str, cwd: str | None = None) -> str:
         for path in paths:
             try:
                 head = path.read_text(encoding="utf-8").split("\n---", 1)[0]
-            except OSError:
+            except (OSError, UnicodeDecodeError):
                 continue
             fields = dict(line.partition(":")[::2] for line in head.splitlines() if ":" in line)
             if fields.get("name", "").strip() == agent_type:
@@ -240,13 +243,17 @@ def hook_brief(payload_text: str, config: WorkbenchConfig | None = None, unatten
         return ""
     session_id = payload["session_id"]
     recorded = session_models(config).get(session_id, "")
+    role = os.environ.get(ROLE_ENV)
     event = payload.get("hook_event_name")
     if event == "PostModelSwitch":
         model = payload.get("to_model")
         if not isinstance(model, str) or not model or model == recorded:
             return ""
         record_session_model(session_id, model, config)
-        return "" if unattended else interactive_guidance(model)
+        # A resumed transcript already holds the block for the model it restores.
+        if unattended or payload.get("source") == "resume":
+            return ""
+        return interactive_guidance(model, role)
     if event != "SessionStart":
         return ""
     model = payload.get("model") if isinstance(payload.get("model"), str) else ""
@@ -255,4 +262,4 @@ def hook_brief(payload_text: str, config: WorkbenchConfig | None = None, unatten
     # A resumed or forked transcript already holds the block it was given.
     if unattended or payload.get("source") not in ("startup", "compact", "clear"):
         return ""
-    return interactive_guidance(model or recorded)
+    return interactive_guidance(model or recorded, role)

@@ -359,9 +359,14 @@ class WeeklyTests(FixtureTestCase):
         scope = "repo:a-storefront-service-with-a-long-name"
         for n in range(4):
             self.fx.rule(f"rule {n} " + "keep the wording of this rule deliberately long " * 6, scope=scope)
-        self.assertEqual(self.fx.check("injected_block_size")["sample_ids"], [])
+
+        def rules_over() -> list:
+            # A near-full rules block also pushes the session_start total over; only the rules cap is under test here.
+            return [sample for sample in self.fx.check("injected_block_size")["sample_ids"] if sample.startswith("rules:")]
+
+        self.assertEqual(rules_over(), [])
         self.fx.rule("rule 4 " + "keep the wording of this rule deliberately long " * 6, scope=scope)
-        self.assertEqual(self.fx.check("injected_block_size")["sample_ids"], [f"rules:{scope}"])
+        self.assertEqual(rules_over(), [f"rules:{scope}"])
 
     def test_doc_dead_paths_reuse_the_doctor_scanner(self) -> None:
         (self.fx.repo / "AGENTS.md").write_text("# shop\nsee docs/missing/guide.md\n")

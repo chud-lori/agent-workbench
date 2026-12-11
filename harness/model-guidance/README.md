@@ -12,11 +12,13 @@ Each `claude-*.md` file here holds the prompting guidance from one model's page 
 
 | Block | Sections | Budget (chars) | Delivered by |
 |---|---|---|---|
-| Interactive | all + interactive, plus lead or member in a crew | 900 | SessionStart on startup, compact and clear; PostModelSwitch |
+| Interactive | all + interactive, plus lead or member when `AGENT_WORKBENCH_ROLE` is set | 900 | SessionStart on startup, compact and clear; PostModelSwitch, except when it restores a model on resume |
 | Subagent | subagent | 400 | SubagentStart, inside the 2,000-char subagent block |
-| Unattended | all + unattended | 2,000 | `claude -p --append-system-prompt`, from `model_guidance.unattended_guidance(model)` |
+| Unattended | all + unattended | 2,000 | `model_guidance.unattended_guidance(model)`, to be called by the cue dispatcher (#58) and passed with `claude -p --append-system-prompt`. Nothing calls it yet |
 
-A launcher that passes the unattended block also sets `AGENT_WORKBENCH_UNATTENDED=1`, so the SessionStart hook does not add a second block.
+When `AGENT_WORKBENCH_UNATTENDED=1` is set, the SessionStart hook prints no block. The dispatcher is expected to set it whenever it passes the unattended block, so the run gets one copy.
+
+Known gap: when the SessionStart payload has no `model` and this session id has no recorded model, nothing is injected. This can happen after `/clear` if Claude Code starts a new session id without a `model`. The hook does not guess a model. The next model switch injects the block.
 
 Lookup tries the exact id or alias, then the id without a `[1m]` or date suffix, then the family (the id without its version numbers, such as `claude-opus`). A model that matches none of these gets no guidance.
 

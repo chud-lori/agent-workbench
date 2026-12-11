@@ -190,6 +190,27 @@ class SubagentGuidanceTests(unittest.TestCase):
         self.assertIn("claude-opus-5-5", self.spawn({}, "checker"))
         self.assertIn("claude-opus-5-5", self.spawn({}))
 
+    def test_a_non_utf8_agent_file_is_skipped(self) -> None:
+        project_agents = self.state / ".claude" / "agents"
+        project_agents.mkdir(parents=True)
+        (project_agents / "broken.md").write_bytes(b"---\nname: \xff\n---\n")
+        (project_agents / "checker.md").write_text("---\nname: checker\nmodel: sonnet\n---\nbody\n")
+        self.assertIn("claude-sonnet-5-5", self.spawn({}, "checker"))
+
+    def test_a_guidance_failure_keeps_recall_and_rules(self) -> None:
+        from agent_workbench.rules import remember_rule
+
+        remember_rule("state the assumption before the change", config=self.config)
+        import contextlib
+        import io
+
+        errors = io.StringIO()
+        with mock.patch.object(cli, "subagent_guidance", side_effect=RuntimeError("boom")), contextlib.redirect_stderr(errors):
+            context = self.spawn({"model": "haiku"})
+        self.assertIn("boom", errors.getvalue())
+        self.assertIn("state the assumption", context)
+        self.assertNotIn(HEADER, context)
+
     def test_an_unknown_model_adds_nothing(self) -> None:
         prompt_recall.record_session_model("s1", "claude-unknown-9-9", self.config)
         self.assertEqual(self.spawn({}), "")
@@ -211,6 +232,7 @@ class HookTests(unittest.TestCase):
         (root / "empty").mkdir()
         self.env = dict(os.environ, AGENT_WORKBENCH_STATE_DIR=str(self.state), AGENT_WORKBENCH_INDEX_ROOTS=str(root / "empty"))
         self.env.pop(model_guidance.UNATTENDED_ENV, None)
+        self.env.pop(model_guidance.ROLE_ENV, None)
         self.cwd = root / "empty"
 
     def hook(self, name: str, payload: dict, **env: str) -> str:
@@ -253,6 +275,24 @@ class HookTests(unittest.TestCase):
         self.assertEqual(self.hook("model-switch.sh", {**switch, "source": "resume"}), "")
         self.assertEqual(self.hook("model-switch.sh", {**switch, "to_model": "claude-unknown-9-9"}), "")
 
+    def test_a_switch_before_any_other_hook_still_prints_the_block(self) -> None:
+        switch = {"session_id": "s8", "hook_event_name": "PostModelSwitch", "to_model": "claude-opus-5-5", "source": "user"}
+        self.assertFalse(self.state.exists())
+        self.assertIn(f"{HEADER} claude-opus-5-5", self.hook("model-switch.sh", switch))
+
+    def test_a_resume_restoring_a_model_prints_nothing_even_after_the_record_expired(self) -> None:
+        restore = {"session_id": "s9", "hook_event_name": "PostModelSwitch", "from_model": "claude-sonnet-5-5",
+                   "to_model": "claude-opus-5-5", "source": "resume"}
+        self.assertEqual(self.hook("model-switch.sh", restore), "")
+
+    def test_a_crew_role_adds_its_section(self) -> None:
+        lead = self.start("startup", "claude-opus-5-5", **{model_guidance.ROLE_ENV: "lead"})
+        self.assertIn("Time matters", lead)
+        self.assertNotIn("Time matters", self.start("startup", "claude-opus-5-5"))
+        switch = {"session_id": "s2", "hook_event_name": "PostModelSwitch", "to_model": "claude-opus-5-5", "source": "user"}
+        member = self.hook("model-switch.sh", switch, **{model_guidance.ROLE_ENV: "member"})
+        self.assertIn("Put status notes in the same message", member)
+
 
 class HealthTests(unittest.TestCase):
     def test_injected_block_size_names_a_guidance_block_over_budget(self) -> None:
@@ -265,6 +305,27 @@ class HealthTests(unittest.TestCase):
                 report = knowledge.brain_health(tmp, checks=["injected_block_size"])
             samples = report["checks"][0]["sample_ids"]
             self.assertIn("guidance:claude-opus-5-5:subagent", samples)
+
+    def test_the_session_start_measure_includes_rules_and_reminders_and_writes_no_counters(self) -> None:
+        from agent_workbench.brain import remember
+        from agent_workbench.rules import remember_rule
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = WorkbenchConfig(workbench_home=Path(tmp))
+            remember("pay the invoice for the test account", kind="todo", due="2020-01-02", config=config)
+            remember_rule("state the assumption before the change", config=config)
+            block = knowledge._session_start_block(config)
+            self.assertIn("state the assumption before the change", block)
+            self.assertIn("Reminders due now", block)
+            self.assertIn(HEADER, block)
+            surfaced = "select sum(surfaced_count) from rules"
+            conn = sqlite3.connect(config.brain_path)
+            before = conn.execute(surfaced).fetchone()[0]
+            with mock.patch.dict(knowledge.BLOCK_BUDGETS, {"session_start": len(block) - 1}):
+                report = knowledge.brain_health(tmp, checks=["injected_block_size"])
+            self.assertIn("session_start", report["checks"][0]["sample_ids"])
+            self.assertEqual(conn.execute(surfaced).fetchone()[0], before)
+            conn.close()
 
 
 if __name__ == "__main__":

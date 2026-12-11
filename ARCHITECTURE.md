@@ -271,9 +271,12 @@ Two layers, with different guarantees:
   start but it prints only on `startup`, `compact` and `clear`, and never when
   `AGENT_WORKBENCH_UNATTENDED=1`. `model-switch.sh` (`PostModelSwitch`) calls it
   too and prints only when the model differs from the recorded one.
-  `subagent-brief` puts the `subagent` bullets first in its block. A headless
-  launcher passes `unattended_guidance(model)` with `--append-system-prompt` and
-  sets `AGENT_WORKBENCH_UNATTENDED=1`.
+  `AGENT_WORKBENCH_ROLE` (`lead` or `member`) adds that role's bullets, and a
+  `PostModelSwitch` with `source: resume` prints nothing. `subagent-brief` puts
+  the `subagent` bullets first in its block, and a guidance failure there leaves
+  recall and rules in place. `unattended_guidance(model)` is to be called by the
+  cue dispatcher (#58), which passes it with `--append-system-prompt` and sets
+  `AGENT_WORKBENCH_UNATTENDED=1`; nothing calls it yet.
 - `harness/hooks/claim-edit.sh`, wired as `PostToolUse` on
   `Edit|Write|MultiEdit|NotebookEdit`: pipes the payload to `claim-edit`, which
   claims `tool_input.file_path` (or `notebook_path`) for the session in the

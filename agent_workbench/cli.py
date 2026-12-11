@@ -546,16 +546,28 @@ def _subagent_brief(payload_text: str, config: WorkbenchConfig) -> str:
     if not prompt:
         return ""
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
-    model = model or agent_file_model(agent_type, cwd)
-    if model in ("", "inherit"):
-        model = session_models(config).get(session_id, "")
+    guidance = _subagent_model_guidance(session_id, agent_type, model, cwd, config)
     # No session dedupe: the subagent has not seen what the parent was shown.
     # Guidance goes first so the cap below never cuts it.
-    parts = [part for part in (subagent_guidance(model), _recall_brief(prompt, config), _rules_brief(config)) if part]
+    parts = [part for part in (guidance, _recall_brief(prompt, config), _rules_brief(config)) if part]
     if not parts:
         return ""
     context = "\n".join(parts)[:SUBAGENT_CONTEXT_CHARS]
     return json.dumps({"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": context}})
+
+
+def _subagent_model_guidance(session_id: str, agent_type: str, model: str, cwd: str | None, config: WorkbenchConfig) -> str:
+    """The subagent block for the spawn's model, else its agent file's, else the parent's; empty on any failure."""
+    import sys
+
+    try:
+        model = model or agent_file_model(agent_type, cwd)
+        if model in ("", "inherit"):
+            model = session_models(config).get(session_id, "")
+        return subagent_guidance(model)
+    except Exception as exc:  # noqa: BLE001 - recall and rules must still reach the subagent
+        print(f"subagent model guidance failed: {exc!r}", file=sys.stderr)
+        return ""
 
 
 def _format_activity(report: dict) -> str:
