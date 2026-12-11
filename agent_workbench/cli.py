@@ -9,6 +9,7 @@ from .brain import amend, export, forget, promote, recall, remember, resolve, sn
 from .code_index import code_search, codebase_overview, index_status, rebuild_index, refresh_index
 from .config import WorkbenchConfig, default_config
 from .graph_server import export_html as export_graph
+from .guards import guard_report
 from .knowledge import WEEKLY_CHECKS, brain_health, brief_task, context_for_path, find_service_context, search_knowledge, stores
 from .ledger import claim_path, limit_until, record_usage, register_session, session_event, session_states
 from .mcp_server import serve
@@ -218,6 +219,9 @@ def main(argv: list[str] | None = None) -> int:
     health_cmd.add_argument("--weekly", action="store_true", help="Add the weekly checks: injected hook blocks and doc paths")
     health_cmd.add_argument("--json", action="store_true")
 
+    guard_cmd = sub.add_parser("guard-report", help="Guard decisions per rule for 24 h and 7 d, and sessions running stale or unguarded hooks")
+    guard_cmd.add_argument("--json", action="store_true")
+
     stores_cmd = sub.add_parser("stores", help="Where the workbench keeps knowledge, who writes and reads each store, and its size")
     stores_cmd.add_argument("--json", action="store_true")
 
@@ -403,6 +407,9 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "brain-health":
         report = brain_health(checks=args.check or (WEEKLY_CHECKS if args.weekly else None))
         print(dump_json(report) if args.json else _format_health(report))
+    elif args.command == "guard-report":
+        report = guard_report(config)
+        print(dump_json(report) if args.json else _format_guard_report(report))
     elif args.command == "stores":
         report = stores()
         print(dump_json(report) if args.json else _format_stores(report))
@@ -643,6 +650,29 @@ def _format_health(report: dict) -> str:
             continue
         samples = ", ".join(str(item) for item in check["sample_ids"])
         lines.append(f"{check['check']}: {check['count']} [{check['severity']}]" + (f" e.g. {samples}" if samples else ""))
+    return "\n".join(lines)
+
+
+def _format_guard_report(report: dict) -> str:
+    if not report.get("available", True):
+        return report["reason"]
+    lines = []
+    for rule in report["rules"]:
+        label = f" ({rule['label']})" if rule["label"] else ""
+        counts = "  ".join(
+            f"{d} {rule[d + '_24h']}/{rule[d + '_7d']}" for d in ("deny", "ask", "warn", "log") if rule[d + "_7d"]
+        )
+        lines.append(f"{rule['rule']}{label}: {counts} (24h/7d), last {rule['last_fired']} in {rule['last_session']}")
+    if not lines:
+        lines.append("No guard events in 7 days.")
+    if report["telemetry_gaps"]:
+        lines.append(f"Telemetry gaps: {report['telemetry_gaps']} events could not be written")
+    for item in report["stale_sessions"]:
+        lines.append(f"Stale: session {item['session_id']} started on other standing instructions or hooks; restart it")
+    for item in report["live_drift"]:
+        lines.append(f"Drift: session {item['session_id']} ran {item['fingerprints']} versions of the guard code")
+    for item in report["unguarded"]:
+        lines.append(f"Unguarded: session {item['session_id']} never registered at SessionStart")
     return "\n".join(lines)
 
 

@@ -25,11 +25,11 @@ class InstallHooksTests(unittest.TestCase):
     def test_fresh_install_wires_every_hook(self) -> None:
         # A claude that cannot run installs everything, whatever version this machine has.
         changes = install_hooks.install(self.settings, claude=str(Path(self.tmp.name) / "missing"))
-        self.assertEqual(len(changes), 8)
+        self.assertEqual(len(changes), 9)
         cfg = self.read()
         self.assertEqual(
             set(cfg["hooks"]),
-            {"SessionStart", "UserPromptSubmit", "Stop", "PreToolUse", "PostToolUse", "SubagentStart", "PostModelSwitch"},
+            {"SessionStart", "UserPromptSubmit", "Stop", "PreToolUse", "PostToolUse", "SubagentStart", "PostModelSwitch", "ConfigChange"},
         )
         self.assertIn("harness/hooks/model-switch.sh", cfg["hooks"]["PostModelSwitch"][0]["hooks"][0]["command"])
         session = cfg["hooks"]["SessionStart"][0]
@@ -113,6 +113,7 @@ class InstallHooksTests(unittest.TestCase):
                 ("PostToolUse", "Edit|Write|MultiEdit|NotebookEdit", "claim-edit.sh"),
                 ("SubagentStart", None, "subagent-recall.sh"),
                 ("PostModelSwitch", None, "model-switch.sh"),
+                ("ConfigChange", None, "config-change.sh"),
             ],
         )
         install_hooks.install(self.settings)

@@ -36,6 +36,7 @@ HOOK_SPECS = [
     ("PostToolUse", "Edit|Write|MultiEdit|NotebookEdit", "claim-edit.sh", 10, "Claiming edited file"),
     ("SubagentStart", None, "subagent-recall.sh", 10, "Recalling brain notes for subagent"),
     ("PostModelSwitch", None, "model-switch.sh", 10, "Loading model guidance"),
+    ("ConfigChange", None, "config-change.sh", 10, "Recording config change"),
 ]
 # Claude Code before these versions shows an "Unknown hook event" warning on every session.
 MIN_VERSIONS = {"PostModelSwitch": (2, 1, 251)}

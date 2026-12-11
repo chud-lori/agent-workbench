@@ -18,6 +18,9 @@
 #   {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command",
 #     "command": "bash <WORKBENCH>/harness/hooks/pretooluse-guard.sh"}]}]}}
 #
+# Each deny and ask is recorded in .state/ledger.sqlite through lib/guard_log.py; errors go
+# to .state/hook-errors.log.
+#
 # A hook must never break the session: best-effort everywhere, always exit 0.
 
 WORKBENCH="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)" || exit 0
@@ -27,13 +30,21 @@ PATTERNS_FILE="${AGENT_WORKBENCH_GUARD_PATTERNS:-$WORKBENCH/.state/guard-pattern
 read_hook_input
 case "$HOOK_PAYLOAD" in *commit*) ;; *) [ -s "$PATTERNS_FILE" ] || exit 0 ;; esac
 
-GUARD_PATTERNS_FILE="$PATTERNS_FILE" GATES="$WORKBENCH/harness/gates/check_diff.py" python3 - <<'EOF' 2>/dev/null || true
+# No shell redirect to the error log: one that fails skips the whole command, and the decision with it.
+GUARD_PATTERNS_FILE="$PATTERNS_FILE" GATES="$WORKBENCH/harness/gates/check_diff.py" \
+GUARD_LIB="$WORKBENCH/harness/hooks/lib" HOOK_ERROR_LOG="$HOOK_ERROR_LOG" python3 - <<'EOF' 2>/dev/null || true
 import json
 import os
 import re
 import shlex
 import subprocess
 import sys
+
+try:
+    os.makedirs(os.path.dirname(os.environ["HOOK_ERROR_LOG"]), exist_ok=True)
+    sys.stderr = open(os.environ["HOOK_ERROR_LOG"], "a", encoding="utf-8")
+except OSError:
+    pass  # nowhere left to report to, and the decision below must still print
 
 try:
     payload = json.loads(os.environ.get("HOOK_PAYLOAD", ""))
@@ -45,6 +56,21 @@ if not isinstance(payload, dict) or payload.get("tool_name") != "Bash":
 command = (payload.get("tool_input") or {}).get("command") or ""
 if not command:
     sys.exit(0)
+
+
+def record(rule, decision, pattern=None):
+    """Log the decision already printed; telemetry must never change it."""
+    sys.stdout.flush()
+    try:
+        sys.path.insert(0, os.environ["GUARD_LIB"])
+        import guard_log
+
+        guard_log.log_event(
+            "PreToolUse", rule or guard_log.pattern_rule(pattern), decision, payload, tool="Bash", command=command,
+            patterns=os.environ["GUARD_PATTERNS_FILE"],
+        )
+    except Exception as exc:
+        print(f"pretooluse-guard: cannot record {rule}: {exc!r}", file=sys.stderr)
 
 
 def gate_findings(command, cwd):
@@ -83,6 +109,11 @@ def gate_findings(command, cwd):
     return findings
 
 
+def rule_of(finding):
+    codes = re.findall(r": (CR-\d\d) ", finding)
+    return "gate:" + (codes[0] if codes else "unknown")
+
+
 findings = gate_findings(command, payload.get("cwd") or os.getcwd())
 if findings:
     print(json.dumps({
@@ -97,6 +128,7 @@ if findings:
             ),
         }
     }))
+    record(min(rule_of(f) for f in findings), "deny")
     sys.exit(0)
 
 matched = []
@@ -126,6 +158,7 @@ if matched:
             ),
         }
     }))
+    record(None, "ask", pattern=matched[0])
 EOF
 
 exit 0
