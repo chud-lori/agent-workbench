@@ -12,7 +12,8 @@ from .graph_server import export_html as export_graph
 from .knowledge import WEEKLY_CHECKS, brain_health, brief_task, context_for_path, find_service_context, search_knowledge, stores
 from .ledger import claim_path, register_session
 from .mcp_server import serve
-from .prompt_recall import pop_spawn_prompt, prompt_hits, record_rules_shown, rules_shown, stash_spawn_prompt
+from .model_guidance import agent_file_model, guidance_status, hook_brief, source_check, subagent_guidance
+from .prompt_recall import pop_spawn_prompt, prompt_hits, record_rules_shown, rules_shown, session_models, stash_spawn_prompt
 from .reminders import notify_due, reminder_brief
 from .repo_state import repo_state
 from .rules import context_view, forget_rule, record_surfaced, remember_rule, repair_rules, rule_feedback, rules_in_force
@@ -163,6 +164,16 @@ def main(argv: list[str] | None = None) -> int:
         "subagent-brief", help="Read a PreToolUse(Agent) or SubagentStart hook payload on stdin (used by the subagent hook)"
     )
 
+    sub.add_parser(
+        "guidance-brief", help="Read a SessionStart or PostModelSwitch hook payload on stdin; print that model's guidance"
+    )
+    sub.add_parser("guidance-status", help="Guidance files fetched over 30 days ago, and recent models with no file (offline)")
+    source_cmd = sub.add_parser(
+        "guidance-source-check", help="Compare a fetched source page with a model's guidance file: hash and anchors"
+    )
+    source_cmd.add_argument("model")
+    source_cmd.add_argument("page", help="The fetched page, saved as a file")
+
     repo_state_cmd = sub.add_parser("repo-state", help="Show a repo's branch/divergence vs origin/main")
     repo_state_cmd.add_argument("repo")
 
@@ -290,6 +301,21 @@ def main(argv: list[str] | None = None) -> int:
         output = _subagent_brief(sys.stdin.read(), config)
         if output:
             print(output)
+    elif args.command == "guidance-brief":
+        import os
+        import sys
+
+        from .model_guidance import UNATTENDED_ENV
+
+        output = hook_brief(sys.stdin.read(), config, unattended=os.environ.get(UNATTENDED_ENV) == "1")
+        if output:
+            print(output)
+    elif args.command == "guidance-status":
+        print(dump_json(guidance_status(config)))
+    elif args.command == "guidance-source-check":
+        report = source_check(args.model, Path(args.page).read_text(encoding="utf-8"))
+        print(dump_json(report))
+        return 1 if report.get("error") else 0
     elif args.command == "rule":
         print(dump_json(remember_rule(args.statement, args.scope, args.why, args.example, args.trigger, args.source, config)))
     elif args.command == "rules":
@@ -510,15 +536,22 @@ def _subagent_brief(payload_text: str, config: WorkbenchConfig) -> str:
         tool_input = payload.get("tool_input")
         if isinstance(tool_input, dict) and isinstance(tool_input.get("prompt"), str):
             agent_type = tool_input.get("subagent_type") or "general-purpose"
-            stash_spawn_prompt(session_id, str(agent_type), tool_input["prompt"], config)
+            model = tool_input.get("model") if isinstance(tool_input.get("model"), str) else ""
+            stash_spawn_prompt(session_id, str(agent_type), tool_input["prompt"], config, model)
         return ""
     if event != "SubagentStart":
         return ""
-    prompt = pop_spawn_prompt(session_id, str(payload.get("agent_type") or ""), config)
+    agent_type = str(payload.get("agent_type") or "")
+    prompt, model = pop_spawn_prompt(session_id, agent_type, config)
     if not prompt:
         return ""
+    cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+    model = model or agent_file_model(agent_type, cwd)
+    if model in ("", "inherit"):
+        model = session_models(config).get(session_id, "")
     # No session dedupe: the subagent has not seen what the parent was shown.
-    parts = [part for part in (_recall_brief(prompt, config), _rules_brief(config)) if part]
+    # Guidance goes first so the cap below never cuts it.
+    parts = [part for part in (subagent_guidance(model), _recall_brief(prompt, config), _rules_brief(config)) if part]
     if not parts:
         return ""
     context = "\n".join(parts)[:SUBAGENT_CONTEXT_CHARS]

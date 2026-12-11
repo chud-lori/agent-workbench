@@ -31,6 +31,7 @@ HOOK_SPECS = [
     ("PreToolUse", "Agent", "subagent-recall.sh", 10, "Stashing subagent prompt"),
     ("PostToolUse", "Edit|Write|MultiEdit|NotebookEdit", "claim-edit.sh", 10, "Claiming edited file"),
     ("SubagentStart", None, "subagent-recall.sh", 10, "Recalling brain notes for subagent"),
+    ("PostModelSwitch", None, "model-switch.sh", 10, "Loading model guidance"),
 ]
 
 
