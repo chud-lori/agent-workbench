@@ -137,7 +137,7 @@ class SmokeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             patterns = Path(tmp) / "guard-patterns.txt"
             patterns.write_text("prod-db\\.internal\n")
-            env = dict(os.environ, AGENT_WORKBENCH_GUARD_PATTERNS=str(patterns))
+            env = dict(os.environ, AGENT_WORKBENCH_GUARD_PATTERNS=str(patterns), AGENT_WORKBENCH_STATE_DIR=tmp)
             payload = '{"tool_name": "Bash", "tool_input": {"command": "psql -h prod-db.internal -c whatever"}}'
             out = subprocess.run(
                 ["bash", str(root / "harness" / "hooks" / "pretooluse-guard.sh")],
