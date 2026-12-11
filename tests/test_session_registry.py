@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -86,7 +87,7 @@ class RegistryTests(unittest.TestCase):
         conn = sqlite3.connect(ledger.ledger_path(self.config))
         with conn:
             conn.execute(ledger.SESSIONS_SCHEMA)
-            conn.execute("insert into sessions values('old1', '/r', 'main', '2026-01-01T00:00:00Z')")
+            conn.execute("insert into sessions values('old1', '/r', 'main', ?)", (ledger._stamp(time.time() - 3600),))
         conn.close()
         self.register()
         self.assertEqual(_row(self.config, "old1")["branch"], "main")
@@ -200,6 +201,30 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(ledger.limit_until(self.config, account="default"), ledger._stamp(reset))
         self.assertIsNone(ledger.limit_until(self.config, account="other"))
 
+    def test_a_snapshot_crossing_100_within_the_minute_is_kept(self) -> None:
+        reset = int(time.time()) + 3 * 3600
+        window = lambda used: {"session_id": SID, "rate_limits": {"five_hour": {"used_percentage": used, "resets_at": reset}}}
+        self.assertEqual(ledger.record_usage(window(97), self.config)["recorded"], 1)
+        self.assertEqual(ledger.record_usage(window(100), self.config)["limit_until"], ledger._stamp(reset))
+        self.assertEqual(ledger.limit_until(self.config), ledger._stamp(reset))
+
+    def test_a_moved_reset_within_the_minute_is_kept(self) -> None:
+        reset = int(time.time()) + 3600
+        payload = lambda at: {"session_id": SID, "rate_limits": {"five_hour": {"used_percentage": 5, "resets_at": at}}}
+        ledger.record_usage(payload(reset), self.config)
+        self.assertEqual(ledger.record_usage(payload(reset + 18000), self.config)["recorded"], 1)
+
+    def test_rate_limit_uses_the_latest_reset_even_from_a_throttled_reading(self) -> None:
+        self.register()
+        reset = int(time.time()) + 3 * 3600
+        base = {"seven_day": {"used_percentage": 40, "resets_at": reset + 86400}}
+        ledger.record_usage({"session_id": SID, "rate_limits": {**base, "five_hour": {"used_percentage": 90, "resets_at": reset}}}, self.config)
+        throttled = {**base, "five_hour": {"used_percentage": 99, "resets_at": reset}}
+        self.assertTrue(ledger.record_usage({"session_id": SID, "rate_limits": throttled}, self.config)["throttled"])
+        self.assertEqual(_sql(self.config, "select used_percentage from usage_latest where window='five_hour'"), [(99.0,)])
+        ledger.session_event(STOP_FAILURE, self.config)
+        self.assertEqual(ledger.limit_until(self.config), ledger._stamp(reset))
+
     def test_a_limit_already_past_is_not_held(self) -> None:
         self.register()
         _sql(self.config, "update sessions set limit_until=?", (ledger._stamp(time.time() - 60),))
@@ -215,8 +240,9 @@ class RegistryTests(unittest.TestCase):
     def test_a_session_whose_process_died_reads_as_lost_and_is_ended_by_the_next_write(self) -> None:
         self.register(pid=_dead_pid())
         _sql(self.config, "update sessions set state='working'")
-        (state,) = ledger.session_states(self.config)
+        (state,) = ledger.session_states(self.config, include_ended=True)
         self.assertEqual((state["state"], state["end_reason"], state["alive"]), ("ended", "lost", False))
+        self.assertEqual(ledger.session_states(self.config), [])
         self.assertEqual(_row(self.config)["state"], "working", "session_states must not write")
         ledger.register_session("other1", self.tmp.name, self.config)
         self.assertEqual((_row(self.config)["state"], _row(self.config)["end_reason"]), ("ended", "lost"))
@@ -254,7 +280,7 @@ class RegistryTests(unittest.TestCase):
             ledger.register_session(session_id, self.tmp.name, self.config)
         _sql(self.config, "update sessions set state='ended', ended_at=? where session_id='ended_old'", (week_ago,))
         _sql(self.config, "update sessions set state='ended', ended_at=? where session_id='ended_new'", (ledger._stamp(time.time()),))
-        _sql(self.config, "update sessions set started_at=?, state_at=? where session_id='open_old'", (week_ago, week_ago))
+        _sql(self.config, "update sessions set started_at=?, state_at=?, pid=? where session_id='open_old'", (week_ago, week_ago, os.getpid()))
         _sql(self.config, "update session_events set at=? where session_id='ended_new'", (week_ago,))
         ledger.register_session("trigger", self.tmp.name, self.config)
         left = {row[0] for row in _sql(self.config, "select session_id from sessions")}
@@ -262,6 +288,47 @@ class RegistryTests(unittest.TestCase):
         events = {row[0] for row in _sql(self.config, "select session_id from session_events")}
         self.assertNotIn("ended_new", events)
         self.assertIn("open_old", events)
+
+    def test_a_row_from_before_the_registry_ends_as_stale_after_a_week_and_is_collected(self) -> None:
+        self.config.workbench_home.mkdir()
+        conn = sqlite3.connect(ledger.ledger_path(self.config))
+        with conn:
+            conn.execute(ledger.SESSIONS_SCHEMA)
+            conn.execute("insert into sessions values('legacy', '/r', 'main', ?)", (ledger._stamp(time.time() - ledger.HISTORY_SECONDS - 60),))
+            conn.execute("insert into sessions values('recent', '/r', 'main', ?)", (ledger._stamp(time.time() - 60),))
+        conn.close()
+        self.assertEqual([row["session_id"] for row in ledger.session_states(self.config)], ["recent"])
+        stale = [row for row in ledger.session_states(self.config, include_ended=True) if row["session_id"] == "legacy"]
+        self.assertEqual((stale[0]["state"], stale[0]["end_reason"]), ("ended", "stale"))
+        ledger.register_session("trigger", self.tmp.name, self.config)
+        self.assertEqual({row[0] for row in _sql(self.config, "select session_id from sessions")}, {"recent", "trigger"})
+
+    def test_a_new_session_in_the_same_process_supersedes_the_open_one(self) -> None:
+        self.register(pid=os.getpid())
+        ledger.register_session("cleared1", self.tmp.name, self.config, payload={"source": "clear"}, pid=os.getpid())
+        old = _row(self.config)
+        self.assertEqual((old["state"], old["end_reason"]), ("ended", "superseded"))
+        self.assertEqual(_row(self.config, "cleared1")["state"], "registered")
+        self.register({**SESSION_START, "source": "compact"}, pid=os.getpid())
+        self.assertEqual(_row(self.config, "cleared1")["state"], "ended")
+        self.assertEqual([row["session_id"] for row in ledger.session_states(self.config)], [])
+
+    def test_a_held_reader_does_not_lose_the_registration_to_the_wal_switch(self) -> None:
+        self.config.workbench_home.mkdir()
+        reader = sqlite3.connect(ledger.ledger_path(self.config), check_same_thread=False)
+        with reader:
+            reader.execute("create table filler(x)")
+            reader.executemany("insert into filler values(?)", [(i,) for i in range(10)])
+        cursor = reader.execute("select * from filler")
+        cursor.fetchone()
+        # Held past the 5 s busy timeout a WAL switch alone would spend, released before the write gives up.
+        release = threading.Timer(5.5, lambda: (cursor.close(), reader.close()))
+        release.start()
+        self.addCleanup(release.cancel)
+        self.assertEqual(self.register()["session_id"], SID)
+        self.assertEqual(_sql(self.config, "pragma journal_mode")[0][0], "delete")
+        ledger.register_session("next1", self.tmp.name, self.config)
+        self.assertEqual(_sql(self.config, "pragma journal_mode")[0][0], "wal")
 
     def test_session_states_hides_ended_rows_unless_asked(self) -> None:
         self.register()
@@ -272,7 +339,8 @@ class RegistryTests(unittest.TestCase):
     def test_reads_on_a_missing_or_old_ledger(self) -> None:
         self.assertEqual(ledger.session_states(self.config), [])
         self.assertIsNone(ledger.limit_until(self.config))
-        self.config.workbench_home.mkdir()
+        ledger.record_health_run(1, [{"check": "c", "count": 0, "sample_ids": []}], self.config)
+        self.assertEqual(ledger.session_states(self.config), [])
         conn = sqlite3.connect(ledger.ledger_path(self.config))
         with conn:
             conn.execute(ledger.SESSIONS_SCHEMA)
@@ -379,6 +447,13 @@ class CrewHookScriptTests(unittest.TestCase):
         out = self.run_script("statusline-usage.sh", {"session_id": SID, "model": {"id": "m"}}, "printf hi")
         self.assertEqual(out.stdout, "hi")
         self.assertFalse((self.state / "ledger.sqlite").exists())
+
+    def test_session_start_registers_into_a_state_dir_that_does_not_exist_yet(self) -> None:
+        fresh = Path(self.tmp.name) / "fresh-state"
+        self.env["AGENT_WORKBENCH_STATE_DIR"] = str(fresh)
+        out = self.run_script("session-start.sh", {"session_id": SID, "source": "startup"})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(_row(WorkbenchConfig(workbench_home=fresh))["state"], "registered")
 
     def test_session_start_records_the_hook_parent_and_model(self) -> None:
         out = self.run_script("session-start.sh", SESSION_START)

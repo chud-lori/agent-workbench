@@ -46,6 +46,12 @@ USAGE_SCHEMA = (
     "at text not null, session_id text not null, account text not null, window text not null, "
     "used_percentage real not null, resets_at text)"
 )
+# Each account's newest reading per window, written even when the snapshot is throttled.
+USAGE_LATEST_SCHEMA = (
+    "create table if not exists usage_latest("
+    "account text not null, window text not null, at text not null, used_percentage real not null, resets_at text, "
+    "primary key(account, window))"
+)
 # How a launcher tells the registry who started a session and where it sits.
 LAUNCH_ENV = {
     "crew": "AGENT_WORKBENCH_CREW",
@@ -116,6 +122,18 @@ def register_session(
             ).rowcount
             if changed:
                 _log(conn, session_id, started_at, "SessionStart", f"registered: {source}")
+            if fields["pid"]:
+                # One process runs one session at a time; a /clear starts a new id without a SessionEnd.
+                for (older,) in conn.execute(
+                    "select session_id from sessions where pid=? and session_id != ? and coalesce(state, '') != 'ended'",
+                    (fields["pid"], session_id),
+                ).fetchall():
+                    conn.execute(
+                        "update sessions set state='ended', state_detail='superseded', state_at=?, ended_at=?, "
+                        "end_reason='superseded' where session_id=?",
+                        (started_at, started_at, older),
+                    )
+                    _log(conn, older, started_at, "SessionStart", f"ended: superseded by {session_id}")
             _reap(conn, now)
         conn.row_factory = sqlite3.Row
         row = conn.execute("select * from sessions where session_id=?", (session_id,)).fetchone()
@@ -227,7 +245,8 @@ def session_event(payload: dict[str, Any], config: WorkbenchConfig | None = None
 def record_usage(payload: dict[str, Any], config: WorkbenchConfig | None = None) -> dict[str, Any]:
     """Keep a status line's rate_limits windows, at most one snapshot per session a minute.
 
-    A window at 100% or more with a resets_at sets the session's limit_until to that reset.
+    A snapshot is never throttled when a window reaches 100% or its resets_at moved, and usage_latest
+    keeps every reading. A window at 100% or more with a resets_at sets the session's limit_until to that reset.
     """
     config = config or default_config()
     session_id = payload.get("session_id")
@@ -249,11 +268,19 @@ def record_usage(payload: dict[str, Any], config: WorkbenchConfig | None = None)
     conn = _open_sessions(config)
     try:
         with conn:
+            known = dict(conn.execute("select window, resets_at from usage_latest where account=?", (account,)).fetchall())
+            conn.executemany(
+                "insert into usage_latest(account, window, at, used_percentage, resets_at) values(?,?,?,?,?) "
+                "on conflict(account, window) do update set at=excluded.at, used_percentage=excluded.used_percentage, "
+                "resets_at=excluded.resets_at",
+                [(account, window, at, used, resets) for window, used, resets in windows],
+            )
             recent = conn.execute(
                 "select 1 from usage_snapshots where session_id=? and at > ? limit 1",
                 (session_id, _stamp(now - USAGE_SNAPSHOT_SECONDS)),
             ).fetchall()
-            if recent:
+            moved = any(window not in known or known[window] != resets for window, _, resets in windows)
+            if recent and not reached and not moved:
                 return {"recorded": 0, "throttled": True}
             conn.executemany(
                 "insert into usage_snapshots(at, session_id, account, window, used_percentage, resets_at) values(?,?,?,?,?,?)",
@@ -297,10 +324,11 @@ def session_states(
 
     Beyond the stored columns each row has `alive` (kill(pid, 0); None without a pid) and `transcript_at`
     (the transcript's mtime, which moves mid-turn when no hook fires). `state` is already corrected for
-    what the writers have not recorded yet: a dead pid reads as `ended` with end_reason `lost`, and a
+    what the writers have not recorded yet: a dead pid reads as `ended` with end_reason `lost`, a row
+    with no pid and no activity for a week (from before the registry columns) as `ended` / `stale`, and a
     session a launcher started (started_by set) that has shown no event and no transcript write within
     start_timeout_s reads as `stuck`. States: registered, working, at_prompt, idle, limit, failed,
-    stuck, ended.
+    stuck, ended. Ended rows are left out unless include_ended.
     """
     config = config or default_config()
     if not ledger_path(config).exists():
@@ -308,14 +336,14 @@ def session_states(
     conn = connect_readonly(ledger_path(config))
     conn.row_factory = sqlite3.Row
     try:
+        if not conn.execute("select 1 from sqlite_master where type='table' and name='sessions'").fetchall():
+            return []
         rows = [dict(row) for row in conn.execute("select * from sessions order by started_at desc")]
     finally:
         conn.close()
     now = time.time()
     states = []
     for row in rows:
-        if row.get("state") == "ended" and not include_ended:
-            continue
         row["alive"] = _alive(row["pid"]) if row.get("pid") else None
         row["transcript_at"] = _transcript_at(row)
         derived = _derived_state(row, now, start_timeout_s)
@@ -323,14 +351,15 @@ def session_states(
             row["state"], row["state_detail"] = derived
             if derived[0] == "ended":
                 row["end_reason"] = derived[1]
-        states.append(row)
+        if row.get("state") != "ended" or include_ended:
+            states.append(row)
     return states
 
 
 def limit_until(config: WorkbenchConfig | None = None, account: str | None = None) -> str | None:
     """The latest limit_until still ahead, as a UTC stamp, for one account or any; None when nothing is held. Read-only.
 
-    Set by a StopFailure rate_limit (the reset of a window seen at 100%, else LIMIT_RETRY_SECONDS ahead)
+    Set by a StopFailure rate_limit (the account's latest known reset, else LIMIT_RETRY_SECONDS ahead)
     or by a status line snapshot at 100% with a resets_at.
     """
     config = config or default_config()
@@ -353,10 +382,19 @@ def limit_until(config: WorkbenchConfig | None = None, account: str | None = Non
 def _open_sessions(config: WorkbenchConfig) -> sqlite3.Connection:
     config.workbench_home.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(ledger_path(config), timeout=5)
-    conn.execute("pragma journal_mode=wal")
+    if conn.execute("pragma journal_mode").fetchall()[0][0] != "wal":
+        # The switch needs every reader gone; a reader that stays must not cost the write, so try again next time.
+        conn.execute("pragma busy_timeout=1000")
+        try:
+            conn.execute("pragma journal_mode=wal")
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc):
+                raise
+        conn.execute("pragma busy_timeout=5000")
     conn.execute(SESSIONS_SCHEMA)
     conn.execute(EVENTS_SCHEMA)
     conn.execute(USAGE_SCHEMA)
+    conn.execute(USAGE_LATEST_SCHEMA)
     if set(SESSION_COLUMNS) - {row[1] for row in conn.execute("pragma table_info(sessions)")}:
         # Two hooks can start at once; the write lock makes the second see the first's columns.
         with conn:
@@ -398,11 +436,12 @@ def _transition(payload: dict[str, Any]) -> tuple[str, str | None] | None:
 
 def _limit_reset(conn: sqlite3.Connection, session_id: str, now: float) -> str:
     account = conn.execute("select account from sessions where session_id=?", (session_id,)).fetchall()[0][0]
+    # The fullest window is the one most likely to have run out.
     reset = conn.execute(
-        "select max(resets_at) from usage_snapshots where account=? and used_percentage >= 100 and resets_at > ?",
+        "select resets_at from usage_latest where account=? and resets_at > ? order by used_percentage desc limit 1",
         (account or _account(), _stamp(now)),
-    ).fetchall()[0][0]
-    return reset or _stamp(now + LIMIT_RETRY_SECONDS)
+    ).fetchall()
+    return reset[0][0] if reset else _stamp(now + LIMIT_RETRY_SECONDS)
 
 
 def _reap(conn: sqlite3.Connection, now: float) -> None:
@@ -418,7 +457,9 @@ def _reap(conn: sqlite3.Connection, now: float) -> None:
         if not derived:
             continue
         state, detail = derived
-        ended = (at, detail) if state == "ended" else (None, None)
+        # A stale row ended when it was last heard from, so the collection below takes it now.
+        ended_at = (row.get("state_at") or row["started_at"]) if detail == "stale" else at
+        ended = (ended_at, detail) if state == "ended" else (None, None)
         conn.execute(
             "update sessions set state=?, state_detail=?, state_at=?, ended_at=?, end_reason=? where session_id=?",
             (state, detail, at, *ended, row["session_id"]),
@@ -428,6 +469,7 @@ def _reap(conn: sqlite3.Connection, now: float) -> None:
     conn.execute("delete from sessions where state='ended' and ended_at < ?", (cutoff,))
     conn.execute("delete from session_events where at < ?", (cutoff,))
     conn.execute("delete from usage_snapshots where at < ?", (cutoff,))
+    conn.execute("delete from usage_latest where at < ?", (cutoff,))
 
 
 def _derived_state(row: dict[str, Any], now: float, start_timeout_s: int) -> tuple[str, str] | None:
@@ -435,6 +477,8 @@ def _derived_state(row: dict[str, Any], now: float, start_timeout_s: int) -> tup
         return None
     if row.get("alive") is False:
         return "ended", "lost"
+    if not row.get("pid") and now - _epoch(row.get("state_at") or row["started_at"]) > HISTORY_SECONDS:
+        return "ended", "stale"
     if (
         row.get("state") == "registered"
         and row.get("started_by")
