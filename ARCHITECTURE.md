@@ -46,7 +46,8 @@ capabilities: a searchable code/product index, a persistent cross-tool memory
         |  repo_state.py   branch/baseline/worktree identity (git)      |
         |  knowledge.py    live doc search, brief_task orchestrator     |
         |  graph.py        note links from inline refs (read-only)      |
-        |  graph_server.py 127.0.0.1 graph page + HTML export (web/)    |
+        |  graph_server.py graph HTML export, shared page assets        |
+        |  bench_server.py loopback read-only console (web/, web/bench/)|
         |  scanners.py     doctor: secrets/MCP/permissions/stale docs   |
         |  work_sources.py sidecar connector health (no secrets)        |
         |            (config.py = paths/env, util.py = fs/proc)         |
@@ -113,10 +114,25 @@ Per-repo metadata (dominant language by suffix count, present package files) fee
 | Dangling | a reference to an id missing from the brain is counted and listed, never drawn. A reference to a note that exists but is filtered out (resolved, superseded, another project) is neither |
 | Read-only | `connect_readonly` opens the brain as a `file:` URI with `mode=ro`; `brain._connect` is not used because it runs DDL |
 | MCP | `brain_graph` returns `build()` stats only (orphans with sample ids, dangling references, most cited). It never starts a server |
-| Server | `http.server.ThreadingHTTPServer` on `127.0.0.1`, no bind option. Every request needs the `token` query parameter (`secrets.token_urlsafe(32)`, compared with `hmac.compare_digest`) and a `Host` of `127.0.0.1:<port>` or `localhost:<port>`. GET and HEAD only, anything else is 405. Static files are a fixed allowlist, not a directory. `/graph.json` carries titles and no bodies; `/note/<int>` returns one body as JSON; `/search.json` runs the brain's FTS query. Request logging is off because the request line carries the token |
-| Page | `web/index.html`, `app.js` and `app.css`, no build step. Note text reaches the DOM through `textContent` only, and a test fails if `app.js` gains an HTML sink. CSP is `default-src 'none'` with `script-src 'self'`; `style-src` adds the sha256 of the empty string and of the two stylesheets the renderer injects at load, instead of `'unsafe-inline'` |
-| Export | `--export` inlines the page, the renderer and the full graph with bodies. The JSON sits in a `type="application/json"` script with `<`, `>`, `&`, U+2028 and U+2029 escaped, and a `<meta>` CSP admits the two inline scripts by hash |
+| Server | served by the bench (below) as its Graph page. `/api/graph` builds the whole graph, redacts every body and re-cuts each title from the redacted text, then `graph.neighbourhood` keeps the focus note and its neighbours, nearest and most cited first, up to 100 notes and 300 edges, which keeps the payload under 50 KB. With no `focus` it picks the most cited note; `all=1` returns everything |
+| Page | `web/index.html`, `app.js` and `app.css`, no build step. The bench sets `index.html`'s body into its Graph section, loads the renderer and `app.js` on the first visit, and passes it a `refocus` hook so "Focus" and "Hops" refetch a server cut instead of filtering loaded notes. Note text reaches the DOM through `textContent` only. CSP is `default-src 'none'` with `script-src 'self'`; `style-src` adds the sha256 of the empty string and of the two stylesheets the renderer injects at load, instead of `'unsafe-inline'` |
+| Export | `--export` inlines the page, the renderer and the full graph with bodies, redacted unless `--no-redact`. The JSON sits in a `type="application/json"` script with `<`, `>`, `&`, U+2028 and U+2029 escaped, and a `<meta>` CSP admits the two inline scripts by hash |
 | Renderer | force-graph 1.52.0 (MIT), vendored with its licence; `tests/test_graph.py` pins its sha256 |
+
+### The bench (`bench_server.py`, `web/bench.html`, `web/bench/`; reads `.state/`)
+
+| Aspect | Implementation |
+|---|---|
+| Bind | `check_bind` accepts loopback addresses only (`127.0.0.0/8`, `::1`, `localhost`); anything else is refused with "server mode only". `Host` must be `<bound address>:<port>`, `localhost:<port>`, or a name passed with `--allowed-host` |
+| Token | `.state/bench-token`, created `0600` on first run and re-tightened if loosened; `--rotate-token` replaces it. A request carrying `?token=` is checked with `hmac.compare_digest`, answered with a 302 to the same path without the token, and given a `bench_<port>` cookie (`HttpOnly; SameSite=Strict; Path=/`, 30 days). Every other request needs that cookie. Request logging is off because the first request line carries the token |
+| Methods | GET and HEAD only; anything else is 405 |
+| Routes | a static allowlist (`STATIC`), the shell at `/`, `ROUTES` for list and graph endpoints, and `/api/notes/<int>` |
+| API | list endpoints share one envelope, `{generated_at, source_updated_at, stale_after_s, counts, items, next_cursor}`. `counts` are facet counts: each facet is counted under every filter except its own, so picking any counted value returns exactly that many rows (`tests/test_bench.py` walks them all). `ETag` is a hash of the payload without `generated_at`, so a poll that finds nothing new is a 304. A store that is absent answers `{"available": false, "reason"}` |
+| Notes | `/api/notes` filters by `q` (the brain's FTS query, ranked by `bm25`), `kind`, `project`, `tag`, `status` (`open` by default, `resolved`, `superseded`, `all`) and `recalled`, sorts by `relevance`, `newest` or `recalled`, and pages with an offset cursor. Bodies are read for the returned page only; the snippet is cut in Python from the redacted body, because SQLite's `snippet()` cuts at token boundaries and could split a secret so the redactor no longer recognises it. `/api/notes/<id>` adds cites, cited-by, the supersedes chain both ways and references to ids that do not exist |
+| Rules | `/api/rules` reads the `rules` table: statement, scope keys, surfaced and corrected counts, and status (`active` by default, `retired`, `all`) |
+| Brain health | `/api/health/checks` and `/api/health/stores` import `knowledge.brain_health` and `knowledge.stores` lazily, so the bench runs on a workbench without them and reports `brain health not installed` |
+| Redaction | `scanners.redact` runs on every string of every JSON response, and on bodies before titles and snippets are cut. It reads `scanners.SECRET_PATTERNS`, the list `doctor` scans with, so a new pattern serves both |
+| Page | `web/bench.html` plus ES modules in `web/bench/` (a hash router in `main.js`, one module per page), no build step and no library beyond the vendored renderer, which loads only on the Graph page. Pages poll every 30 s while the tab is visible, with `If-None-Match`, and the "updated" line turns amber with a reason when data is older than `stale_after_s` or a fetch fails |
 
 ### Session ledger (`ledger.py` → `.state/ledger.sqlite`)
 
@@ -325,7 +341,8 @@ cap) and `max_search_results` (50 — default `search_knowledge` limit).
 - **One-level repo discovery.** Roots and their immediate children only — no recursive
   repo hunting across the disk.
 - **No LLM calls, no network calls.** Purely local filesystem + SQLite (the only
-  subprocesses are `git` status reads in `work_sources`). The opt-in `graph` command
-  listens on 127.0.0.1 while it runs, makes no outbound connection, and opens the local browser unless `--no-open` is passed.
+  subprocesses are `git` status reads in `work_sources`). The opt-in `bench` command
+  (and its `graph` alias) listens on loopback while it runs and makes no outbound connection.
+  `bench` opens no browser unless `--open` is passed; `graph` keeps its `--no-open`.
 - **No daemon.** The index is a snapshot refreshed on demand (CLI, MCP tool, or the
   SessionStart hook), not a file watcher.

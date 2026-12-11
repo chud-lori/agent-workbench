@@ -4,10 +4,11 @@ import argparse
 from pathlib import Path
 
 from .activity import recent_activity
+from . import bench_server
 from .brain import amend, export, forget, promote, recall, remember, resolve
 from .code_index import code_search, codebase_overview, index_status, rebuild_index, refresh_index
 from .config import WorkbenchConfig, default_config
-from .graph_server import export_html as export_graph, serve as serve_graph
+from .graph_server import export_html as export_graph
 from .knowledge import brief_task, context_for_path, find_service_context, search_knowledge
 from .ledger import claim_path, register_session
 from .mcp_server import serve
@@ -168,10 +169,20 @@ def main(argv: list[str] | None = None) -> int:
     export_cmd = sub.add_parser("export", help="Export all brain notes as markdown")
     export_cmd.add_argument("--out", default=None, help="Optional file path; prints markdown to stdout when omitted")
 
-    graph_cmd = sub.add_parser("graph", help="Serve a read-only graph of the brain on 127.0.0.1")
+    bench_cmd = sub.add_parser("bench", help="Serve the bench, a read-only console over the brain, on loopback")
+    bench_cmd.add_argument("--port", type=int, default=bench_server.DEFAULT_PORT, help="Port (default: %(default)s)")
+    bench_cmd.add_argument("--bind", default="127.0.0.1", help="Loopback address to listen on (default: 127.0.0.1)")
+    bench_cmd.add_argument(
+        "--allowed-host", action="append", default=[], metavar="HOST",
+        help="Also accept this Host header, e.g. a local alias for this machine; repeatable",
+    )
+    bench_cmd.add_argument("--open", action="store_true", help="Open the bench in the default browser")
+    bench_cmd.add_argument("--rotate-token", action="store_true", help="Replace the saved token; earlier links stop working")
+    graph_cmd = sub.add_parser("graph", help="Open the bench's graph page on 127.0.0.1, or export the graph")
     graph_cmd.add_argument("--port", type=int, default=0, help="Port on 127.0.0.1 (default: any free port)")
     graph_cmd.add_argument("--no-open", action="store_true", help="Print the URL without opening a browser")
     graph_cmd.add_argument("--export", default=None, metavar="FILE", help="Write one self-contained HTML file instead of serving")
+    graph_cmd.add_argument("--no-redact", action="store_true", help="With --export, keep secrets the redactor would mask")
 
     sub.add_parser("mcp-server", help="Run stdio MCP server")
 
@@ -283,16 +294,21 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "export":
         report = export(args.out, config)
         print(dump_json(report) if args.out else report["markdown"])
+    elif args.command == "bench":
+        return bench_server.serve(
+            config, args.port, args.bind, tuple(args.allowed_host), args.open, args.rotate_token
+        )
     elif args.command == "graph":
         if not args.export:
-            return serve_graph(config, args.port, not args.no_open)
-        report = export_graph(config, args.export)
+            return bench_server.serve(config, args.port, open_browser=not args.no_open, page="#/graph")
+        report = export_graph(config, args.export, redact=not args.no_redact)
         if report.get("error"):
             print(f"Error: {report['error']}")
             return 1
+        masked = "Secrets the redactor recognises are masked, but " if not args.no_redact else "Nothing is redacted: "
         print(
             f"Wrote {report['notes']} notes and {report['edges']} links to {report['path']}.\n"
-            "Warning: the file holds the full text of every exported note, resolved and superseded included. "
+            f"Warning: {masked}the file holds the full text of every exported note, resolved and superseded included. "
             "Share it only where you would share the brain itself."
         )
     elif args.command == "mcp-server":
