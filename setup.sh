@@ -4,9 +4,22 @@
 # skills, and builds the code index.
 # Idempotent — re-running upgrades in place and never duplicates anything.
 # Requires python3 >= 3.10; no other dependencies.
+#
+# Usage: ./setup.sh [--notify]
+#   --notify  also install a job that shows a desktop notification when a
+#             reminder falls due (launchd on macOS, systemd or cron on Linux).
+#             Off by default; ./uninstall.sh removes it.
 set -euo pipefail
 cd "$(dirname "$0")"
 WORKBENCH="$(pwd)"
+
+NOTIFY=n
+for arg in "$@"; do
+  case "$arg" in
+    --notify) NOTIFY=y ;;
+    *) echo "unknown option: $arg (usage: ./setup.sh [--notify])" >&2; exit 2 ;;
+  esac
+done
 
 MARK_START="<!-- agent-workbench:start -->"
 MARK_END="<!-- agent-workbench:end -->"
@@ -410,6 +423,12 @@ if [ -f "$WORKBENCH/.state/index.sqlite" ]; then
   fi
 elif ask "Build the code index now?" "y"; then
   python3 "$WORKBENCH/run_cli.py" index
+fi
+
+# --- Reminder notifications (opt-in) -------------------------------------------
+if [ "$NOTIFY" = "y" ]; then
+  step "Reminder notifications"
+  python3 "$WORKBENCH/harness/install_notify.py"
 fi
 
 step "Done"
