@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -33,6 +35,18 @@ HOOK_SPECS = [
     ("SubagentStart", None, "subagent-recall.sh", 10, "Recalling brain notes for subagent"),
     ("PostModelSwitch", None, "model-switch.sh", 10, "Loading model guidance"),
 ]
+# Claude Code before these versions shows an "Unknown hook event" warning on every session.
+MIN_VERSIONS = {"PostModelSwitch": (2, 1, 251)}
+
+
+def _claude_version(claude: str) -> tuple[int, ...] | None:
+    """The installed Claude Code version, or None when it cannot be run or read."""
+    try:
+        out = subprocess.run([claude, "--version"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
+    return tuple(int(part) for part in match.groups()) if match else None
 
 
 def _load(path: Path) -> dict:
@@ -49,12 +63,17 @@ def _is_ours(hook: dict, script: str) -> bool:
     return f"harness/hooks/{script}" in command
 
 
-def install(settings_path: Path) -> list[str]:
+def install(settings_path: Path, claude: str = "claude") -> list[str]:
     cfg = _load(settings_path)
     hooks = cfg.setdefault("hooks", {})
     changes: list[str] = []
+    version = _claude_version(claude)
 
     for event, matcher, script, timeout, status in HOOK_SPECS:
+        if version is not None and event in MIN_VERSIONS and version < MIN_VERSIONS[event]:
+            needed = ".".join(map(str, MIN_VERSIONS[event]))
+            print(f"{event}: skipped {script}, needs Claude Code {needed} or later", file=sys.stderr)
+            continue
         command = f"bash {WORKBENCH}/harness/hooks/{script}"
         desired_entry_fields = {"matcher": matcher} if matcher else {}
         desired_hook = {
