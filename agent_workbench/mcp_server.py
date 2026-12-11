@@ -9,6 +9,7 @@ from .brain import amend, export, forget, get_notes, promote, recall, remember, 
 from .code_index import code_search, codebase_overview, index_status, rebuild_index, refresh_index
 from .config import default_config
 from .graph import stats as graph_stats
+from .guards import guard_report
 from .knowledge import WEEKLY_CHECKS, brain_health, brief_task, find_service_context, search_knowledge
 from .repo_state import repo_state
 from .rules import context_view, forget_rule, remember_rule, rule_feedback, rules_in_force
@@ -244,6 +245,10 @@ TOOLS: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
         },
     },
+    "guard_report": {
+        "description": "Guard telemetry, read-only: deny, ask, warn and log counts per guard rule for 24 h and 7 d with the last time and session each fired, telemetry gaps (events that could not be written), sessions whose standing instructions, SessionStart hook or workbench HEAD changed since they started (they should restart), sessions that ran more than one version of the guard code, and sessions that fired guards or claimed files without registering at SessionStart (unguarded:bare).",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
     "find_service_context": {
         "description": "Find likely repo/service context and commands for a service name.",
         "inputSchema": {
@@ -398,6 +403,7 @@ def serve() -> int:
         "brain_export": lambda args: export(args.get("path"), default_config()),
         "brain_graph": lambda args: graph_stats(args.get("project"), default_config()),
         "brain_health": lambda args: brain_health(checks=args.get("checks") or (WEEKLY_CHECKS if args.get("weekly") else None)),
+        "guard_report": lambda args: guard_report(default_config()),
         "work_sources_status": lambda args: work_sources_status(default_config()),
     }
     for line in sys.stdin:

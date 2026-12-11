@@ -145,6 +145,8 @@ Per-repo metadata (dominant language by suffix count, present package files) fee
 | Reader | `brief_task` only: a code hit whose file another session claimed within `CLAIM_TTL_SECONDS` (a week) adds a `warnings` line with the owner's short id and the claim's age. The caller's `session_id`, printed by `session-start.sh`, excludes its own claims. Warn-only, because a session that exits never releases its claims |
 | Expiry | each claim write deletes claims older than the TTL, and the reader ignores them. Session rows are never collected and `transcript_path` is not recorded |
 | Not the brain | no status, owner assignment or history: a claim is a lock with an expiry. Anything worth keeping is stored with `brain_remember` |
+| Guard events | `guard_events` (indexed on `(rule, ts)`, `session_id`, `run_id`), `guard_daily` and `session_fingerprints`, written only by `harness/hooks/lib/guard_log.py`. The guard imports it after printing its decision, so a failed write counts a gap and never changes the decision. `run_id`, `cue_id` and `chain_id` stay null until something sets them |
+| Guard report | `guards.guard_report` opens the ledger read-only and loads `guard_log.py` by path, so its fingerprints and pattern ids are computed by the same code the hooks run. Unguarded sessions are derived at read time, not stored, so one deny or ask stays one row |
 
 ### Contextual rules (`rules.py` → same `.state/brain.sqlite`)
 
