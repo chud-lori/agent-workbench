@@ -11,10 +11,10 @@ from .graph_server import export_html as export_graph, serve as serve_graph
 from .knowledge import brief_task, context_for_path, find_service_context, search_knowledge
 from .ledger import claim_path, register_session
 from .mcp_server import serve
-from .prompt_recall import pop_spawn_prompt, prompt_hits, stash_spawn_prompt
+from .prompt_recall import pop_spawn_prompt, prompt_hits, record_rules_shown, rules_shown, stash_spawn_prompt
 from .reminders import notify_due, reminder_brief
 from .repo_state import repo_state
-from .rules import context_view, forget_rule, remember_rule, rule_feedback, rules_in_force
+from .rules import context_view, forget_rule, remember_rule, repair_rules, rule_feedback, rules_in_force
 from .scanners import doctor_report, format_report, mcp_health, report_json
 from .util import dump_json
 from .work_sources import work_sources_status
@@ -130,9 +130,18 @@ def main(argv: list[str] | None = None) -> int:
     rule_context_cmd = sub.add_parser("rule-context", help="Rules and health flags for one context key")
     rule_context_cmd.add_argument("key")
 
-    sub.add_parser(
+    rules_brief_cmd = sub.add_parser(
         "rules-brief", help="Compact lines for the rules whose scope matches this repo (used by the UserPromptSubmit hook)"
     )
+    rules_brief_cmd.add_argument("--session", default=None, help="Hook session_id; a rule is not repeated within it")
+    rules_brief_cmd.add_argument(
+        "--fresh", action="store_true", help="Forget the rules this session was shown first (after compact or clear)"
+    )
+
+    rules_repair_cmd = sub.add_parser(
+        "rules-repair", help="Split why/example swallowed into a rule statement back out; a dry run unless --apply"
+    )
+    rules_repair_cmd.add_argument("--apply", action="store_true", help="Write the repairs (run export first)")
 
     recall_brief_cmd = sub.add_parser(
         "recall-brief", help="Compact top-hit note lines for a prompt (used by the UserPromptSubmit hook)"
@@ -273,9 +282,11 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "rule-context":
         print(dump_json(context_view(args.key, config)))
     elif args.command == "rules-brief":
-        brief_text = _rules_brief(config)
+        brief_text = _rules_brief(config, args.session, args.fresh)
         if brief_text:
             print(brief_text)
+    elif args.command == "rules-repair":
+        print(_format_repairs(repair_rules(args.apply, config)))
     elif args.command == "session-register":
         register_session(args.session_id, args.cwd, config)
     elif args.command == "claim-edit":
@@ -327,12 +338,18 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def _rules_brief(config: WorkbenchConfig) -> str:
+RULE_STATEMENT_CHARS = 200
+# Claude Code previews only 2,000 chars of a hook output over 10,000, and recall shares this hook.
+RULES_BRIEF_CHARS = 1200
+
+
+def _rules_brief(config: WorkbenchConfig, session_id: str | None = None, fresh: bool = False) -> str:
     """Rules whose scope matches the current repo and branch, as compact lines for a hook.
 
     Matched on scope only: trigger words are common enough to fire a rule on
     unrelated prompts. Not threshold-gated, because the short prompts that
     inject no notes ("yes", "go") are where an unrepeated rule gets forgotten.
+    With a session, each rule is shown once until fresh starts the session over.
     """
     import subprocess
 
@@ -360,15 +377,54 @@ def _rules_brief(config: WorkbenchConfig) -> str:
         pass
     report = rules_in_force(context=context, limit=5, config=config)
     found = report.get("rules") or []
-    if not found:
-        return ""
+    if session_id and not fresh:
+        shown_before = rules_shown(session_id, config)
+        found = [rule for rule in found if rule["id"] not in shown_before]
     lines = ["Rules in force here (brain_context <key> for the full picture):"]
+    shown: list[int] = []
     for rule in found:
         statement = " ".join(str(rule.get("statement", "")).split())
-        lines.append(f"- [rule#{rule['id']}] ({rule.get('scope')}) {statement}")
+        if len(statement) > RULE_STATEMENT_CHARS:
+            statement = statement[: RULE_STATEMENT_CHARS - 3].rstrip() + "..."
+        line = f"- [rule#{rule['id']}] ({rule.get('scope')}) {statement}"
+        # A rule that does not fit stays unshown, so the next prompt carries it.
+        if len("\n".join([*lines, line])) > RULES_BRIEF_CHARS:
+            break
+        lines.append(line)
+        shown.append(rule["id"])
+    if session_id:
+        record_rules_shown(session_id, shown, config, replace=fresh)
+    if not shown:
+        return ""
     if report.get("conflicts"):
-        lines.append(f"- conflicting rules at equal specificity: {report['conflicts']} — say which you followed")
+        conflict = f"- conflicting rules at equal specificity: {report['conflicts']} — say which you followed"
+        if len("\n".join([*lines, conflict])) <= RULES_BRIEF_CHARS:
+            lines.append(conflict)
     return "\n".join(lines)
+
+
+def _format_repairs(report: dict) -> str:
+    repairs = report["repairs"]
+    if not repairs:
+        return "No rule has arguments swallowed into its statement."
+    lines = []
+    for repair in repairs:
+        lines.append(f"rule#{repair['id']}")
+        for field, value in repair["after"].items():
+            if repair["before"][field]:
+                lines.extend(_diff_lines("-", field, repair["before"][field]))
+            lines.extend(_diff_lines("+", field, value))
+        lines.append("")
+    if report["applied"]:
+        lines.append(f"Repaired {len(repairs)} rule(s).")
+    else:
+        lines.append(f"Dry run: {len(repairs)} rule(s) would change. Run export first, then rules-repair --apply.")
+    return "\n".join(lines)
+
+
+def _diff_lines(sign: str, field: str, value: str) -> list[str]:
+    first, *rest = value.splitlines() or [""]
+    return [f"{sign} {field}: {first}", *(f"{sign}   {line}" for line in rest)]
 
 
 def _recall_brief(prompt: str, config: WorkbenchConfig, session_id: str | None = None) -> str:
