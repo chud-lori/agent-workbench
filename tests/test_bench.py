@@ -15,7 +15,7 @@ from urllib.parse import urlencode
 
 from agent_workbench import bench_server, brain, knowledge, rules
 from agent_workbench.config import WorkbenchConfig
-from agent_workbench.scanners import redact
+from agent_workbench.scanners import redact, scan_secrets
 
 REPO = Path(__file__).resolve().parents[1]
 ENVELOPE = {"generated_at", "source_updated_at", "stale_after_s", "counts", "items", "next_cursor"}
@@ -83,6 +83,17 @@ class RedactTests(unittest.TestCase):
     def test_aws_and_slack(self) -> None:
         self.assertEqual(redact("AKIA" + "ABCDEFGHIJKLMNOP"), "[redacted]")
         self.assertEqual(redact("xox" + "b-1234567890-abcdefghijklmnop"), "[redacted]")
+
+    def test_env_example_placeholder_is_masked_but_not_a_doctor_finding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".env.example").write_text("API_KEY=xyz\nDB_PASSWORD=changeme\n")
+            config = WorkbenchConfig(
+                repo_root=root, projects_root=root, codex_home=root / "codex", claude_home=root / "claude",
+                work_mcp_root=root / "work-mcp", workbench_home=root / "state",
+            )
+            self.assertEqual([finding.title for finding in scan_secrets(config)], [])
+        self.assertEqual(redact("API_KEY=xyz"), "API_KEY=[redacted]")
 
     def test_masking_is_idempotent(self) -> None:
         text = f"Bearer {GH_TOKEN} and API_KEY={GH_TOKEN}"

@@ -38,6 +38,11 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "Generic API token assignment",
         re.compile(r"(?i)\b(api[_-]?key|secret|token|password)\b\s*[:=]\s*['\"](?P<secret>[^'\"]{12,})['\"]"),
     ),
+]
+# Broader shapes for masking text the bench shows. Doctor does not scan with them: a
+# placeholder such as API_KEY=xyz in a .env.example would be a false critical finding.
+REDACT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    *SECRET_PATTERNS,
     ("Bearer token", re.compile(r"(?i)\bbearer\s+(?P<secret>[A-Za-z0-9._~+/=-]{16,})")),
     ("URL with a password", re.compile(r"(?i)\b(?!mongodb)[a-z][a-z0-9+.-]*://(?P<secret>[^\s/?#@:]+:[^\s/?#@]+)@")),
     ("GitHub token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\b")),
@@ -45,7 +50,7 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("JSON Web Token", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
     (
         "Secret in a KEY=value line",
-        re.compile(r"\b[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|KEY)[A-Z0-9_]*=(?P<secret>(?![0-9]+\b)[^\s'\"]{4,})"),
+        re.compile(r"\b[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|KEY)[A-Z0-9_]*=(?P<secret>(?![0-9]+\b)[^\s'\"]+)"),
     ),
 ]
 REDACTED = "[redacted]"
@@ -217,8 +222,8 @@ def scan_secrets(config: WorkbenchConfig) -> list[Finding]:
 
 
 def redact(text: str) -> str:
-    """Mask every SECRET_PATTERNS match; a pattern with a `secret` group keeps the text around it."""
-    for _label, pattern in SECRET_PATTERNS:
+    """Mask every REDACT_PATTERNS match; a pattern with a `secret` group keeps the text around it."""
+    for _label, pattern in REDACT_PATTERNS:
         text = pattern.sub(_mask, text)
     return text
 
