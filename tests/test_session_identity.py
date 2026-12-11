@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from agent_workbench import ledger
+from agent_workbench import ledger, rules
 from agent_workbench.brain import remember
 from agent_workbench.config import WorkbenchConfig
 
@@ -158,6 +158,21 @@ class HookSessionTests(unittest.TestCase):
         self.assertNotIn(f"#{note['id']}", second.stdout)
         other = self._hook("prompt-recall.sh", {**prompt, "session_id": "another-session"})
         self.assertIn(f"#{note['id']}", other.stdout)
+
+    def test_a_rule_is_shown_once_per_session_and_again_after_compact(self) -> None:
+        config = WorkbenchConfig(workbench_home=self.state)
+        rule = rules.remember_rule("state the assumption before the change", config=config)
+        marker = f"[rule#{rule['id']}]"
+        prompt = {"session_id": SID, "prompt": "go"}
+        self.assertIn(marker, self._hook("prompt-recall.sh", prompt).stdout)
+        self.assertNotIn(marker, self._hook("prompt-recall.sh", prompt).stdout)
+        resumed = self._hook("session-start.sh", {"session_id": SID, "source": "resume"})
+        self.assertNotIn(marker, resumed.stdout)
+        compacted = self._hook("session-start.sh", {"session_id": SID, "source": "compact"})
+        self.assertIn(marker, compacted.stdout)
+        self.assertNotIn(marker, self._hook("prompt-recall.sh", prompt).stdout)
+        cleared = self._hook("session-start.sh", {"session_id": SID, "source": "clear"})
+        self.assertIn(marker, cleared.stdout)
 
     def test_stop_hook_blocks_once_then_allows(self) -> None:
         blocked = self._hook("stop-memory-checkpoint.sh", {"session_id": SID, "stop_hook_active": False})

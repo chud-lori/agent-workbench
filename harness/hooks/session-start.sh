@@ -7,8 +7,8 @@
 # break session start: every step is best-effort and the script always exits 0.
 #
 # Install: ./setup.sh (or python3 harness/install_hooks.py). Registered with
-# matcher "startup|resume|compact" so the brain re-primes after a context
-# compaction instead of fading mid-session.
+# matcher "startup|resume|clear|compact" so the brain re-primes after a context
+# compaction or clear instead of fading mid-session.
 
 # Resolve the workbench root from this script's own location (harness/hooks/ -> repo root).
 WORKBENCH="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)" || exit 0
@@ -21,6 +21,14 @@ if [ -n "$HOOK_SESSION_ID" ]; then
     python3 "$WORKBENCH/run_cli.py" session-register "$HOOK_SESSION_ID" --cwd "$PWD" >/dev/null 2>&1 || true
     # brief_task needs it to tell this session's file claims from another's.
     echo "This session's id: $HOOK_SESSION_ID (pass it as session_id to brief_task)."
+fi
+
+# --- Rules after compact or clear ---------------------------------------------
+# The prompt hook shows each rule once per session, and a compacted or cleared
+# context no longer holds them, so show them again and restart that record.
+source_pattern='"source"[[:space:]]*:[[:space:]]*"(compact|clear)"'
+if [ -n "$HOOK_SESSION_ID" ] && [[ $HOOK_PAYLOAD =~ $source_pattern ]]; then
+    python3 "$WORKBENCH/run_cli.py" rules-brief --session "$HOOK_SESSION_ID" --fresh 2>/dev/null || true
 fi
 
 # --- Recent brain notes -----------------------------------------------------

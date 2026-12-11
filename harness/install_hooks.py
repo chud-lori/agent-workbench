@@ -21,10 +21,10 @@ from pathlib import Path
 WORKBENCH = Path(__file__).resolve().parents[1]
 
 # (event, matcher, script name, timeout, status message)
-# SessionStart matches resume|compact too so the brain re-primes after a
-# context compaction instead of fading mid-session.
+# SessionStart matches resume|clear|compact too so the brain re-primes after a
+# context compaction or clear instead of fading mid-session.
 HOOK_SPECS = [
-    ("SessionStart", "startup|resume|compact", "session-start.sh", 20, "Loading brain notes"),
+    ("SessionStart", "startup|resume|clear|compact", "session-start.sh", 20, "Loading brain notes"),
     ("UserPromptSubmit", None, "prompt-recall.sh", 10, "Recalling brain notes"),
     ("Stop", None, "stop-memory-checkpoint.sh", 10, "Memory checkpoint"),
     ("PreToolUse", "Bash", "pretooluse-guard.sh", 10, "Guard check"),

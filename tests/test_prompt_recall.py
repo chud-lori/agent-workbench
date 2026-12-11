@@ -98,5 +98,46 @@ class RulesBriefTests(unittest.TestCase):
             self.assertIn("run the whole suite", cli._rules_brief(config))
 
 
+    def test_a_rule_shown_once_in_a_session_is_not_shown_again_until_fresh(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = WorkbenchConfig(workbench_home=Path(tmp))
+            rule_id = rules.remember_rule("holds everywhere", config=config)["id"]
+            marker = f"[rule#{rule_id}]"
+            self.assertIn(marker, cli._rules_brief(config, "s1"))
+            self.assertEqual(cli._rules_brief(config, "s1"), "")
+            self.assertIn(marker, cli._rules_brief(config, "s2"))
+            self.assertIn(marker, cli._rules_brief(config, "s1", fresh=True))
+            self.assertEqual(cli._rules_brief(config, "s1"), "")
+            self.assertIn(marker, cli._rules_brief(config))
+
+    def test_a_long_statement_is_cut_behind_its_rule_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = WorkbenchConfig(workbench_home=Path(tmp))
+            statement = " ".join(f"word{n}" for n in range(80))
+            rule_id = rules.remember_rule(statement, config=config)["id"]
+            line = cli._rules_brief(config).splitlines()[1]
+            shown = line.split(") ", 1)[1]
+            self.assertTrue(line.startswith(f"- [rule#{rule_id}] "))
+            self.assertLessEqual(len(shown), cli.RULE_STATEMENT_CHARS)
+            self.assertTrue(shown.endswith("..."))
+            self.assertTrue(statement.startswith(shown[:-3]))
+
+    def test_the_brief_from_sixty_rules_fits_its_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = WorkbenchConfig(workbench_home=Path(tmp))
+            repo = Path(__file__).resolve().parents[1].name
+            for n in range(60):
+                statement = " ".join(f"r{n}w{k}" for k in range(100))[:590]
+                scope = [f"repo:{repo}"] if n % 2 else ["workstream:elsewhere"] if n % 3 else None
+                self.assertTrue(rules.remember_rule(statement, scope=scope, config=config)["stored"])
+            shown: list[str] = []
+            for _ in range(3):
+                brief = cli._rules_brief(config, "s1")
+                self.assertLessEqual(len(brief), 1200)
+                shown.extend(line.split("]", 1)[0] for line in brief.splitlines()[1:])
+            self.assertEqual(len(shown), 5)
+            self.assertEqual(len(set(shown)), 5)
+
+
 if __name__ == "__main__":
     unittest.main()
