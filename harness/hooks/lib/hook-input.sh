@@ -4,6 +4,11 @@
 # HOOK_ERROR_LOG is where a hook sends stderr it must not show but must keep.
 
 HOOK_ERROR_LOG="${AGENT_WORKBENCH_STATE_DIR:-$WORKBENCH/.state}/hook-errors.log"
+# A 2>> redirect that cannot open its file makes bash skip the whole command, so fall back to /dev/null.
+if ! { [ -f "$HOOK_ERROR_LOG" ] && [ -w "$HOOK_ERROR_LOG" ]; } \
+    && ! { [ ! -e "$HOOK_ERROR_LOG" ] && [ -d "${HOOK_ERROR_LOG%/*}" ] && [ -w "${HOOK_ERROR_LOG%/*}" ]; }; then
+    HOOK_ERROR_LOG=/dev/null
+fi
 
 read_hook_input() {
     HOOK_PAYLOAD="$(cat)"
