@@ -5,19 +5,24 @@
 # Idempotent — re-running upgrades in place and never duplicates anything.
 # Requires python3 >= 3.10; no other dependencies.
 #
-# Usage: ./setup.sh [--notify]
+# Usage: ./setup.sh [--notify] [--crew]
 #   --notify  also install a job that shows a desktop notification when a
 #             reminder falls due (launchd on macOS, systemd or cron on Linux).
 #             Off by default; ./uninstall.sh removes it.
+#   --crew    also install the hooks that record each session's state, and wrap
+#             the status line to record rate-limit usage. Off by default;
+#             ./uninstall.sh removes them and restores the status line.
 set -euo pipefail
 cd "$(dirname "$0")"
 WORKBENCH="$(pwd)"
 
 NOTIFY=n
+CREW=n
 for arg in "$@"; do
   case "$arg" in
     --notify) NOTIFY=y ;;
-    *) echo "unknown option: $arg (usage: ./setup.sh [--notify])" >&2; exit 2 ;;
+    --crew) CREW=y ;;
+    *) echo "unknown option: $arg (usage: ./setup.sh [--notify] [--crew])" >&2; exit 2 ;;
   esac
 done
 
@@ -109,7 +114,11 @@ if [ "$DO_CLAUDE" = "y" ]; then
     info "  claude mcp add --scope user agent-workbench python3 '$WORKBENCH/run_mcp.py'"
   fi
   install_instructions "$HOME/.claude/CLAUDE.md"
-  python3 "$WORKBENCH/harness/install_hooks.py"
+  if [ "$CREW" = "y" ]; then
+    python3 "$WORKBENCH/harness/install_hooks.py" --crew
+  else
+    python3 "$WORKBENCH/harness/install_hooks.py"
+  fi
 
   # Skills: symlink each harness/skills/<name> into ~/.claude/skills so repo
   # updates flow through without re-running setup.
