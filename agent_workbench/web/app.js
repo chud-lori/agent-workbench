@@ -10,9 +10,9 @@
   const MIN_HIT_PX = 8;
   const LABELLED_HUBS = 10;
   const MAX_FIT_ZOOM = 8;
+  const LABEL_CHARS = 64;
 
   const $ = (id) => document.getElementById(id);
-  const token = new URLSearchParams(location.search).get('token') || '';
   const embedded = $('graph-data');
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
   const darkScheme = matchMedia('(prefers-color-scheme: dark)');
@@ -31,6 +31,9 @@
   let hubs = new Set();
   let hoverId = null;
   let searchRun = 0;
+  let fitted = false;
+  // Set by the bench, which refetches a server-side cut instead of focusing on the loaded notes.
+  const host = {};
 
   function el(tag, text, className) {
     const node = document.createElement(tag);
@@ -48,7 +51,7 @@
   }
 
   function api(path) {
-    return fetch(path + (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token)).then((response) => {
+    return fetch(path).then((response) => {
       if (!response.ok) throw new Error('HTTP ' + response.status);
       return response.json();
     });
@@ -155,6 +158,7 @@
     const total = data.nodes.length.toLocaleString();
     let summary = visible.nodes.length.toLocaleString() + ' of ' + total + ' notes, ' + count(visible.links.length, 'link');
     if (focus) summary += '. Focused on ' + ref(byId.get(focus.id)) + ', ' + count(focus.hops, 'hop');
+    if (data.truncated) summary += ' (cut to the ' + count(data.nodes.length, 'closest note') + ')';
     $('summary').textContent = summary;
     if (!data.nodes.length) {
       showStageMessage('This brain has no notes yet. Store one with brain_remember or run_cli.py remember, then reload.');
@@ -312,7 +316,7 @@
     ctx.strokeStyle = theme.surface;
     ctx.fillStyle = theme.ink;
     for (const node of nodes) {
-      const title = node.title.length > 40 ? node.title.slice(0, 39) + '…' : node.title;
+      const title = node.title.length > LABEL_CHARS ? node.title.slice(0, LABEL_CHARS - 1) + '…' : node.title;
       const width = ctx.measureText(title).width;
       const top = node.y + Math.sqrt(1 + node.cited_by) * 3 + 2 / scale;
       const box = { left: node.x - width / 2, right: node.x + width / 2, top, bottom: top + height };
@@ -357,6 +361,13 @@
     card.hidden = false;
   }
 
+  function stamp(epoch) {
+    const at = new Date(epoch * 1000);
+    const days = Math.round((at.getTime() - Date.now()) / 86400000);
+    const relative = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' }).format(days, 'day');
+    return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(at) + ' (' + relative + ')';
+  }
+
   function motionMs(ms) {
     return reducedMotion.matches ? 0 : ms;
   }
@@ -373,7 +384,7 @@
     const rows = [
       ['Project', node.project || 'none'],
       ['Tags', node.tags.join(' ') || 'none'],
-      ['Stored', new Date(node.created_at * 1000).toLocaleDateString('en-CA')],
+      ['Stored', stamp(node.created_at)],
       ['Status', [node.resolved ? 'resolved' : 'open', node.superseded_by ? 'superseded by #' + node.superseded_by : '',
         shown ? '' : 'hidden by filters'].filter(Boolean).join(', ')],
     ];
@@ -384,7 +395,7 @@
       body.textContent = node.content;
     } else {
       body.textContent = 'Loading the note…';
-      api('note/' + id).then((full) => {
+      api('/api/notes/' + id).then((full) => {
         if (selectedId === id) body.textContent = full.content;
       }).catch((error) => {
         if (selectedId === id) body.textContent = 'Could not load this note (' + error.message + '). Is the server still running?';
@@ -422,7 +433,9 @@
   }
 
   function toggleFocus() {
-    focus = focus && focus.id === selectedId ? null : { id: selectedId, hops: Number($('hops').value) };
+    const next = focus && focus.id === selectedId ? null : { id: selectedId, hops: Number($('hops').value) };
+    if (host.refocus) return host.refocus(next);
+    focus = next;
     render();
     select(selectedId, false);
     fg.zoomToFit(motionMs(400), 40);
@@ -434,7 +447,7 @@
     $('resolved').checked = false;
     $('superseded').checked = false;
     $('unlinked').checked = false;
-    focus = null;
+    if (!host.refocus) focus = null;
     render();
   }
 
@@ -445,7 +458,9 @@
       render();
       return;
     }
-    const found = embedded ? Promise.resolve(localSearch(query)) : api('search.json?q=' + encodeURIComponent(query)).then((r) => r.ids);
+    const found = embedded
+      ? Promise.resolve(localSearch(query))
+      : api('/api/notes?status=all&limit=200&q=' + encodeURIComponent(query)).then((r) => r.items.map((item) => item.id));
     found.then((ids) => {
       if (run !== searchRun) return;
       matches = new Set(ids.filter((id) => byId.has(id)));
@@ -478,12 +493,13 @@
       projectCounts.set(node.project, (projectCounts.get(node.project) || 0) + 1);
       node.tags.forEach((tag) => tags.add(tag));
     }
+    const hiddenKinds = new Set(KINDS.filter((kind) => $('kind-' + kind) && !$('kind-' + kind).checked));
     $('kinds').replaceChildren(...KINDS.map((kind) => {
       const label = el('label');
       const box = el('input');
       box.type = 'checkbox';
       box.id = 'kind-' + kind;
-      box.checked = true;
+      box.checked = !hiddenKinds.has(kind);
       box.addEventListener('change', render);
       label.append(box, swatch(theme.slots[KINDS.indexOf(kind)]), kind + ' ' + (kindCounts.get(kind) || 0).toLocaleString());
       return label;
@@ -492,11 +508,14 @@
     // A project keeps its colour whatever the filters, so the slot is fixed by its size in the whole brain.
     projectSlot = new Map(byCount.slice(0, SLOTS).map(([name], slot) => [name, slot]));
     const select = $('project');
+    const chosen = select.value;
+    select.replaceChildren(select.options[0]);
     for (const [name, notes] of [...projectCounts].sort((a, b) => a[0].localeCompare(b[0]))) {
       const option = el('option', (name || 'no project') + ' (' + notes.toLocaleString() + ')');
       option.value = name;
       select.append(option);
     }
+    select.value = chosen;
     $('tag-list').replaceChildren(...[...tags].sort().map((tag) => {
       const option = el('option');
       option.value = tag;
@@ -560,9 +579,8 @@
       card.style.left = Math.min(event.clientX - box.left + 12, box.width - card.offsetWidth - 8) + 'px';
       card.style.top = Math.min(event.clientY - box.top + 12, box.height - card.offsetHeight - 8) + 'px';
     });
-    let fitted = false;
     fg.onEngineStop(() => {
-      if (!fitted && !matches && !focus) fg.zoomToFit(motionMs(300), 40);
+      if (!fitted && !matches) fg.zoomToFit(motionMs(300), 40);
       fitted = true;
     });
     new ResizeObserver(() => fg.width(stage.parentElement.clientWidth).height(stage.parentElement.clientHeight))
@@ -577,6 +595,7 @@
     $('focus').addEventListener('click', toggleFocus);
     $('hops').addEventListener('change', () => {
       if (!focus) return;
+      if (host.refocus) return host.refocus({ id: focus.id, hops: Number($('hops').value) });
       focus.hops = Number($('hops').value);
       render();
       fg.zoomToFit(motionMs(400), 40);
@@ -593,9 +612,21 @@
   }
 
   function load(payload) {
+    const refocused = payload.focus !== data.focus || payload.whole !== data.whole;
     data = payload;
     byId = new Map(data.nodes.map((node) => [node.id, node]));
-    start();
+    if (refocused) fitted = false;
+    // A server-side cut arrives already centred on its note, so the page opens focused on it.
+    focus = typeof data.focus === 'number' && byId.has(data.focus) ? { id: data.focus, hops: data.hops } : null;
+    if (focus) $('hops').value = String(focus.hops);
+    if (selectedId !== null && !byId.has(selectedId)) closeNote();
+    if (fg) {
+      buildControls();
+      render();
+    } else {
+      start();
+    }
+    if (focus && (refocused || selectedId === null)) select(focus.id, false);
   }
 
   if (typeof ForceGraph !== 'function') {
@@ -604,9 +635,11 @@
   } else if (embedded) {
     load(JSON.parse(embedded.textContent));
   } else {
-    api('graph.json').then(load).catch((error) => {
-      $('summary').textContent = 'Could not load the graph.';
-      $('stage-message').textContent = 'Could not load the graph (' + error.message + '). The server may have stopped, or this link is from an earlier run: start run_cli.py graph again and open the new link.';
+    window.BrainGraph = Object.assign(host, {
+      load,
+      recolour: () => fg && recolour(),
+      pause: () => fg && fg.pauseAnimation(),
+      resume: () => fg && fg.resumeAnimation(),
     });
   }
 })();

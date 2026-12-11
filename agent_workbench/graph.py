@@ -10,11 +10,15 @@ from typing import Any
 
 from .brain import VALID_KINDS
 from .config import WorkbenchConfig, default_config
+from .scanners import redact
 
 REF_PATTERN = re.compile(r"\b(?:brain|" + "|".join(sorted(VALID_KINDS)) + r")#(\d+)")
 TITLE_CHARS = 120
 SAMPLE_SIZE = 20
 MOST_CITED = 10
+# A focused cut stays well under 50 KB even when every title is full length.
+CUT_NODES = 100
+CUT_EDGES = 300
 
 
 def connect_readonly(path: Path) -> sqlite3.Connection:
@@ -96,9 +100,54 @@ def build(
     return {"nodes": list(nodes.values()), "edges": edges, "dangling": dangling, "stats": stats}
 
 
-def note(conn: sqlite3.Connection, note_id: int) -> dict[str, Any] | None:
-    row = conn.execute("select rowid, kind, content from notes where rowid=?", (note_id,)).fetchone()
-    return {"id": row[0], "kind": row[1], "content": row[2]} if row else None
+def redact_text(data: dict[str, Any]) -> dict[str, Any]:
+    """Mask secrets in every node's text; titles are re-cut from the masked body, so a cut cannot split a secret."""
+    titles: dict[int, str] = {}
+    for node in data["nodes"]:
+        node["content"] = redact(node["content"])
+        node["title"] = titles[node["id"]] = _title(node["content"])
+        node["project"] = redact(node["project"])
+        node["tags"] = [redact(tag) for tag in node["tags"]]
+    for entry in data["stats"]["most_cited"]:
+        entry["title"] = titles[entry["id"]]
+        entry["project"] = redact(entry["project"])
+    return data
+
+
+def neighbourhood(data: dict[str, Any], focus: int, hops: int) -> dict[str, Any]:
+    """The notes within `hops` links of `focus`, nearest and most cited first, capped at CUT_NODES."""
+    by_id = {node["id"]: node for node in data["nodes"]}
+    if focus not in by_id:
+        return {**data, "nodes": [], "edges": [], "dangling": [], "focus": focus, "hops": hops, "truncated": False}
+    adjacent: dict[int, set[int]] = {}
+    for edge in data["edges"]:
+        adjacent.setdefault(edge["source"], set()).add(edge["target"])
+        adjacent.setdefault(edge["target"], set()).add(edge["source"])
+    kept = [focus]
+    seen = {focus}
+    frontier = [focus]
+    truncated = False
+    for _ in range(hops):
+        reached = {other for note_id in frontier for other in adjacent.get(note_id, ()) if other not in seen}
+        ranked = sorted(reached, key=lambda note_id: (-by_id[note_id]["cited_by"], note_id))
+        room = CUT_NODES - len(kept)
+        truncated = truncated or len(ranked) > room
+        frontier = ranked[:room]
+        kept.extend(frontier)
+        seen.update(frontier)
+        if not frontier:
+            break
+    edges = [edge for edge in data["edges"] if edge["source"] in seen and edge["target"] in seen]
+    truncated = truncated or len(edges) > CUT_EDGES
+    return {
+        "nodes": [by_id[note_id] for note_id in kept],
+        "edges": edges[:CUT_EDGES],
+        "dangling": [entry for entry in data["dangling"] if entry["from"] in seen],
+        "stats": data["stats"],
+        "focus": focus,
+        "hops": hops,
+        "truncated": truncated,
+    }
 
 
 def stats(project: str | None = None, config: WorkbenchConfig | None = None) -> dict[str, Any]:

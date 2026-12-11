@@ -13,7 +13,7 @@ import threading
 import unittest
 from pathlib import Path
 
-from agent_workbench import brain, graph, graph_server, mcp_server
+from agent_workbench import bench_server, brain, graph, graph_server, mcp_server
 from agent_workbench.config import WorkbenchConfig
 
 REPO = Path(__file__).resolve().parents[1]
@@ -118,9 +118,10 @@ class ServerTests(unittest.TestCase):
         cls.config = WorkbenchConfig(workbench_home=Path(cls.tmp.name))
         cls.first = brain.remember("plain first note", config=cls.config)["id"]
         cls.hostile = brain.remember(f"pasted log {PAYLOAD} cites brain#{cls.first}", config=cls.config)["id"]
-        cls.server = graph_server.make_server(cls.config)
+        cls.server = bench_server.make_server(cls.config)
         cls.port = cls.server.server_address[1]
         cls.token = cls.server.token
+        cls.cookie = f"{cls.server.cookie_name}={cls.token}"
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
 
@@ -130,13 +131,13 @@ class ServerTests(unittest.TestCase):
         cls.server.server_close()
         cls.tmp.cleanup()
 
-    def request(self, path: str, method: str = "GET", host: str | None = None, token: bool = True):
-        if token:
-            path += ("&" if "?" in path else "?") + f"token={self.token}"
+    def request(self, path: str, method: str = "GET", host: str | None = None, token: bool = True, cookie: str | None = None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         self.addCleanup(conn.close)
         conn.putrequest(method, path, skip_host=True)
         conn.putheader("Host", host or f"127.0.0.1:{self.port}")
+        if token or cookie:
+            conn.putheader("Cookie", cookie or self.cookie)
         conn.endheaders()
         response = conn.getresponse()
         return response, response.read()
@@ -145,22 +146,23 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.server.server_address[0], "127.0.0.1")
 
     def test_every_request_needs_the_token(self) -> None:
-        for path in ("/", "/app.js", "/graph.json", f"/note/{self.first}", "/search.json?q=note"):
+        for path in ("/", "/app.js", "/api/graph", f"/api/notes/{self.first}", "/api/notes?q=note"):
             self.assertEqual(self.request(path, token=False)[0].status, 403, path)
             wrong = path + ("&" if "?" in path else "?") + "token=wrong"
             self.assertEqual(self.request(wrong, token=False)[0].status, 403, wrong)
+            self.assertEqual(self.request(path, cookie=f"{self.server.cookie_name}=wrong")[0].status, 403, path)
             self.assertEqual(self.request(path)[0].status, 200, path)
 
     def test_foreign_host_is_refused(self) -> None:
         for host in ("evil.example", f"evil.example:{self.port}", "127.0.0.1:1", f"localhost.evil.example:{self.port}"):
-            self.assertEqual(self.request("/graph.json", host=host)[0].status, 403, host)
-        self.assertEqual(self.request("/graph.json", host=f"localhost:{self.port}")[0].status, 200)
+            self.assertEqual(self.request("/api/graph", host=host)[0].status, 403, host)
+        self.assertEqual(self.request("/api/graph", host=f"localhost:{self.port}")[0].status, 200)
 
     def test_only_get_and_head_are_allowed(self) -> None:
         for method in ("POST", "PUT", "PATCH", "DELETE", "OPTIONS"):
-            response, _ = self.request("/graph.json", method=method)
+            response, _ = self.request("/api/graph", method=method)
             self.assertEqual(response.status, 405, method)
-        response, body = self.request("/graph.json", method="HEAD")
+        response, body = self.request("/api/graph", method="HEAD")
         self.assertEqual((response.status, body), (200, b""))
 
     def test_security_headers(self) -> None:
@@ -174,31 +176,37 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(response.getheader("Referrer-Policy"), "no-referrer")
 
     def test_note_body_is_json_text_not_html(self) -> None:
-        response, body = self.request(f"/note/{self.hostile}")
+        response, body = self.request(f"/api/notes/{self.hostile}")
         self.assertEqual(response.getheader("Content-Type"), "application/json")
         self.assertIn(PAYLOAD, json.loads(body)["content"])
 
     def test_note_id_must_be_an_integer(self) -> None:
-        for path in ("/note/abc", "/note/1.5", "/note/-1", f"/note/{self.first}/x", "/note/"):
+        for path in ("/api/notes/abc", "/api/notes/1.5", "/api/notes/-1", f"/api/notes/{self.first}/x", "/api/notes/"):
             self.assertEqual(self.request(path)[0].status, 404, path)
-        self.assertEqual(self.request("/note/424242")[0].status, 404)
+        self.assertEqual(self.request("/api/notes/424242")[0].status, 404)
 
     def test_static_files_are_an_allowlist(self) -> None:
-        for path in ("/index.html", "/graph.py", "/../graph.py", "/vendor/../../graph.py", "/web/app.js", "/vendor/SOURCE.txt"):
+        for path in (
+            "/index.html", "/bench.html", "/graph.py", "/../graph.py", "/vendor/../../graph.py", "/web/app.js",
+            "/vendor/SOURCE.txt", "/bench/../app.js", "/bench/missing.js",
+        ):
             self.assertEqual(self.request(path)[0].status, 404, path)
 
     def test_graph_json_carries_no_bodies(self) -> None:
-        data = json.loads(self.request("/graph.json")[1])
+        data = json.loads(self.request("/api/graph?all=1")[1])
         self.assertEqual(_cites(data), {(self.hostile, self.first)})
         self.assertTrue(all("content" not in node for node in data["nodes"]))
 
     def test_search_uses_the_fts_index(self) -> None:
-        self.assertEqual(json.loads(self.request("/search.json?q=pasted")[1])["ids"], [self.hostile])
-        self.assertEqual(json.loads(self.request("/search.json?q=")[1])["ids"], [])
+        found = json.loads(self.request("/api/notes?status=all&q=pasted")[1])["items"]
+        self.assertEqual([item["id"] for item in found], [self.hostile])
 
-    def test_page_loads_assets_with_the_token(self) -> None:
+    def test_shell_holds_the_graph_page_and_no_token(self) -> None:
         page = self.request("/")[1].decode()
-        self.assertIn(f'src="app.js?token={self.token}"', page)
+        self.assertIn('id="graph"', page)
+        self.assertIn('src="/bench/main.js"', page)
+        self.assertNotIn(self.token, page)
+        self.assertNotIn("<!--graph-->", page)
         self.assertNotIn("<!--scripts-->", page)
 
 
@@ -219,6 +227,16 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(page.lower().count("<script"), 3)
         embedded = re.search(r'<script type="application/json" id="graph-data">(.*?)</script>', page, re.S).group(1)
         self.assertIn(PAYLOAD, json.loads(embedded)["nodes"][0]["content"])
+
+    def test_export_redacts_by_default(self) -> None:
+        secret = "gh" + "p_" + "x" * 36
+        brain.remember(f"leaked {secret} in a log", config=self.config)
+        out = self.base / "graph.html"
+        graph_server.export_html(self.config, str(out))
+        self.assertNotIn(secret, out.read_text(encoding="utf-8"))
+        self.assertIn("leaked [redacted] in a log", out.read_text(encoding="utf-8"))
+        graph_server.export_html(self.config, str(out), redact=False)
+        self.assertIn(secret, out.read_text(encoding="utf-8"))
 
     def test_export_csp_allows_exactly_the_inlined_scripts(self) -> None:
         out = self.base / "graph.html"
@@ -241,7 +259,10 @@ class ExportTests(unittest.TestCase):
         result = self._cli("--export", str(self.base / "g.html"))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("full text of every exported note", result.stdout)
+        self.assertIn("are masked", result.stdout)
         self.assertTrue((self.base / "g.html").exists())
+        raw = self._cli("--export", str(self.base / "raw.html"), "--no-redact")
+        self.assertIn("Nothing is redacted", raw.stdout)
 
     def test_graph_command_has_no_bind_address_option(self) -> None:
         result = self._cli("--host", "0.0.0.0")
@@ -267,9 +288,15 @@ class VendorTests(unittest.TestCase):
         self.assertEqual(set(graph_server.VENDOR_STYLE_HASHES), expected)
 
     def test_page_script_never_parses_html(self) -> None:
-        app = (VENDOR.parent / "app.js").read_text(encoding="utf-8")
-        for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
-            self.assertNotIn(sink, app)
+        scripts = [VENDOR.parent / "app.js", *sorted((VENDOR.parent / "bench").glob("*.js"))]
+        self.assertGreater(len(scripts), 4)
+        for path in scripts:
+            text = path.read_text(encoding="utf-8")
+            for sink in (
+                "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function",
+                "DOMParser", "createContextualFragment", "srcdoc",
+            ):
+                self.assertNotIn(sink, text, f"{path.name} uses {sink}")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Bench</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/app.css">
+<script type="module" src="/bench/main.js"></script>
+</head>
+<body>
+<header class="bench-nav">
+  <p class="bench-name">Bench</p>
+  <nav aria-label="Pages">
+    <ul id="b-nav"></ul>
+  </nav>
+  <p id="b-updated" class="updated" aria-live="polite"><span id="b-updated-text">Loading…</span> <span id="b-updated-age" aria-hidden="true"></span></p>
+  <button id="b-theme" type="button">Theme: system</button>
+</header>
+<main id="b-main">
+  <section id="page-overview" class="page" hidden aria-labelledby="b-overview-title">
+    <h1 id="b-overview-title">Overview</h1>
+    <p class="empty">Not built yet. Overview will list what is waiting on you: open asks, failed runs, reminders that are due. Until then, start from <a href="#/brain">Brain</a> or <a href="#/health">Brain health</a>.</p>
+  </section>
+  <section id="page-brain" class="page" hidden aria-labelledby="b-brain-title"></section>
+  <section id="page-health" class="page" hidden aria-labelledby="b-health-title"></section>
+  <section id="page-graph" class="page graph-page" hidden aria-label="Graph">
+<!--graph-->
+  </section>
+  <section id="page-later" class="page" hidden aria-labelledby="b-later-title">
+    <h1 id="b-later-title"></h1>
+    <p id="b-later-text" class="empty"></p>
+  </section>
+</main>
+<p class="keys">Keys: <kbd>g</kbd> then a page letter to switch, <kbd>/</kbd> search, <kbd>j</kbd> <kbd>k</kbd> move, <kbd>Enter</kbd> open, <kbd>Esc</kbd> back.</p>
+</body>
+</html>

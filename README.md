@@ -26,7 +26,7 @@ Every agent session starts from zero: no memory of yesterday's decisions, no vie
 - **A local code index.** One bm25 query across every indexed repo, with incremental refresh. No embeddings and no API calls, so the same query returns the same rows; your agent does the semantic reasoning on top.
 - **Setup diagnostics.** Five local scans: MCP config files, assistant permission allowlists, secrets on disk, oversized state, and stale doc paths.
 
-It is a single stdio MCP server plus CLI in stdlib-only Python (3.10 or newer, the sole requirement). It makes **no LLM calls and no network calls**: the package imports only the standard library. The one socket it opens is the opt-in `graph` command, which serves a read-only page on 127.0.0.1. Git is shelled out to; nothing else leaves the machine. See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design.
+It is a single stdio MCP server plus CLI in stdlib-only Python (3.10 or newer, the sole requirement). It makes **no LLM calls and no network calls**: the package imports only the standard library. The one socket it opens is the opt-in `bench` command (and its `graph` alias), which serves a read-only console on loopback. Git is shelled out to; nothing else leaves the machine. See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design.
 
 ## Quickstart
 
@@ -77,7 +77,7 @@ Twenty-six tools, each with a CLI twin. The reference below mirrors the `TOOLS` 
 - `brain_promote` (CLI `promote`) - append a proven personal note to a shared, git-versioned markdown file, and stamp it so it promotes once
 - `brain_resolve` / `brain_forget` (CLI `resolve` / `forget`) - mark done (kept, hidden from default recall) / delete. `brain_forget` deletes notes only and returns the deleted note's kind, project and title
 - `brain_export` (CLI `export`) - dump all notes to markdown. The index is rebuildable; the brain is not, so this is the backup
-- `brain_graph` (CLI `graph`) - how notes link through inline references (`gotcha#7`, `brain#42`) and supersedes chains. The MCP tool returns no note bodies: counts and sample ids of orphan notes and of references to ids that do not exist, and the ids and first lines of the most-cited notes. The CLI serves a read-only graph on 127.0.0.1 (see [Brain graph](#brain-graph))
+- `brain_graph` (CLI `graph`) - how notes link through inline references (`gotcha#7`, `brain#42`) and supersedes chains. The MCP tool returns no note bodies: counts and sample ids of orphan notes and of references to ids that do not exist, and the ids and first lines of the most-cited notes. The CLI opens the Graph page of the bench (see [The bench](#the-bench))
 
 **Code index and docs:**
 
@@ -174,7 +174,7 @@ python3 run_cli.py resolve 7          # mark a todo done (kept, hidden from defa
 python3 run_cli.py remember "send the report" --kind todo --due 2026-12-12T15:00   # a reminder
 python3 run_cli.py snooze 8 2026-12-13  # move it to 09:00 tomorrow
 python3 run_cli.py export --out brain-backup.md
-python3 run_cli.py graph              # read-only graph of the brain on 127.0.0.1
+python3 run_cli.py bench              # read-only console over the brain on 127.0.0.1:8765
 python3 run_cli.py index && python3 run_cli.py index-status
 python3 run_cli.py code-search "rate limiter"
 python3 run_cli.py repo-state my-api
@@ -182,19 +182,28 @@ python3 run_cli.py doctor --all
 python3 run_cli.py mcp-server         # what the MCP registration runs
 ```
 
-## Brain graph
+## The bench
 
 ```bash
-python3 run_cli.py graph                      # serves on 127.0.0.1, prints the URL, opens the browser
-python3 run_cli.py graph --no-open --port 8765
+python3 run_cli.py bench                      # serves on 127.0.0.1:8765 and prints a link; opens nothing
+python3 run_cli.py bench --open --port 9000   # open the default browser too
+python3 run_cli.py bench --rotate-token       # issue a new token; earlier links stop working
+python3 run_cli.py graph                      # the same server, opened on the Graph page
 python3 run_cli.py graph --export graph.html  # one self-contained file, no server
 ```
 
-Notes are nodes, coloured by kind and sized by how often they are cited. An edge is an inline reference (`<kind>#<id>` or `brain#<id>`) to a note that exists, or a supersedes link when superseded notes are shown. References to ids that do not exist are listed, not drawn, and so are notes with no links unless Unlinked is ticked. The overview labels only the most cited notes. Project, kind, tag, date, resolved and superseded are filters; the search box runs the same FTS query as `brain_recall` (an `--export` file has no server, so it matches plain substrings instead). Hovering a note shows its title and lights its neighbours; clicking it zooms to the note and its neighbours and opens its full text and its links in both directions, and focus mode keeps one note and up to three hops around it, which is the usable view on a brain of a few thousand notes.
+The bench is a read-only console for the person running the agents. Its pages:
 
-The page is read-only by construction. The server binds 127.0.0.1 with no option to bind anything else, requires the random token from the printed URL on every request, refuses any `Host` other than `127.0.0.1:<port>` or `localhost:<port>` (DNS rebinding), answers GET and HEAD only, and opens the brain with SQLite `mode=ro`. Note bodies load on click and are rendered as text, never HTML, under a Content-Security-Policy with no inline script. The renderer is [force-graph](https://github.com/vasturiano/force-graph) 1.52.0 (MIT), vendored under `agent_workbench/web/vendor/` with its sha256 checked by a test, so the page loads nothing from a CDN.
+- **Brain**: search notes and read the results as a table (id, kind, project, first line, when stored, how often recalled, and a snippet around the match). Kind, project, tag, status and recall are filters, and each option shows how many rows it leads to. A note page shows the body, the notes it cites and the notes citing it, its supersedes chain in both directions, and a link to show it in the graph. The Rules tab lists each rule with its scope, how often it was shown to an agent and how often it was still corrected; Recall stats shows which notes agents actually use.
+- **Brain health**: the store map and the health checks, with counts and sample note ids, once the workbench includes them; until then the page says so.
+- **Graph**: link structure only. It opens on one note and its neighbours (`#/graph?focus=<id>&hops=2`, or the most cited note), cut on the server to the closest 100 notes so the page stays small; the whole brain loads only when you ask for it.
+- **Overview**, **Cues**, **Crew**, **Asks** and **Watches** are placeholders that say they are not built yet.
 
-`--export` inlines the page, the renderer and every note into one file that opens offline. It prints a warning because that file holds the full text of the brain.
+Every page polls every 30 seconds while its tab is visible and shows when it last updated; that line turns amber and says why when the data is stale or the server stops answering. Times are shown in your local timezone, as a date and a relative time. Keys: `g` then a page letter (`o` `b` `h` `g`), `/` to search, `j`/`k` to move through rows, `Enter` to open, `Esc` to go back. A button switches between the system theme, light and dark.
+
+The server binds loopback only; any other `--bind` is refused. It refuses any `Host` but `127.0.0.1:<port>`, `localhost:<port>` and the names passed with `--allowed-host`, answers GET and HEAD only, and opens the brain with SQLite `mode=ro`. The token lives in `.state/bench-token`, readable only by you, so the link survives restarts. Opening `?token=` sets an `HttpOnly`, `SameSite=Strict` cookie and redirects to the same page without the token, so it never stays in the address bar or history. Every text field the server returns passes through the redactor, which masks bearer headers, passwords in URLs, GitHub and `sk-` keys, JWTs, private key blocks and `.env`-style `KEY=value` secrets. Note text is rendered as text, never HTML, under a Content-Security-Policy with no inline script. The renderer is [force-graph](https://github.com/vasturiano/force-graph) 1.52.0 (MIT), vendored under `agent_workbench/web/vendor/` with its sha256 checked by a test, and it loads only on the Graph page.
+
+`--export` inlines the graph page, the renderer and every note into one file that opens offline. It runs the same redactor unless you pass `--no-redact`, and it prints a warning, because the file still holds the full text of the brain.
 
 ## Optional: connector sidecar
 
