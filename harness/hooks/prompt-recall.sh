@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Claude Code UserPromptSubmit hook for agent-workbench.
 #
-# Approximates involuntary human recall: on every user prompt, FTS-match the
+# Injects any reminder (a todo with a due time) that has fallen due, then
+# approximates involuntary human recall: on every user prompt, FTS-match the
 # prompt against brain notes and inject up to 5 one-line hits (ids + hooks)
 # into the context, then inject the rules whose scope matches this repo. Bodies
 # stay pull-based via brain_recall. The CLI side (recall-brief) drops hits below
@@ -17,6 +18,9 @@ WORKBENCH="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)" || exit 0
 
 . "$WORKBENCH/harness/hooks/lib/hook-input.sh" || exit 0
 read_hook_input
+
+# Due reminders come first and ignore the prompt text: one indexed query, at most 10 lines.
+python3 "$WORKBENCH/run_cli.py" reminders-brief 2>>"$HOOK_ERROR_LOG" || true
 
 # Extract .prompt from the hook payload; empty on any parse failure.
 prompt="$(python3 - <<'EOF' 2>/dev/null || true
