@@ -108,6 +108,8 @@ def make_server(
     server_class = _IPv6Server if ":" in address else ThreadingHTTPServer
     server = server_class((address, port), _Handler)
     server.token = load_token(config.workbench_home, rotate=rotate_token)
+    # The cookie carries this instead of the token: cookies ignore the port, so any loopback server receives it.
+    server.session = secrets.token_urlsafe(32)
     server.config = config
     bound = server.server_address[1]
     host = f"[{address}]" if ":" in address else address
@@ -162,7 +164,7 @@ def redact_strings(value: Any) -> Any:
     if isinstance(value, list):
         return [redact_strings(item) for item in value]
     if isinstance(value, dict):
-        return {key: redact_strings(item) for key, item in value.items()}
+        return {redact(key) if isinstance(key, str) else key: redact_strings(item) for key, item in value.items()}
     return value
 
 
@@ -264,8 +266,9 @@ def notes(config: WorkbenchConfig, query: dict[str, str]) -> tuple[int, Any]:
             {
                 "id": row[0],
                 "kind": row[1],
-                "project": row[2] or "",
-                "tags": row[3].split() if row[3] else [],
+                # Facet values become count keys, so they are masked before counting and filtering.
+                "project": redact(row[2] or ""),
+                "tags": [redact(tag) for tag in row[3].split()] if row[3] else [],
                 "created_at": row[4],
                 "resolved_at": row[5],
                 "superseded_by": row[6],
@@ -427,7 +430,7 @@ def rules(config: WorkbenchConfig, query: dict[str, str]) -> tuple[int, Any]:
         {
             "id": row[0],
             "statement": row[1],
-            "scope": row[2].split(),
+            "scope": [redact(key) for key in row[2].split()],
             "created_at": row[3],
             "surfaced_count": row[4],
             "last_surfaced_at": row[5],
@@ -481,7 +484,7 @@ def _health_list(config: WorkbenchConfig, query: dict[str, str], which: str) -> 
         facet = "group"
         extra: dict[str, Any] = {}
     else:
-        report = brain_health(state_dir=config.workbench_home)
+        report = brain_health(state_dir=config.workbench_home, record=False)
         if report.get("error"):
             return 200, {"available": False, "reason": report["error"]}
         rows = report["checks"]
@@ -532,19 +535,21 @@ class _Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         pairs = parse_qsl(url.query, keep_blank_values=True)
         query = dict(pairs)
-        token = self.server.token.encode()
+        # Browsers read \ as /, so a path with one could turn the Location below into a link to another site.
+        if "\\" in url.path:
+            return self._send(400, b"bad path\n", "text/plain; charset=utf-8", send_body)
         if "token" in query:
-            if not hmac.compare_digest(query["token"].encode(), token):
+            if not hmac.compare_digest(query["token"].encode(), self.server.token.encode()):
                 return self._send(403, b"wrong token\n", "text/plain; charset=utf-8", send_body)
             rest = urlencode([(name, value) for name, value in pairs if name != "token"])
-            # A path of //host would make the Location a link to another site.
-            location = "/" + url.path.lstrip("/") + (f"?{rest}" if rest else "")
+            # A leading run of / or \ would make the Location a link to another site.
+            location = "/" + url.path.lstrip("/\\") + (f"?{rest}" if rest else "")
             cookie = (
-                f"{self.server.cookie_name}={self.server.token}; Path=/; Max-Age={COOKIE_MAX_AGE_S}; "
+                f"{self.server.cookie_name}={self.server.session}; Path=/; Max-Age={COOKIE_MAX_AGE_S}; "
                 "HttpOnly; SameSite=Strict"
             )
             return self._send(302, b"", "text/plain; charset=utf-8", send_body, {"Location": location, "Set-Cookie": cookie})
-        if not hmac.compare_digest(self._cookie().encode(), token):
+        if not hmac.compare_digest(self._cookie().encode(), self.server.session.encode()):
             message = b"missing or wrong token: open the link that run_cli.py bench printed\n"
             return self._send(403, message, "text/plain; charset=utf-8", send_body)
         try:

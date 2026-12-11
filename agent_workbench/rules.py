@@ -267,6 +267,7 @@ def rules_in_force(
     project: str | None = None,
     limit: int = 10,
     config: WorkbenchConfig | None = None,
+    record: bool = True,
 ) -> dict[str, Any]:
     """The rules that govern the active context, most specific first.
 
@@ -299,7 +300,8 @@ def rules_in_force(
             scored.append((_specificity(keys), _rule_dict(row, scope_hit=scope_hit, trigger_hit=trigger_hit)))
         scored.sort(key=lambda pair: (pair[0], pair[1].get("updated_at") or 0), reverse=True)
         chosen = [rule for _, rule in scored[:limit]]
-        _record_surfaced(conn, [rule["id"] for rule in chosen])
+        if record:
+            _record_surfaced(conn, [rule["id"] for rule in chosen])
         result: dict[str, Any] = {"active_context": active, "rules": chosen}
         if chosen:
             # Every rule returned is in force; they govern different things. The
@@ -535,6 +537,17 @@ def _clashes(scored: list[tuple[tuple[int, int], dict[str, Any]]]) -> list[list[
         if rivals:
             groups.append([rule["id"], *rivals])
     return groups
+
+
+def record_surfaced(rule_ids: list[int], config: WorkbenchConfig | None = None) -> None:
+    """Count an exposure for rules a caller of rules_in_force(record=False) actually showed."""
+    if not rule_ids:
+        return
+    conn = _connect(config or default_config())
+    try:
+        _record_surfaced(conn, rule_ids)
+    finally:
+        conn.close()
 
 
 def _record_surfaced(conn: sqlite3.Connection, rule_ids: list[int]) -> None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -109,6 +110,17 @@ class RulesBriefTests(unittest.TestCase):
             self.assertIn(marker, cli._rules_brief(config, "s1", fresh=True))
             self.assertEqual(cli._rules_brief(config, "s1"), "")
             self.assertIn(marker, cli._rules_brief(config))
+
+    def test_only_a_rule_actually_shown_counts_as_surfaced(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = WorkbenchConfig(workbench_home=Path(tmp))
+            rule_id = rules.remember_rule("holds everywhere", config=config)["id"]
+            for _ in range(6):
+                cli._rules_brief(config, "s1")
+            conn = sqlite3.connect(config.brain_path)
+            surfaced = conn.execute("select id, surfaced_count from rules").fetchall()
+            conn.close()
+            self.assertEqual(surfaced, [(rule_id, 1)])
 
     def test_a_long_statement_is_cut_behind_its_rule_id(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

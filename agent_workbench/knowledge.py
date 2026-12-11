@@ -398,7 +398,7 @@ DAY = 24 * 3600
 HEALTH_SAMPLE_SIZE = 10
 NOTE_BYTES_BUDGET = 8 * 1024
 STANDING_LINES_BUDGET = 60
-BLOCK_BUDGETS = {"session_start": 2500, "recall": 800, "rules": 1200}
+BLOCK_BUDGETS = {"session_start": 2500, "recall": 800}
 RECALL_SAMPLE_PROMPTS = 10
 RULE_STATEMENT_LIMIT = 600
 
@@ -426,10 +426,13 @@ _SEVERITY = {
 }
 
 
-def brain_health(state_dir: str | Path | None = None, *, checks: list[str] | tuple[str, ...] | None = None) -> dict[str, Any]:
+def brain_health(
+    state_dir: str | Path | None = None, *, checks: list[str] | tuple[str, ...] | None = None, record: bool = True
+) -> dict[str, Any]:
     """Run the hygiene checks against a read-only brain and record the counts in the ledger.
 
     checks=None runs the daily tier; pass WEEKLY_CHECKS, or any names from it, to choose.
+    record=False leaves the ledger untouched, for read-only callers such as the bench.
     """
     from .graph import connect_readonly
     from .ledger import record_health_run
@@ -463,7 +466,8 @@ def brain_health(state_dir: str | Path | None = None, *, checks: list[str] | tup
     finally:
         conn.close()
     # A suppressed count is known to mislead, so it stays out of the trend.
-    record_health_run(now, [check for check in results if not check["suppressed"]], config)
+    if record:
+        record_health_run(now, [check for check in results if not check["suppressed"]], config)
     return {"generated_at": now, "checks": results}
 
 
@@ -706,7 +710,8 @@ def _check_standing_instructions(scan: _Scan) -> dict[str, Any]:
 
 def _check_injected_blocks(scan: _Scan) -> dict[str, Any]:
     """Build each hook block in-process from a copy, since building one records recall and surfacing."""
-    from .cli import _recall_brief, _rules_brief
+    from .cli import RULES_BRIEF_LIMIT, _format_rules_brief, _recall_brief
+    from .rules import rules_in_force
 
     over = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -724,7 +729,10 @@ def _check_injected_blocks(scan: _Scan) -> dict[str, Any]:
                 over.append(f"recall:{note['kind']}#{note['id']}")
         repo_keys = sorted({key for rule in scan.rules for key in rule["scope"].split() if key.startswith("repo:")})
         for context in [[], *([key] for key in repo_keys)]:
-            if len(_rules_brief(copy, context=context)) > BLOCK_BUDGETS["rules"]:
+            in_scope = rules_in_force(context=context, limit=max(len(scan.rules), 1), config=copy, record=False).get("rules") or []
+            # The hook asks for the top RULES_BRIEF_LIMIT; the rest of this list is what that limit drops.
+            shown = _format_rules_brief({"rules": in_scope[:RULES_BRIEF_LIMIT]}, copy, None, False)[1]
+            if len(shown) < len(in_scope):
                 over.append(f"rules:{context[0] if context else 'global'}")
     return _found(over)
 

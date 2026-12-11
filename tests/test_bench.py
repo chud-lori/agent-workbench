@@ -3,6 +3,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -13,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import urlencode
 
-from agent_workbench import bench_server, brain, knowledge, rules
+from agent_workbench import bench_server, brain, knowledge, ledger, rules
 from agent_workbench.config import WorkbenchConfig
 from agent_workbench.scanners import redact, scan_secrets
 
@@ -95,6 +96,10 @@ class RedactTests(unittest.TestCase):
             self.assertEqual([finding.title for finding in scan_secrets(config)], [])
         self.assertEqual(redact("API_KEY=xyz"), "API_KEY=[redacted]")
 
+    def test_dict_keys_are_masked_too(self) -> None:
+        masked = bench_server.redact_strings({"counts": {GH_TOKEN: 1}})
+        self.assertEqual(masked, {"counts": {"[redacted]": 1}})
+
     def test_masking_is_idempotent(self) -> None:
         text = f"Bearer {GH_TOKEN} and API_KEY={GH_TOKEN}"
         self.assertEqual(redact(redact(text)), redact(text))
@@ -154,7 +159,7 @@ class _ServerCase(unittest.TestCase):
     def serve(cls, config: WorkbenchConfig, **kwargs) -> None:
         cls.server = bench_server.make_server(config, **kwargs)
         cls.port = cls.server.server_address[1]
-        cls.cookie = f"{cls.server.cookie_name}={cls.server.token}"
+        cls.cookie = f"{cls.server.cookie_name}={cls.server.session}"
         _start(cls.server)
 
     @classmethod
@@ -208,14 +213,30 @@ class BenchTests(_ServerCase):
         self.assertEqual(response.status, 302)
         self.assertEqual(response.getheader("Location"), "/?keep=me")
         cookie = response.getheader("Set-Cookie")
-        self.assertTrue(cookie.startswith(f"{self.server.cookie_name}={self.server.token};"))
+        self.assertTrue(cookie.startswith(f"{self.server.cookie_name}={self.server.session};"))
         for attribute in ("HttpOnly", "SameSite=Strict", "Path=/"):
             self.assertIn(attribute, cookie)
         self.assertEqual(self.request("/", headers={"Cookie": cookie.split(";")[0]}, cookie=False)[0].status, 200)
 
+    def test_the_cookie_never_carries_the_persistent_token(self) -> None:
+        saved = (self.config.workbench_home / bench_server.TOKEN_FILE).read_text().strip()
+        response, _ = self.request(f"/?token={saved}", cookie=False)
+        value = response.getheader("Set-Cookie").split(";")[0].split("=", 1)[1]
+        self.assertNotEqual(value, saved)
+        self.assertNotIn(saved, response.getheader("Set-Cookie"))
+        as_cookie = {"Cookie": f"{self.server.cookie_name}={saved}"}
+        self.assertEqual(self.request("/api/notes", headers=as_cookie, cookie=False)[0].status, 403)
+
     def test_redirect_cannot_point_off_site(self) -> None:
         response, _ = self.request(f"//evil.example/x?token={self.server.token}", cookie=False)
         self.assertEqual(response.getheader("Location"), "/evil.example/x")
+
+    def test_a_backslash_path_is_refused_not_redirected(self) -> None:
+        for path in ("/\\evil.example/", "/\\/evil.example/", "/a\\b"):
+            response, _ = self.request(f"{path}?token={self.server.token}", cookie=False)
+            self.assertEqual(response.status, 400, path)
+            self.assertIsNone(response.getheader("Location"), path)
+            self.assertIsNone(response.getheader("Set-Cookie"), path)
 
     def test_wrong_token_link_is_refused_without_a_cookie(self) -> None:
         response, _ = self.request("/?token=wrong", cookie=False)
@@ -284,6 +305,16 @@ class BenchTests(_ServerCase):
             self.assertNotIn("dozjgNryP4J3", body, path)
             self.assertIn("[redacted]", body, path)
 
+    def test_polling_health_writes_nothing(self) -> None:
+        for _ in range(3):
+            self.assertIn("items", self.get("/api/health/checks"))
+        path = ledger.ledger_path(self.config)
+        if path.exists():
+            conn = sqlite3.connect(path)
+            self.addCleanup(conn.close)
+            table = conn.execute("select 1 from sqlite_master where name='brain_health_runs'").fetchall()
+            self.assertEqual(conn.execute("select count(*) from brain_health_runs").fetchone()[0] if table else 0, 0)
+
     def test_etag_revalidates_to_304(self) -> None:
         response, _ = self.request("/api/notes")
         etag = response.getheader("ETag")
@@ -345,11 +376,38 @@ class BenchTests(_ServerCase):
             data = self.get("/api/health/checks")
             stores = self.get("/api/health/stores")
             high = self.get("/api/health/checks?severity=high")
-        health.assert_called_with(state_dir=self.config.workbench_home)
+        health.assert_called_with(state_dir=self.config.workbench_home, record=False)
         self.assertLessEqual(ENVELOPE, set(data))
         self.assertEqual(data["counts"], {"severity": {"high": 1, "low": 1}})
         self.assertEqual([row["check"] for row in high["items"]], ["dangling"])
         self.assertEqual(stores["items"][0]["path"], "key at https://[redacted]@host.example")
+
+
+class SecretFacetTests(_ServerCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.config = WorkbenchConfig(workbench_home=Path(cls.tmp.name))
+        brain.remember("a note filed under a pasted token", project=f"web-{GH_TOKEN}", tags=[GH_TOKEN, "ops"], config=cls.config)
+        brain.remember("a plain note", project="web", tags=["ops"], config=cls.config)
+        rules.remember_rule("Keep tokens out of scopes", scope=f"repo:{GH_TOKEN}", config=cls.config)
+        cls.serve(cls.config)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        super().tearDownClass()
+        cls.tmp.cleanup()
+
+    def test_facet_counts_mask_secrets_and_still_filter(self) -> None:
+        for base in ("/api/notes?status=all", "/api/rules?status=all"):
+            body = self.request(base)[1].decode()
+            self.assertNotIn(GH_TOKEN.lower(), body.lower(), base)
+            counts = json.loads(body)["counts"]
+            self.assertTrue(any("[redacted]" in value for values in counts.values() for value in values), base)
+            for name, values in counts.items():
+                for value, expected in values.items():
+                    data = self.get(f"{base}&{urlencode({name: value})}")
+                    self.assertEqual(data["total"], expected, (base, name, value))
 
 
 class FocusCutTests(_ServerCase):

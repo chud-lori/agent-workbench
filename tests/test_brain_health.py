@@ -341,19 +341,27 @@ class CheckTests(FixtureTestCase):
 class WeeklyTests(FixtureTestCase):
     def test_injected_blocks_over_budget_are_named_and_counters_are_untouched(self) -> None:
         for n in range(5):
-            self.fx.rule(f"rule {n} " + "keep the wording of this rule deliberately long " * 6, scope="repo:shop")
+            self.fx.rule(f"short rule {n}", scope="repo:shop")
+        self.assertEqual(self.fx.check("injected_block_size")["sample_ids"], [])
+        # A sixth fits the char cap but not the brief's five-rule limit.
+        self.fx.rule("short rule 5", scope="repo:shop")
         conn = sqlite3.connect(self.fx.config.brain_path)
         before = conn.execute("select sum(surfaced_count) from rules").fetchone()[0]
         conn.close()
-        # The rules brief truncates statements and caps its block, so long rules stay within budget.
-        self.assertEqual(self.fx.check("injected_block_size")["sample_ids"], [])
-        with mock.patch.dict(knowledge.BLOCK_BUDGETS, {"rules": 100}):
-            self.assertEqual(self.fx.check("injected_block_size")["sample_ids"], ["rules:repo:shop"])
+        self.assertEqual(self.fx.check("injected_block_size")["sample_ids"], ["rules:repo:shop"])
         conn = sqlite3.connect(self.fx.config.brain_path)
         self.assertEqual(conn.execute("select sum(surfaced_count) from rules").fetchone()[0], before)
         conn.close()
         with mock.patch.dict(knowledge.BLOCK_BUDGETS, {"session_start": 10}):
             self.assertIn("session_start", self.fx.check("injected_block_size")["sample_ids"])
+
+    def test_a_rules_brief_that_drops_a_rule_at_its_char_cap_is_named(self) -> None:
+        scope = "repo:a-storefront-service-with-a-long-name"
+        for n in range(4):
+            self.fx.rule(f"rule {n} " + "keep the wording of this rule deliberately long " * 6, scope=scope)
+        self.assertEqual(self.fx.check("injected_block_size")["sample_ids"], [])
+        self.fx.rule("rule 4 " + "keep the wording of this rule deliberately long " * 6, scope=scope)
+        self.assertEqual(self.fx.check("injected_block_size")["sample_ids"], [f"rules:{scope}"])
 
     def test_doc_dead_paths_reuse_the_doctor_scanner(self) -> None:
         (self.fx.repo / "AGENTS.md").write_text("# shop\nsee docs/missing/guide.md\n")
