@@ -23,6 +23,11 @@ if [ -n "$HOOK_SESSION_ID" ]; then
     echo "This session's id: $HOOK_SESSION_ID (pass it as session_id to brief_task)."
 fi
 
+# --- Model guidance -----------------------------------------------------------
+# The prompting guidance for this session's model, on startup, compact and clear.
+# Silent when AGENT_WORKBENCH_UNATTENDED=1: that run got it via --append-system-prompt.
+python3 "$WORKBENCH/run_cli.py" guidance-brief <<<"$HOOK_PAYLOAD" 2>>"$HOOK_ERROR_LOG" || true
+
 # --- Rules after compact or clear ---------------------------------------------
 # The prompt hook shows each rule once per session, and a compacted or cleared
 # context no longer holds them, so show them again and restart that record.

@@ -711,6 +711,7 @@ def _check_standing_instructions(scan: _Scan) -> dict[str, Any]:
 def _check_injected_blocks(scan: _Scan) -> dict[str, Any]:
     """Build each hook block in-process from a copy, since building one records recall and surfacing."""
     from .cli import RULES_BRIEF_LIMIT, _format_rules_brief, _recall_brief
+    from .model_guidance import BUDGETS, guidance_files, rendered_sizes
     from .rules import rules_in_force
 
     over = []
@@ -721,27 +722,47 @@ def _check_injected_blocks(scan: _Scan) -> dict[str, Any]:
             scan.conn.backup(target)
         finally:
             target.close()
-        if len(_session_start_block(copy)) > BLOCK_BUDGETS["session_start"]:
+        repo_keys = sorted({key for rule in scan.rules for key in rule["scope"].split() if key.startswith("repo:")})
+        contexts = [[], *([key] for key in repo_keys)]
+        if len(_session_start_block(copy, contexts)) > BLOCK_BUDGETS["session_start"]:
             over.append("session_start")
         recent = sorted(scan.active, key=lambda note: -note["created_at"])[:RECALL_SAMPLE_PROMPTS]
         for note in recent:
             if len(_recall_brief(note["content"].strip().split("\n", 1)[0], copy)) > BLOCK_BUDGETS["recall"]:
                 over.append(f"recall:{note['kind']}#{note['id']}")
-        repo_keys = sorted({key for rule in scan.rules for key in rule["scope"].split() if key.startswith("repo:")})
-        for context in [[], *([key] for key in repo_keys)]:
+        for context in contexts:
             in_scope = rules_in_force(context=context, limit=max(len(scan.rules), 1), config=copy, record=False).get("rules") or []
             # The hook asks for the top RULES_BRIEF_LIMIT; the rest of this list is what that limit drops.
             shown = _format_rules_brief({"rules": in_scope[:RULES_BRIEF_LIMIT]}, copy, None, False)[1]
             if len(shown) < len(in_scope):
                 over.append(f"rules:{context[0] if context else 'global'}")
+    for guide in guidance_files():
+        over += [f"guidance:{guide['stem']}:{block}" for block, size in rendered_sizes(guide).items() if size > BUDGETS[block]]
     return _found(over)
 
 
-def _session_start_block(config: WorkbenchConfig) -> str:
-    """The id line and recent-notes block harness/hooks/session-start.sh prints."""
+def _session_start_block(config: WorkbenchConfig, contexts: list[list[str]] | None = None) -> str:
+    """Everything harness/hooks/session-start.sh can print at once, as after a compact: the largest guidance and rules blocks.
+
+    Call it on a copy of the brain: the rules brief records which rules it surfaced.
+    """
     from .brain import recall
+    from .cli import RULES_BRIEF_LIMIT, _format_rules_brief
+    from .model_guidance import guidance_files, render
+    from .reminders import reminder_brief
+    from .rules import rules_in_force
 
     lines = [f"This session's id: {'0' * 36} (pass it as session_id to brief_task)."]
+    roles = ((), ("lead",), ("member",))
+    blocks = [render(guide, ("all", "interactive", *role)) for guide in guidance_files() for role in roles]
+    if max(blocks, key=len, default=""):
+        lines.append(max(blocks, key=len))
+    briefs = [
+        _format_rules_brief(rules_in_force(context=context, limit=RULES_BRIEF_LIMIT, config=config, record=False), config, None, True)[0]
+        for context in (contexts or [[]])
+    ]
+    if max(briefs, key=len, default=""):
+        lines.append(max(briefs, key=len))
     notes = recall(limit=5, config=config).get("notes") or []
     if notes:
         lines.append("Recent agent-workbench brain notes (brain_recall for more):")
@@ -750,6 +771,9 @@ def _session_start_block(config: WorkbenchConfig) -> str:
         if len(content) > 140:
             content = content[:140].rstrip() + "..."
         lines.append(f"- [{note.get('kind') or 'note'}#{note.get('id', '?')}] ({note.get('project') or '-'}) {content}")
+    reminders = reminder_brief(config)
+    if reminders:
+        lines.append(reminders)
     return "\n".join(lines)
 
 

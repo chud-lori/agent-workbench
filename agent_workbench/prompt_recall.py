@@ -91,6 +91,19 @@ def record_rules_shown(
     _save_sessions(sessions, session_id, config)
 
 
+def session_models(config: WorkbenchConfig | None = None) -> dict[str, str]:
+    """The model each live session last reported, keyed by session id."""
+    sessions = _load_sessions(config or default_config())
+    return {sid: entry["model"] for sid, entry in sessions.items() if isinstance(entry.get("model"), str)}
+
+
+def record_session_model(session_id: str, model: str, config: WorkbenchConfig | None = None) -> None:
+    config = config or default_config()
+    sessions = _load_sessions(config)
+    sessions.setdefault(session_id, {"notes": {}})["model"] = model
+    _save_sessions(sessions, session_id, config)
+
+
 def _load_sessions(config: WorkbenchConfig) -> dict[str, Any]:
     now = int(time.time())
     try:
@@ -122,26 +135,28 @@ SPAWN_DIR = "spawn-prompts"
 SPAWN_TTL_SECONDS = 120
 
 
-def stash_spawn_prompt(session_id: str, agent_type: str, prompt: str, config: WorkbenchConfig | None = None) -> None:
-    """Keep an Agent call's prompt until its SubagentStart, whose payload carries no prompt."""
+def stash_spawn_prompt(
+    session_id: str, agent_type: str, prompt: str, config: WorkbenchConfig | None = None, model: str = ""
+) -> None:
+    """Keep an Agent call's prompt and model until its SubagentStart, whose payload carries neither."""
     config = config or default_config()
     spawn_dir = config.workbench_home / SPAWN_DIR
     try:
         spawn_dir.mkdir(parents=True, exist_ok=True)
         path = spawn_dir / f"{time.time_ns()}-{os.getpid()}.json"
-        path.write_text(json.dumps({"session": session_id, "type": agent_type, "prompt": prompt}))
+        path.write_text(json.dumps({"session": session_id, "type": agent_type, "prompt": prompt, "model": model}))
     except OSError:
         pass
 
 
-def pop_spawn_prompt(session_id: str, agent_type: str, config: WorkbenchConfig | None = None) -> str:
-    """Claim the oldest stashed prompt for this session, preferring one of the same agent type."""
+def pop_spawn_prompt(session_id: str, agent_type: str, config: WorkbenchConfig | None = None) -> tuple[str, str]:
+    """Claim the oldest stashed (prompt, model) for this session, preferring one of the same agent type."""
     config = config or default_config()
     spawn_dir = config.workbench_home / SPAWN_DIR
     try:
         names = sorted(spawn_dir.iterdir())
     except OSError:
-        return ""
+        return "", ""
     now = time.time()
     candidates = []
     for path in names:
@@ -153,12 +168,14 @@ def pop_spawn_prompt(session_id: str, agent_type: str, config: WorkbenchConfig |
         except (OSError, ValueError):
             continue
         if isinstance(entry, dict) and entry.get("session") == session_id:
-            candidates.append((entry.get("type") != agent_type, path, str(entry.get("prompt") or "")))
+            candidates.append(
+                (entry.get("type") != agent_type, path, str(entry.get("prompt") or ""), str(entry.get("model") or ""))
+            )
     # Unlinking is the claim, so two parallel spawns never take the same prompt.
-    for _, path, prompt in sorted(candidates, key=lambda c: c[0]):
+    for _, path, prompt, model in sorted(candidates, key=lambda c: c[0]):
         try:
             path.unlink()
         except OSError:
             continue
-        return prompt
-    return ""
+        return prompt, model
+    return "", ""

@@ -146,6 +146,12 @@ The script resolves the workbench root from its own location, prints nothing if 
 {"hooks": {"PreToolUse": [{"matcher": "Agent", "hooks": [{"type": "command", "command": "bash <WORKBENCH>/harness/hooks/subagent-recall.sh"}]}], "SubagentStart": [{"hooks": [{"type": "command", "command": "bash <WORKBENCH>/harness/hooks/subagent-recall.sh"}]}]}}
 ```
 
+**7c. Install the model guidance hook (Claude Code):** `harness/hooks/model-switch.sh`, wired as `PostModelSwitch`, prints the new model's prompting guidance from `harness/model-guidance/`. Claude Code sends it with the next request ([hooks reference](https://code.claude.com/docs/en/hooks#postmodelswitch)). `session-start.sh` adds the same block on `startup`, `compact` and `clear`, and `subagent-recall.sh` adds the model's subagent bullets. A model with no guidance file gets nothing. `harness/model-guidance/README.md` covers the file format, the budgets and the refresh.
+
+```json
+{"hooks": {"PostModelSwitch": [{"hooks": [{"type": "command", "command": "bash <WORKBENCH>/harness/hooks/model-switch.sh"}]}]}}
+```
+
 Together the hooks close the second-brain loop at the harness level: SessionStart primes, UserPromptSubmit recalls per-turn, SubagentStart recalls per-spawn, Stop stores, PreToolUse guards. Cost: one extra short model pass per turn plus a few injected lines per prompt.
 
 **8. Install the brain-harvest skill (Claude Code):** the hooks capture knowledge from *interactive agent work*; `/brain-harvest` backfills everything else. Run it weekly: it scans your merged PRs (`gh`), resolved Jira tickets, and Slack activity for the past window, dedupes against existing brain notes, and proposes new notes — nothing is stored without your approval. Works with any model. Skill source: `harness/skills/brain-harvest/SKILL.md`; setup.sh symlinks it, or manually:

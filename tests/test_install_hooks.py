@@ -23,16 +23,32 @@ class InstallHooksTests(unittest.TestCase):
         return json.loads(self.settings.read_text())
 
     def test_fresh_install_wires_every_hook(self) -> None:
-        changes = install_hooks.install(self.settings)
-        self.assertEqual(len(changes), 7)
+        # A claude that cannot run installs everything, whatever version this machine has.
+        changes = install_hooks.install(self.settings, claude=str(Path(self.tmp.name) / "missing"))
+        self.assertEqual(len(changes), 8)
         cfg = self.read()
         self.assertEqual(
-            set(cfg["hooks"]), {"SessionStart", "UserPromptSubmit", "Stop", "PreToolUse", "PostToolUse", "SubagentStart"}
+            set(cfg["hooks"]),
+            {"SessionStart", "UserPromptSubmit", "Stop", "PreToolUse", "PostToolUse", "SubagentStart", "PostModelSwitch"},
         )
+        self.assertIn("harness/hooks/model-switch.sh", cfg["hooks"]["PostModelSwitch"][0]["hooks"][0]["command"])
         session = cfg["hooks"]["SessionStart"][0]
         self.assertEqual(session["matcher"], "startup|resume|clear|compact")
         self.assertIn("harness/hooks/session-start.sh", session["hooks"][0]["command"])
         self.assertEqual(cfg["hooks"]["PreToolUse"][0]["matcher"], "Bash")
+
+    def test_post_model_switch_needs_a_claude_code_that_knows_it(self) -> None:
+        stub = Path(self.tmp.name) / "claude"
+        for version, wired in (("2.1.250", False), ("2.1.251", True), ("2.2.0", True)):
+            stub.write_text(f"#!/bin/sh\necho '{version} (Claude Code)'\n")
+            stub.chmod(0o755)
+            self.settings.unlink(missing_ok=True)
+            install_hooks.install(self.settings, claude=str(stub))
+            self.assertEqual("PostModelSwitch" in self.read()["hooks"], wired, version)
+            self.assertIn("SessionStart", self.read()["hooks"])
+        self.settings.unlink()
+        install_hooks.install(self.settings, claude=str(Path(self.tmp.name) / "missing"))
+        self.assertIn("PostModelSwitch", self.read()["hooks"])
 
     def test_subagent_recall_is_wired_on_agent_spawn_and_subagent_start(self) -> None:
         install_hooks.install(self.settings)
