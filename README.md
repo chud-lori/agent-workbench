@@ -111,9 +111,21 @@ Standing instructions make an agent *likely* to use the brain. The hooks make mo
 | `Stop` | `stop-memory-checkpoint.sh` | Blocks the stop once and tells the model to store anything durable from the turn. It cannot loop: the hook stays silent when the model is already continuing from its own previous block |
 | `PreToolUse` (matcher `Agent`) + `SubagentStart` | `subagent-recall.sh` | Gives a subagent the note hits and rules `prompt-recall.sh` would give its spawn prompt, as `additionalContext` at its start. `SubagentStart` carries no prompt, so the `PreToolUse` half stashes it in `.state/spawn-prompts/` and the start claims the oldest one from the same session, preferring the same agent type. No session dedupe, so a note the parent already saw still reaches the subagent; capped at 2000 characters. The `PreToolUse` half prints nothing, so the `Agent` call is never rewritten or blocked |
 | `PostToolUse` (matcher `Edit\|Write\|MultiEdit\|NotebookEdit`) | `claim-edit.sh` | Records the edited file as claimed by this session in `.state/ledger.sqlite`. `brief_task` in another session warns when one of its code hits was claimed, and how long ago. Warn-only, since a session that exits leaves its claims behind; claims expire after a week |
-| `PreToolUse` | `pretooluse-guard.sh` | Forces explicit human approval for Bash commands matching your regex patterns; the patterns file is per-machine and untracked, and a missing or empty file turns that half off. Also denies a `git commit` whose added lines fail a script-enforced Gate check (see below) |
+| `PreToolUse` | `pretooluse-guard.sh` | Forces explicit human approval for Bash commands matching your regex patterns; the patterns file is per-machine and untracked, and a missing or empty file turns that half off. Also denies a `git commit` whose added lines fail a script-enforced Gate check (see below). Each deny and ask writes one row to `guard_events` in `.state/ledger.sqlite` (see Guard telemetry) |
+| `ConfigChange` | `config-change.sh` | Records a `config:change` guard event, so a settings or hook edit mid-session shows up beside the guard decisions it may change |
 
 The session hooks read their stdin through `harness/hooks/lib/hook-input.sh`, so each gets the same `session_id`. All of them are best-effort by design and always exit zero. A hook that can break session start is worse than a hook that occasionally does nothing. The reminder step sends its errors to `.state/hook-errors.log` instead of discarding them, so a broken reminder check is visible without blocking the prompt.
+
+### Guard telemetry
+
+`guard-report` (CLI, `--json`) and the `guard_report` MCP tool read it back: deny, ask, warn and log counts per rule for 24 hours and 7 days, with the last time and session each rule fired.
+
+- **Rules** are namespaced: `pattern:<sha8>` for a guard pattern, labelled with the comment line above it in the patterns file; `gate:CR-02` for a Gate check; `config:change`; `unguarded:bare`.
+- **Redaction.** `detail` is the tool name and the first 120 characters of the command, masked first: `check_diff.py` secret shapes, bearer tokens, URL userinfo, secret-named `key=value` pairs and `--token`-style flags. The full command survives only as `cmd_sha256`, for grouping. Edit and Write contents are never stored.
+- **Write path.** `harness/hooks/lib/guard_log.py` makes one insert with a 1-second timeout, after the decision is printed. A failed write adds one to `.state/guard-telemetry-gaps`, which the report shows as telemetry gaps; the decision never waits on it.
+- **Fingerprints.** Each event carries `fp_live`, a hash of our hook entries in `settings.json`, every script under `harness/hooks/`, `check_diff.py` and the patterns file; a session that logs two values ran two versions of the guard. SessionStart records `fp_start`, a hash of the standing-instructions block in `CLAUDE.md`, `session-start.sh` and the workbench `HEAD`; the report lists sessions whose `fp_start` no longer matches, which should restart.
+- **Unguarded.** A session that wrote guard events or file claims but never registered at SessionStart is reported as `unguarded:bare`: a `--bare` launch or a partial install.
+- **Retention.** Events are kept 30 days. Each SessionStart rolls older ones into `guard_daily(day, rule, deny, ask, warn)`, which is kept a year.
 
 ## Commit attribution guard
 

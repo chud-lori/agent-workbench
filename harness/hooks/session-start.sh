@@ -23,6 +23,12 @@ if [ -n "$HOOK_SESSION_ID" ]; then
     echo "This session's id: $HOOK_SESSION_ID (pass it as session_id to brief_task)."
 fi
 
+# --- Hook fingerprints --------------------------------------------------------
+# What this session loaded at start, so guard-report can flag it once that changes.
+if [ -n "$HOOK_SESSION_ID" ]; then
+    printf '%s' "$HOOK_PAYLOAD" | python3 "$WORKBENCH/harness/hooks/lib/guard_log.py" session-start 2>>"$HOOK_ERROR_LOG" || true
+fi
+
 # --- Rules after compact or clear ---------------------------------------------
 # The prompt hook shows each rule once per session, and a compacted or cleared
 # context no longer holds them, so show them again and restart that record.
