@@ -15,7 +15,7 @@ from .mcp_server import serve
 from .prompt_recall import pop_spawn_prompt, prompt_hits, record_rules_shown, rules_shown, stash_spawn_prompt
 from .reminders import notify_due, reminder_brief
 from .repo_state import repo_state
-from .rules import context_view, forget_rule, remember_rule, repair_rules, rule_feedback, rules_in_force
+from .rules import context_view, forget_rule, record_surfaced, remember_rule, repair_rules, rule_feedback, rules_in_force
 from .scanners import doctor_report, format_report, mcp_health, report_json
 from .util import dump_json
 from .work_sources import work_sources_status
@@ -371,21 +371,19 @@ def main(argv: list[str] | None = None) -> int:
 RULE_STATEMENT_CHARS = 200
 # Claude Code previews only 2,000 chars of a hook output over 10,000, and recall shares this hook.
 RULES_BRIEF_CHARS = 1200
+RULES_BRIEF_LIMIT = 5
 
 
-def _rules_brief(config: WorkbenchConfig, session_id: str | None = None, fresh: bool = False, context: list[str] | None = None) -> str:
+def _rules_brief(config: WorkbenchConfig, session_id: str | None = None, fresh: bool = False) -> str:
     """Rules whose scope matches the current repo and branch, as compact lines for a hook.
 
     Matched on scope only: trigger words are common enough to fire a rule on
     unrelated prompts. Not threshold-gated, because the short prompts that
     inject no notes ("yes", "go") are where an unrepeated rule gets forgotten.
     With a session, each rule is shown once until fresh starts the session over.
-    A given context replaces the one read from git, so the block can be measured for any repo.
     """
     import subprocess
 
-    if context is not None:
-        return _format_rules_brief(rules_in_force(context=context, limit=5, config=config), config, session_id, fresh)
     context = []
     try:
         top = subprocess.run(
@@ -408,11 +406,12 @@ def _rules_brief(config: WorkbenchConfig, session_id: str | None = None, fresh: 
                 context.append(f"branch:{branch.stdout.strip()}")
     except (OSError, subprocess.SubprocessError):
         pass
-    report = rules_in_force(context=context, limit=5, config=config)
-    return _format_rules_brief(report, config, session_id, fresh)
+    report = rules_in_force(context=context, limit=RULES_BRIEF_LIMIT, config=config, record=False)
+    return _format_rules_brief(report, config, session_id, fresh)[0]
 
 
-def _format_rules_brief(report: dict, config: WorkbenchConfig, session_id: str | None, fresh: bool) -> str:
+def _format_rules_brief(report: dict, config: WorkbenchConfig, session_id: str | None, fresh: bool) -> tuple[str, list[int]]:
+    """The brief, and the ids of the rules it shows; only those count as surfaced."""
     found = report.get("rules") or []
     if session_id and not fresh:
         shown_before = rules_shown(session_id, config)
@@ -431,13 +430,14 @@ def _format_rules_brief(report: dict, config: WorkbenchConfig, session_id: str |
         shown.append(rule["id"])
     if session_id:
         record_rules_shown(session_id, shown, config, replace=fresh)
+    record_surfaced(shown, config)
     if not shown:
-        return ""
+        return "", shown
     if report.get("conflicts"):
         conflict = f"- conflicting rules at equal specificity: {report['conflicts']} — say which you followed"
         if len("\n".join([*lines, conflict])) <= RULES_BRIEF_CHARS:
             lines.append(conflict)
-    return "\n".join(lines)
+    return "\n".join(lines), shown
 
 
 def _format_repairs(report: dict) -> str:

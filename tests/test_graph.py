@@ -121,7 +121,7 @@ class ServerTests(unittest.TestCase):
         cls.server = bench_server.make_server(cls.config)
         cls.port = cls.server.server_address[1]
         cls.token = cls.server.token
-        cls.cookie = f"{cls.server.cookie_name}={cls.token}"
+        cls.cookie = f"{cls.server.cookie_name}={cls.server.session}"
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
 
