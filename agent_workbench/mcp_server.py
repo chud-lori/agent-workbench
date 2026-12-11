@@ -10,6 +10,7 @@ from .code_index import code_search, codebase_overview, index_status, rebuild_in
 from .config import default_config
 from .graph import stats as graph_stats
 from .knowledge import WEEKLY_CHECKS, brain_health, brief_task, find_service_context, search_knowledge
+from .ledger import limit_until, session_states
 from .repo_state import repo_state
 from .rules import context_view, forget_rule, remember_rule, rule_feedback, rules_in_force
 from .scanners import doctor_report, mcp_health
@@ -303,6 +304,18 @@ TOOLS: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
         },
     },
+    "crew_status": {
+        "description": (
+            "Read-only. Sessions in the registry with their state (registered, working, at_prompt, idle, limit, "
+            "failed, stuck, ended), repo, branch, model, who started them, pid liveness and transcript mtime, "
+            "plus limit_until: when a usage limit being held ends. Live states need setup.sh --crew."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"include_ended": {"type": "boolean", "description": "Also list sessions that ended in the last week"}},
+            "additionalProperties": False,
+        },
+    },
     "recent_activity": {
         "description": (
             "What you committed in a time window, across every local repo (scans all branches, so "
@@ -392,6 +405,10 @@ def serve() -> int:
         "brain_recall": lambda args: _brain_recall(args),
         "repo_state": lambda args: repo_state(args.get("repo", ""), default_config()),
         "recent_activity": lambda args: _recent_activity(args),
+        "crew_status": lambda args: {
+            "sessions": session_states(default_config(), include_ended=bool(args.get("include_ended"))),
+            "limit_until": limit_until(default_config()),
+        },
         "brain_forget": lambda args: forget(args.get("id", 0), default_config()),
         "brain_resolve": lambda args: resolve(args.get("id", 0), default_config()),
         "brain_snooze": lambda args: snooze(args.get("id", 0), args.get("until", ""), default_config()),

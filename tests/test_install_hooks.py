@@ -85,6 +85,46 @@ class InstallHooksTests(unittest.TestCase):
         self.assertEqual(list(cfg["hooks"]), ["Stop"])
         self.assertEqual(cfg["hooks"]["Stop"][0]["hooks"][0]["command"], "echo third-party")
 
+    def test_default_hook_set_is_unchanged(self) -> None:
+        self.assertEqual(
+            [(event, matcher, script) for event, matcher, script, _, _ in install_hooks.HOOK_SPECS],
+            [
+                ("SessionStart", "startup|resume|clear|compact", "session-start.sh"),
+                ("UserPromptSubmit", None, "prompt-recall.sh"),
+                ("Stop", None, "stop-memory-checkpoint.sh"),
+                ("PreToolUse", "Bash", "pretooluse-guard.sh"),
+                ("PreToolUse", "Agent", "subagent-recall.sh"),
+                ("PostToolUse", "Edit|Write|MultiEdit|NotebookEdit", "claim-edit.sh"),
+                ("SubagentStart", None, "subagent-recall.sh"),
+            ],
+        )
+        install_hooks.install(self.settings)
+        self.assertNotIn("session-state.sh", self.settings.read_text())
+        self.assertNotIn("statusLine", self.read())
+
+    def test_crew_install_adds_state_hooks_and_wraps_the_status_line(self) -> None:
+        self.settings.write_text(json.dumps({"statusLine": {"type": "command", "command": "~/bin/my line.sh", "padding": 1}}))
+        changes = install_hooks.install(self.settings, crew=True)
+        self.assertEqual(len(changes), 7 + len(install_hooks.CREW_HOOK_SPECS) + 1)
+        cfg = self.read()
+        for event in ("PermissionRequest", "Notification", "StopFailure", "SessionEnd"):
+            self.assertIn("harness/hooks/session-state.sh", cfg["hooks"][event][0]["hooks"][0]["command"])
+        self.assertEqual(len(cfg["hooks"]["Stop"]), 2)
+        ask = [e for e in cfg["hooks"]["PreToolUse"] if e.get("matcher") == "AskUserQuestion"]
+        self.assertEqual(len(ask), 1)
+        self.assertEqual(cfg["statusLine"]["padding"], 1)
+        self.assertEqual(install_hooks._wrapped_statusline(cfg), "~/bin/my line.sh")
+        self.assertEqual(install_hooks.install(self.settings, crew=True), [])
+
+        install_hooks.remove(self.settings)
+        self.assertEqual(self.read(), {"statusLine": {"type": "command", "command": "~/bin/my line.sh", "padding": 1}})
+
+    def test_crew_install_without_a_status_line_adds_one_that_remove_takes_out(self) -> None:
+        install_hooks.install(self.settings, crew=True)
+        self.assertEqual(install_hooks._wrapped_statusline(self.read()), "")
+        install_hooks.remove(self.settings)
+        self.assertNotIn("statusLine", self.read())
+
     def test_remove_on_empty_settings_is_a_noop(self) -> None:
         self.assertEqual(install_hooks.remove(self.settings), [])
         self.assertFalse(self.settings.exists())
