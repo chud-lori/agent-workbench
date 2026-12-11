@@ -38,7 +38,6 @@ SNIPPET_CHARS = 200
 SNIPPET_LEAD = 60
 TERM = re.compile(r"[A-Za-z0-9_/-]{2,}")
 NOTE_ROUTE = re.compile(r"/api/notes/(\d{1,12})")
-HEALTH_MISSING = {"available": False, "reason": "brain health not installed"}
 
 JS = "text/javascript; charset=utf-8"
 STATIC = {
@@ -476,10 +475,7 @@ def graph_view(config: WorkbenchConfig, query: dict[str, str]) -> tuple[int, Any
 
 
 def _health_list(config: WorkbenchConfig, query: dict[str, str], which: str) -> tuple[int, Any]:
-    try:
-        from .knowledge import brain_health, stores
-    except ImportError:
-        return 200, HEALTH_MISSING
+    from .knowledge import brain_health, stores
     if which == "stores":
         rows = stores(state_dir=config.workbench_home)
         facet = "group"

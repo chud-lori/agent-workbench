@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import time
@@ -18,6 +19,10 @@ SESSIONS_SCHEMA = (
 CLAIMS_SCHEMA = (
     "create table if not exists claims("
     "session_id text not null, path text not null, claimed_at text not null, primary key(session_id, path))"
+)
+HEALTH_RUNS_SCHEMA = (
+    "create table if not exists brain_health_runs("
+    "run_at integer not null, \"check\" text not null, count integer not null, sample_ids_json text not null)"
 )
 CLAIM_TTL_SECONDS = 7 * 24 * 3600
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
@@ -87,6 +92,22 @@ def open_claims(paths: list[str], exclude_session: str | None = None, config: Wo
     finally:
         conn.close()
     return [dict(zip(("session_id", "path", "claimed_at"), row)) for row in rows]
+
+
+def record_health_run(run_at: int, checks: list[dict[str, Any]], config: WorkbenchConfig | None = None) -> None:
+    """Keep each check's count and sample so a later reader can draw the trend."""
+    config = config or default_config()
+    config.workbench_home.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(ledger_path(config), timeout=5)
+    try:
+        with conn:
+            conn.execute(HEALTH_RUNS_SCHEMA)
+            conn.executemany(
+                'insert into brain_health_runs(run_at, "check", count, sample_ids_json) values(?,?,?,?)',
+                [(run_at, check["check"], check["count"], json.dumps(check["sample_ids"])) for check in checks],
+            )
+    finally:
+        conn.close()
 
 
 def _stamp(epoch: float) -> str:

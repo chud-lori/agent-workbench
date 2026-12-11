@@ -430,6 +430,10 @@ cd agent-workbench
           <div class="head"><span class="mcp">brain_graph</span> <span class="twin">CLI: <code>run_cli.py graph</code></span></div>
           <p>How notes link to each other through inline references like <code>gotcha#7</code> and supersedes chains: orphan notes nothing links to or from, references to ids that do not exist, and the most-cited notes. The MCP tool returns counts, sample ids and the first line of each most-cited note, never full note bodies. The CLI command opens the Graph page of the bench, the read-only console <code>run_cli.py bench</code> serves on loopback, focused on one note and its neighbours, with search, filters and a side panel per note. <code>--export graph.html</code> writes one self-contained file instead, which holds the full text of every note with recognised secrets masked.</p>
         </div>
+        <div class="tool">
+          <div class="head"><span class="mcp">brain_health</span> <span class="twin">CLI: <code>run_cli.py brain-health</code></span></div>
+          <p>Read-only hygiene checks over notes and rules, each with a count, sample ids, a severity and its cost: stale and recently changed notes, references to missing or retired notes, <code>path:line</code> references to files or lines that are gone, projects the code index does not hold, and rules that duplicate, carry swallowed markup, never surface, keep being corrected or say never/always with no reason. <code>--weekly</code> adds hook block sizes against their budgets and dead doc paths. <code>run_cli.py stores</code> maps where knowledge lives, who writes and reads each store, and its size.</p>
+        </div>
       </div>
 
       <div class="group" data-group>

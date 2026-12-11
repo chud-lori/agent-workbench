@@ -320,10 +320,6 @@ class BenchTests(_ServerCase):
         self.assertFalse(data["whole"])
         self.assertTrue(self.get("/api/graph?all=1")["whole"])
 
-    def test_health_reports_missing_until_installed(self) -> None:
-        for path in ("/api/health/checks", "/api/health/stores"):
-            self.assertEqual(self.get(path), bench_server.HEALTH_MISSING)
-
     def test_health_passes_on_a_warning_and_reports_an_error(self) -> None:
         empty_brain = {"generated_at": 1_700_000_000, "checks": [], "warning": "brain is empty"}
         with mock.patch.object(knowledge, "brain_health", create=True, return_value=empty_brain), \

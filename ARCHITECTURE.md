@@ -44,7 +44,7 @@ capabilities: a searchable code/product index, a persistent cross-tool memory
         |  code_index.py   repo index build/refresh/search (FTS5)       |
         |  activity.py     git evidence per window, all local repos     |
         |  repo_state.py   branch/baseline/worktree identity (git)      |
-        |  knowledge.py    live doc search, brief_task orchestrator     |
+        |  knowledge.py    doc search, brief_task, brain health, stores |
         |  graph.py        note links from inline refs (read-only)      |
         |  graph_server.py graph HTML export, shared page assets        |
         |  bench_server.py loopback read-only console (web/, web/bench/)|
@@ -179,6 +179,17 @@ path:
 - `repo_state.py` reports `worktree: true` with `main_worktree`, and reads
   `FETCH_HEAD` from the common dir — the naive `<repo>/.git/FETCH_HEAD` path
   never exists in a worktree, so staleness checks silently no-opped.
+
+### Brain health and the store map (`knowledge.py`; reads `.state/brain.sqlite`, writes `.state/ledger.sqlite`)
+
+| Aspect | Implementation |
+|---|---|
+| Read-only | the brain, the code index and the ledger's `sessions` are opened through `graph.connect_readonly` (`mode=ro`). The only write is one row per unsuppressed check into `brain_health_runs(run_at, "check", count, sample_ids_json)` in the ledger |
+| Tiers | `DAILY_CHECKS` by default; `WEEKLY_CHECKS` adds `injected_block_size` and `doc_dead_paths`. Rows the checks share load once through `_Scan` |
+| Reuse | `dangling_brain_ref` builds on `graph.build`; `rule_near_dup` uses `rules.overlap` at `rules._SIMILAR_RATIO`, the measure a repeated correction uses to sharpen an existing rule; `doc_dead_paths` is `scanners.scan_stale_doc_paths` |
+| Hook blocks | `injected_block_size` backs the brain up into a temporary directory and calls the CLI's recall and rules brief builders against the copy, because building a block records recall and surfacing. The SessionStart block is rebuilt in Python from `recall(limit=5)` in the shell hook's format |
+| Suppression | `stale_30d` reports `suppressed: true` with a reason until the oldest `last_recalled_at` is 30 days old; a suppressed check stays out of `brain_health_runs` |
+| Store map | `STORES` is a static registry; `stores()` adds the live size and, for tables and directories, an item count. A path under `.state/` resolves against the state dir, any other against the clone |
 
 ### Live doc search (`knowledge.py`, no index)
 
