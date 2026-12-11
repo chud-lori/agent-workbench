@@ -38,6 +38,8 @@ cd agent-workbench
 
 `setup.sh` detects your harnesses (Claude Code / Codex / Gemini CLI), registers the MCP server, installs the standing instructions in a marker-fenced block so re-runs refresh in place, wires the Claude Code hooks, links the skills and agent types, raises Claude Code's transcript retention off its 30-day default, offers optional third-party skills and plugins from upstream rather than vendoring them (skipping any already installed), shows the index roots and lets you add folders to them, and builds the code index, or refreshes new folders and changed files when one exists. It is idempotent, so re-run it anytime. `./uninstall.sh` reverses all of it but never touches `.state/`, so the brain and the index survive.
 
+`./setup.sh --notify` also installs a job that shows a desktop notification when a reminder falls due: a launchd agent on macOS, or a systemd user timer on Linux (a crontab line where systemd is absent), running every 5 minutes. It is off unless you pass the flag, and `./uninstall.sh` (or `python3 harness/install_notify.py --remove`) removes it. Under cron, `notify-send` may need `DBUS_SESSION_BUS_ADDRESS` to reach your desktop.
+
 `setup.sh` is a bash script that writes symlinks, so it targets a Unix shell. Manual per-harness steps are in [AGENTS.md → Harness setup](AGENTS.md).
 
 ## Configuration
@@ -63,7 +65,8 @@ Twenty-six tools, each with a CLI twin. The reference below mirrors the `TOOLS` 
 
 **Brain (persistent cross-tool memory):**
 
-- `brain_remember` (CLI `remember`) - store a durable note (`decision` / `fact` / `gotcha` / `preference` / `todo` / `note` / `reference`) with project and tags. Pass `supersedes=[ids]` to hide the notes it corrects; the result may carry `similar_notes`, which is the prompt to amend instead of stacking a near-duplicate. Convention (not enforced by the store): every note carries a source reference, such as a ticket key, a Slack thread, a doc name, or a SHA-pinned permalink
+- `brain_remember` (CLI `remember`) - store a durable note (`decision` / `fact` / `gotcha` / `preference` / `todo` / `note` / `reference`) with project and tags. Pass `supersedes=[ids]` to hide the notes it corrects; the result may carry `similar_notes`, which is the prompt to amend instead of stacking a near-duplicate. Convention (not enforced by the store): every note carries a source reference, such as a ticket key, a Slack thread, a doc name, or a SHA-pinned permalink. A `todo` can carry `due` (an ISO datetime, local unless it has an offset, or a date meaning 09:00 local), which makes it a reminder: once due it is shown on every prompt until resolved or snoozed. The workbench does not parse "Friday 3pm"; the assistant resolves the phrase to an absolute time and repeats it back to the user
+- `brain_snooze` (CLI `snooze`) - move a reminder's due time; it stops showing until then and notifies again. Stored as UTC epoch seconds in the `note_due` side table and shown in local time
 - `brain_recall` (CLI `recall`) - FTS search with porter stemming; recent notes when no query; `thread=<key>` digests one storyline chronologically; `since`/`until` bound by when a note was stored (`'yesterday'`, `'2026-07-15'`, `'7d'`). Resolved and superseded notes stay hidden unless asked for. More than 5 hits come back as one-line summaries (id, kind, project, title, created date); `ids=[...]` returns full bodies, and `summary_only` forces either shape
 - `brain_rule_remember` / `brain_rules_in_force` (CLI `rule`, `rules`, `rule-context`, `rule-feedback`) - contextual rules: how to behave in a context, learned from a correction. Scoped to `repo:`/`workstream:`/`task:`/`audience:`/`channel:` keys and retrieved by scope match rather than text similarity, so a rule returns when its context returns even if the request shares no words with the correction. A rule applies when every key in its scope is active, which is how one context inherits another's rules. Overlapping rules of equal standing are reported as conflicts rather than silently resolved
 - Note ids are monotonic and never reissued, because an id is a reference: SQLite frees the rowid of the highest row on delete, and a reused id would quietly rebind every `brain#42` citation and side-table row pointing at it
@@ -93,7 +96,7 @@ Twenty-six tools, each with a CLI twin. The reference below mirrors the `TOOLS` 
 - `doctor_report` (CLI `doctor`) - findings from five scans: MCP configs, permission allowlists, secrets on disk, oversized state, stale doc paths
 - `mcp_health` / `work_sources_status` (CLI `mcp-check` / `work-sources`) - MCP config checks / connector sidecar health, with no secrets printed
 
-Three CLI commands have no MCP twin: `context` summarises one path, `recall-brief` returns the compact note lines the prompt hook injects, and `mcp-server` is what the MCP registration runs.
+Five CLI commands have no MCP twin: `context` summarises one path, `recall-brief` returns the compact note lines the prompt hook injects, `reminders-brief` returns the lines for due reminders, `notify-due` shows a desktop notification for each reminder that fell due since its last run (what `setup.sh --notify` schedules), and `mcp-server` is what the MCP registration runs.
 
 ## Hooks (Claude Code)
 
@@ -101,14 +104,14 @@ Standing instructions make an agent *likely* to use the brain. The hooks make mo
 
 | Event | Script | Does |
 |---|---|---|
-| `SessionStart` | `session-start.sh` | Records the session's `session_id`, repo, branch and start time in `.state/ledger.sqlite`; a resume or compact updates the same row. Prints the session id, for `brief_task`, and up to five recent brain notes (trimmed, with ids) into the session. Matcher `startup\|resume\|compact`, so the brain re-primes after a context compaction. Then detaches a background job that refreshes the index and fast-forwards the clone with `git pull --ff-only`, but only when the working tree is clean |
-| `UserPromptSubmit` | `prompt-recall.sh` | FTS-matches the prompt and injects up to five one-line hits with ids; bodies stay pull-based via `brain_recall`. A hit must clear a relevance floor on its length- and brain-size-normalised bm25 score, so a generic prompt injects nothing, and a note already injected in the same session (keyed on `session_id`) is skipped unless it now matches more strongly. Then injects the rules whose scope matches the current repo and branch, plus global rules; trigger words are not used here |
+| `SessionStart` | `session-start.sh` | Records the session's `session_id`, repo, branch and start time in `.state/ledger.sqlite`; a resume or compact updates the same row. Prints the session id, for `brief_task`, up to five recent brain notes (trimmed, with ids), and every overdue reminder from every project into the session. Matcher `startup\|resume\|compact`, so the brain re-primes after a context compaction. Then detaches a background job that refreshes the index and fast-forwards the clone with `git pull --ff-only`, but only when the working tree is clean |
+| `UserPromptSubmit` | `prompt-recall.sh` | First injects every reminder that is due and not resolved, whatever the prompt says (one indexed query on `note_due_at`, at most 10 lines). Then FTS-matches the prompt and injects up to five one-line hits with ids; bodies stay pull-based via `brain_recall`. A hit must clear a relevance floor on its length- and brain-size-normalised bm25 score, so a generic prompt injects nothing, and a note already injected in the same session (keyed on `session_id`) is skipped unless it now matches more strongly. Then injects the rules whose scope matches the current repo and branch, plus global rules; trigger words are not used here |
 | `Stop` | `stop-memory-checkpoint.sh` | Blocks the stop once and tells the model to store anything durable from the turn. It cannot loop: the hook stays silent when the model is already continuing from its own previous block |
 | `PreToolUse` (matcher `Agent`) + `SubagentStart` | `subagent-recall.sh` | Gives a subagent the note hits and rules `prompt-recall.sh` would give its spawn prompt, as `additionalContext` at its start. `SubagentStart` carries no prompt, so the `PreToolUse` half stashes it in `.state/spawn-prompts/` and the start claims the oldest one from the same session, preferring the same agent type. No session dedupe, so a note the parent already saw still reaches the subagent; capped at 2000 characters. The `PreToolUse` half prints nothing, so the `Agent` call is never rewritten or blocked |
 | `PostToolUse` (matcher `Edit\|Write\|MultiEdit\|NotebookEdit`) | `claim-edit.sh` | Records the edited file as claimed by this session in `.state/ledger.sqlite`. `brief_task` in another session warns when one of its code hits was claimed, and how long ago. Warn-only, since a session that exits leaves its claims behind; claims expire after a week |
 | `PreToolUse` | `pretooluse-guard.sh` | Forces explicit human approval for Bash commands matching your regex patterns; the patterns file is per-machine and untracked, and a missing or empty file turns that half off. Also denies a `git commit` whose added lines fail a script-enforced Gate check (see below) |
 
-The session hooks read their stdin through `harness/hooks/lib/hook-input.sh`, so each gets the same `session_id`. All of them are best-effort by design and always exit zero. A hook that can break session start is worse than a hook that occasionally does nothing.
+The session hooks read their stdin through `harness/hooks/lib/hook-input.sh`, so each gets the same `session_id`. All of them are best-effort by design and always exit zero. A hook that can break session start is worse than a hook that occasionally does nothing. The reminder step sends its errors to `.state/hook-errors.log` instead of discarding them, so a broken reminder check is visible without blocking the prompt.
 
 ## Commit attribution guard
 
@@ -167,6 +170,8 @@ python3 run_cli.py brief "TICKET-1234"
 python3 run_cli.py remember "orders API paginates at 50, per TICKET-1234" --kind fact --project my-api
 python3 run_cli.py recall "pagination"
 python3 run_cli.py resolve 7          # mark a todo done (kept, hidden from default recall)
+python3 run_cli.py remember "send the report" --kind todo --due 2026-12-12T15:00   # a reminder
+python3 run_cli.py snooze 8 2026-12-13  # move it to 09:00 tomorrow
 python3 run_cli.py export --out brain-backup.md
 python3 run_cli.py graph              # read-only graph of the brain on 127.0.0.1
 python3 run_cli.py index && python3 run_cli.py index-status
