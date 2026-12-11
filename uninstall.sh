@@ -33,6 +33,9 @@ print(f"removed standing instructions from {target}")
 PY
 }
 
+# --- Reminder notifications (installed only by setup.sh --notify) --------------
+python3 "$WORKBENCH/harness/install_notify.py" --remove
+
 # --- Claude Code ---------------------------------------------------------------
 python3 "$WORKBENCH/harness/install_hooks.py" --remove
 remove_instructions "$HOME/.claude/CLAUDE.md"

@@ -4,7 +4,7 @@ import argparse
 from pathlib import Path
 
 from .activity import recent_activity
-from .brain import amend, export, forget, promote, recall, remember, resolve
+from .brain import amend, export, forget, promote, recall, remember, resolve, snooze
 from .code_index import code_search, codebase_overview, index_status, rebuild_index, refresh_index
 from .config import WorkbenchConfig, default_config
 from .graph_server import export_html as export_graph, serve as serve_graph
@@ -12,6 +12,7 @@ from .knowledge import brief_task, context_for_path, find_service_context, searc
 from .ledger import claim_path, register_session
 from .mcp_server import serve
 from .prompt_recall import pop_spawn_prompt, prompt_hits, stash_spawn_prompt
+from .reminders import notify_due, reminder_brief
 from .repo_state import repo_state
 from .rules import context_view, forget_rule, remember_rule, rule_feedback, rules_in_force
 from .scanners import doctor_report, format_report, mcp_health, report_json
@@ -81,6 +82,9 @@ def main(argv: list[str] | None = None) -> int:
     remember_cmd.add_argument("--project", default=None)
     remember_cmd.add_argument("--tags", nargs="*", default=None)
     remember_cmd.add_argument("--supersedes", nargs="*", type=int, default=None, help="Note ids this note replaces")
+    remember_cmd.add_argument(
+        "--due", default=None, help="kind=todo only: ISO datetime (local unless it has an offset) or a date (09:00 local)"
+    )
 
     amend_cmd = sub.add_parser("amend", help="Amend an existing brain note in place")
     amend_cmd.add_argument("id", type=int)
@@ -165,6 +169,13 @@ def main(argv: list[str] | None = None) -> int:
     resolve_cmd = sub.add_parser("resolve", help="Mark a brain note resolved by id")
     resolve_cmd.add_argument("id", type=int)
 
+    snooze_cmd = sub.add_parser("snooze", help="Move a todo's due time")
+    snooze_cmd.add_argument("id", type=int)
+    snooze_cmd.add_argument("until", help="ISO datetime (local unless it has an offset) or a date (09:00 local)")
+
+    sub.add_parser("reminders-brief", help="Lines for reminders that are due (used by the prompt and session hooks)")
+    sub.add_parser("notify-due", help="Desktop notification for each reminder that fell due since the last run")
+
     export_cmd = sub.add_parser("export", help="Export all brain notes as markdown")
     export_cmd.add_argument("--out", default=None, help="Optional file path; prints markdown to stdout when omitted")
 
@@ -215,7 +226,11 @@ def main(argv: list[str] | None = None) -> int:
         report = work_sources_status(config)
         print(dump_json(report) if args.json else dump_json(report))
     elif args.command == "remember":
-        print(dump_json(remember(args.content, args.kind, args.project, args.tags, config, supersedes=args.supersedes)))
+        print(
+            dump_json(
+                remember(args.content, args.kind, args.project, args.tags, config, supersedes=args.supersedes, due=args.due)
+            )
+        )
     elif args.command == "amend":
         print(dump_json(amend(args.id, args.content, "replace" if args.replace else "append", config)))
     elif args.command == "promote":
@@ -280,6 +295,18 @@ def main(argv: list[str] | None = None) -> int:
         print(dump_json(forget(args.id, config)))
     elif args.command == "resolve":
         print(dump_json(resolve(args.id, config)))
+    elif args.command == "snooze":
+        print(dump_json(snooze(args.id, args.until, config)))
+    elif args.command == "reminders-brief":
+        brief_text = reminder_brief(config)
+        if brief_text:
+            print(brief_text)
+    elif args.command == "notify-due":
+        report = notify_due(config)
+        # Runs every few minutes from a scheduler whose log is this output, so a quiet run prints nothing.
+        if report["notified"] or report["failed"] or report.get("error"):
+            print(dump_json(report))
+        return 1 if report["failed"] or report.get("error") else 0
     elif args.command == "export":
         report = export(args.out, config)
         print(dump_json(report) if args.out else report["markdown"])

@@ -1,6 +1,9 @@
 # Sourced by the Claude Code hooks so each reads its stdin payload the same way.
 # read_hook_input sets HOOK_PAYLOAD (exported, raw stdin) and HOOK_SESSION_ID
 # (the top-level session_id, or empty when absent or not a plain id).
+# HOOK_ERROR_LOG is where a hook sends stderr it must not show but must keep.
+
+HOOK_ERROR_LOG="${AGENT_WORKBENCH_STATE_DIR:-$WORKBENCH/.state}/hook-errors.log"
 
 read_hook_input() {
     HOOK_PAYLOAD="$(cat)"

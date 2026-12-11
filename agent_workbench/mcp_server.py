@@ -5,7 +5,7 @@ import sys
 from typing import Any, Callable
 
 from .activity import recent_activity
-from .brain import amend, export, forget, get_notes, promote, recall, remember, resolve
+from .brain import amend, export, forget, get_notes, promote, recall, remember, resolve, snooze
 from .code_index import code_search, codebase_overview, index_status, rebuild_index, refresh_index
 from .config import default_config
 from .graph import stats as graph_stats
@@ -62,7 +62,7 @@ TOOLS: dict[str, dict[str, Any]] = {
         },
     },
     "brain_remember": {
-        "description": "Persist a durable note (decision, fact, gotcha, preference, todo, reference) so future sessions can recall it. Pass supersedes=[ids] when this note corrects/replaces older ones — superseded notes are hidden from default recall. The result may include similar_notes; review them and amend/supersede instead of stacking contradictions. Use kind=reference to pin canonical docs (runbooks, wiki pages, dashboards) with their title, key sections, and URL/id so they surface in recall and brief_task.",
+        "description": "Persist a durable note (decision, fact, gotcha, preference, todo, reference) so future sessions can recall it. Pass supersedes=[ids] when this note corrects/replaces older ones — superseded notes are hidden from default recall. The result may include similar_notes; review them and amend/supersede instead of stacking contradictions. Use kind=reference to pin canonical docs (runbooks, wiki pages, dashboards) with their title, key sections, and URL/id so they surface in recall and brief_task. For a reminder (\"remind me Friday at 3pm to ...\"), store kind=todo with due: resolve the phrase yourself to an absolute ISO time, then repeat the resolved time (the result's `due`) back to the user so a wrong guess is caught at once. A due reminder is shown on every prompt until brain_resolve or brain_snooze.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -71,6 +71,7 @@ TOOLS: dict[str, dict[str, Any]] = {
                 "project": {"type": "string"},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "supersedes": {"type": "array", "items": {"type": "integer"}, "description": "Note ids this note corrects/replaces; they get hidden from default recall"},
+                "due": {"type": "string", "description": "kind=todo only. An absolute ISO datetime (2026-12-12T15:00, local time unless it carries an offset) or a date (2026-12-12, meaning 09:00 local). No natural language: convert 'Friday 3pm' or 'next week' yourself"},
             },
             "required": ["content"],
             "additionalProperties": False,
@@ -196,11 +197,23 @@ TOOLS: dict[str, dict[str, Any]] = {
         },
     },
     "brain_resolve": {
-        "description": "Mark a brain note resolved by id so default brain_recall hides it.",
+        "description": "Mark a brain note resolved by id so default brain_recall hides it. On a reminder this means done: it stops showing on every prompt.",
         "inputSchema": {
             "type": "object",
             "properties": {"id": {"type": "integer"}},
             "required": ["id"],
+            "additionalProperties": False,
+        },
+    },
+    "brain_snooze": {
+        "description": "Move a reminder (a todo with a due time) to a later time, so it stops showing until then and notifies again. Same formats as brain_remember due; resolve phrases like 'tomorrow morning' to an absolute time yourself and repeat it back to the user. Use brain_resolve when the reminder is done.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "until": {"type": "string", "description": "ISO datetime (local unless it has an offset) or a date (09:00 local)"},
+            },
+            "required": ["id", "until"],
             "additionalProperties": False,
         },
     },
@@ -337,6 +350,7 @@ def serve() -> int:
             args.get("tags"),
             default_config(),
             supersedes=args.get("supersedes"),
+            due=args.get("due"),
         ),
         "brain_promote": lambda args: promote(args.get("id", 0), args.get("target", ""), default_config()),
         "brain_rule_remember": lambda args: remember_rule(
@@ -369,6 +383,7 @@ def serve() -> int:
         "recent_activity": lambda args: _recent_activity(args),
         "brain_forget": lambda args: forget(args.get("id", 0), default_config()),
         "brain_resolve": lambda args: resolve(args.get("id", 0), default_config()),
+        "brain_snooze": lambda args: snooze(args.get("id", 0), args.get("until", ""), default_config()),
         "brain_export": lambda args: export(args.get("path"), default_config()),
         "brain_graph": lambda args: graph_stats(args.get("project"), default_config()),
         "work_sources_status": lambda args: work_sources_status(default_config()),

@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import time
+from datetime import date, datetime, time as day_time
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,9 @@ _KEY_PATTERN = re.compile(r"\b[A-Z][A-Z0-9]{1,9}-\d{1,8}\b")
 RECALL_BOOST = 0.05
 RECALL_BOOST_CAP = 10
 
+# A due date without a time means this hour, local time, so it does not fall due at midnight.
+DUE_DATE_HOUR = 9
+
 
 def remember(
     content: str,
@@ -32,6 +36,7 @@ def remember(
     config: WorkbenchConfig | None = None,
     *,
     supersedes: list[int] | None = None,
+    due: str | None = None,
 ) -> dict[str, Any]:
     config = config or default_config()
     content = content.strip()
@@ -39,6 +44,14 @@ def remember(
         return {"error": "content is empty; nothing stored"}
     if kind not in VALID_KINDS:
         return {"error": f"kind must be one of {sorted(VALID_KINDS)}"}
+    due_at = None
+    if due is not None:
+        if kind != "todo":
+            return {"error": "due is only valid with kind=todo; nothing stored"}
+        try:
+            due_at = parse_due(due)
+        except ValueError as exc:
+            return {"error": f"{exc}; nothing stored"}
     config.workbench_home.mkdir(parents=True, exist_ok=True)
     conn = _connect(config)
     try:
@@ -47,13 +60,18 @@ def remember(
             (content, project),
         ).fetchone()
         if duplicate:
-            return {"id": duplicate[0], "stored": False, "warning": "identical note already exists"}
+            warning = "identical note already exists"
+            if due_at is not None:
+                warning += "; its due time was not changed, use brain_snooze to move it"
+            return {"id": duplicate[0], "stored": False, "warning": warning}
         similar = _find_similar(conn, content, project, tags)
         new_id = _next_note_id(conn)
         conn.execute(
             "insert into notes(rowid,content,kind,project,tags,created_at) values(?,?,?,?,?,?)",
             (new_id, content, kind, project, " ".join(tags or []), int(time.time())),
         )
+        if due_at is not None:
+            conn.execute("insert into note_due(note_id, due_at) values(?,?)", (new_id, due_at))
         superseded: list[int] = []
         for old_id in supersedes or []:
             if old_id == new_id:
@@ -66,6 +84,8 @@ def remember(
                 superseded.append(old_id)
         conn.commit()
         result: dict[str, Any] = {"id": new_id, "stored": True, "kind": kind, "project": project}
+        if due_at is not None:
+            result["due"] = due_label(due_at)
         if superseded:
             result["superseded"] = superseded
         similar = [note for note in similar if note["id"] != new_id and note["id"] not in superseded]
@@ -415,6 +435,56 @@ def resolve(note_id: int, config: WorkbenchConfig | None = None) -> dict[str, An
         conn.close()
 
 
+def snooze(note_id: int, until: str, config: WorkbenchConfig | None = None) -> dict[str, Any]:
+    """Move a todo's due time (or give it one) and let it notify again."""
+    config = config or default_config()
+    try:
+        due_at = parse_due(until)
+    except ValueError as exc:
+        return {"id": note_id, "snoozed": False, "error": str(exc)}
+    if due_at <= time.time():
+        return {"id": note_id, "snoozed": False, "error": f"until ({until!r}) is not in the future"}
+    if not config.brain_path.exists():
+        return {"id": note_id, "snoozed": False, "warning": "brain is empty"}
+    conn = _connect(config)
+    try:
+        row = conn.execute("select kind from notes where rowid=?", (note_id,)).fetchone()
+        if not row:
+            return {"id": note_id, "snoozed": False, "warning": "note not found"}
+        if row[0] != "todo":
+            return {"id": note_id, "snoozed": False, "error": f"note {note_id} is a {row[0]}; only a todo has a due time"}
+        conn.execute(
+            "insert into note_due(note_id, due_at) values(?,?) "
+            "on conflict(note_id) do update set due_at=excluded.due_at, notified_at=null",
+            (note_id, due_at),
+        )
+        conn.commit()
+        return {"id": note_id, "snoozed": True, "due": due_label(due_at)}
+    finally:
+        conn.close()
+
+
+def parse_due(value: str) -> int:
+    """Epoch seconds for an ISO datetime or a bare date; a time without an offset is local."""
+    text = str(value).strip()
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            moment = datetime.combine(date.fromisoformat(text), day_time(DUE_DATE_HOUR))
+        else:
+            # fromisoformat accepts a trailing Z only from Python 3.11.
+            moment = datetime.fromisoformat(text[:-1] + "+00:00" if text[-1:] in {"Z", "z"} else text)
+    except ValueError:
+        raise ValueError(
+            f"unrecognized due {value!r}; pass an ISO datetime (2026-12-12T15:00, local unless it has an offset) "
+            f"or a date (2026-12-12, meaning {DUE_DATE_HOUR:02d}:00 local)"
+        ) from None
+    return int(moment.timestamp())
+
+
+def due_label(epoch: int) -> str:
+    return time.strftime("%a %d %b %Y %H:%M %Z", time.localtime(epoch))
+
+
 def export(path: str | None = None, config: WorkbenchConfig | None = None) -> dict[str, Any]:
     config = config or default_config()
     lines = ["# Brain export", ""]
@@ -471,13 +541,22 @@ SEQ_SCHEMA = """
 
 # Every table keyed on a note id. forget() clears all of them, and
 # tests/test_brain_identity.py fails if a new one is added without being listed.
-NOTE_KEYED_TABLES = ("note_stats",)
+NOTE_KEYED_TABLES = ("note_stats", "note_due")
 
 STATS_SCHEMA = """
         create table if not exists note_stats(
             note_id integer primary key,
             recall_count integer not null default 0,
             last_recalled_at integer
+        )
+"""
+
+# Epoch seconds, so the stored time is UTC whatever zone it was given in.
+DUE_SCHEMA = """
+        create table if not exists note_due(
+            note_id integer primary key,
+            due_at integer not null,
+            notified_at integer
         )
 """
 
@@ -508,6 +587,8 @@ def _connect(config: WorkbenchConfig) -> sqlite3.Connection:
         conn.execute(NOTES_SCHEMA.format(name="notes"))
     conn.execute(STATS_SCHEMA)
     conn.execute(SEQ_SCHEMA)
+    conn.execute(DUE_SCHEMA)
+    conn.execute("create index if not exists note_due_at on note_due(due_at)")
     return conn
 
 
