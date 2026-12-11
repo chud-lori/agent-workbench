@@ -15,6 +15,7 @@ from unittest import mock
 from agent_workbench import ledger
 from agent_workbench.config import WorkbenchConfig
 from agent_workbench.guards import guard_report
+from agent_workbench.redaction import redact
 
 REPO = Path(__file__).resolve().parents[1]
 GUARD = REPO / "harness" / "hooks" / "pretooluse-guard.sh"
@@ -136,7 +137,7 @@ class GuardEventTests(GuardTelemetryCase):
         (self.state / "ledger.sqlite").mkdir()
         output = json.loads(self._guard("kubectl delete pod web-1"))
         self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], "ask")
-        self.assertEqual((self.state / guard_log.GAPS_FILE).read_text().strip(), "1")
+        self.assertEqual(guard_log.gap_count(self.state), 1)
         self.assertIn("guard_log", (self.state / "hook-errors.log").read_text())
         (self.state / "ledger.sqlite").rmdir()
         self._guard("kubectl delete pod web-2")
@@ -233,6 +234,145 @@ class ReportTests(GuardTelemetryCase):
             conn.close()
         self.assertIsNotNone(row)
         self.assertNotIn("guard_log", (self.state / "hook-errors.log").read_text())
+
+
+class FailClosedTests(GuardTelemetryCase):
+    """Whatever state .state, the error log or the ledger is in, the decision is printed."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.addCleanup(self._restore_modes)
+
+    def _restore_modes(self) -> None:
+        for path in (self.state, self.state / "hook-errors.log"):
+            if path.exists() and not path.is_symlink():
+                path.chmod(0o755 if path.is_dir() else 0o644)
+
+    def _assert_asks(self) -> None:
+        output = self._guard("kubectl delete pod web-1")
+        self.assertEqual(json.loads(output)["hookSpecificOutput"]["permissionDecision"], "ask", output)
+
+    def test_unwritable_log_file(self) -> None:
+        self.state.mkdir()
+        (self.state / "hook-errors.log").write_text("")
+        (self.state / "hook-errors.log").chmod(0o444)
+        self._assert_asks()
+        self.assertEqual(len(self._events()), 1)
+
+    def test_missing_state_dir(self) -> None:
+        self._assert_asks()
+        self.assertEqual(len(self._events()), 1)
+
+    def test_unwritable_state_dir(self) -> None:
+        self.state.mkdir()
+        self.state.chmod(0o555)
+        self._assert_asks()
+
+    def test_state_dir_is_a_file(self) -> None:
+        self.state.write_text("not a directory")
+        self._assert_asks()
+
+    def test_locked_ledger(self) -> None:
+        self._guard("kubectl delete pod warm-up")
+        conn = sqlite3.connect(self.state / "ledger.sqlite", isolation_level=None)
+        conn.execute("begin exclusive")
+        try:
+            self._assert_asks()
+        finally:
+            conn.execute("rollback")
+            conn.close()
+        self.assertEqual(guard_log.gap_count(self.state), 1)
+
+    def test_deny_survives_an_unwritable_log_file(self) -> None:
+        repo = self.root / "repo"
+        repo.mkdir()
+        for args in (["init", "-q"], ["config", "user.name", "T"], ["config", "user.email", "t@example.com"]):
+            subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+        (repo / "new.py").write_text(f"KEY = '{AWS_KEY}'\n")
+        subprocess.run(["git", "add", "new.py"], cwd=repo, check=True, capture_output=True)
+        self.state.mkdir()
+        (self.state / "hook-errors.log").write_text("")
+        (self.state / "hook-errors.log").chmod(0o444)
+        output = json.loads(self._guard("git commit -m add", cwd=repo))
+        self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_config_change_still_records_with_an_unwritable_log_file(self) -> None:
+        self.state.mkdir()
+        (self.state / "hook-errors.log").write_text("")
+        (self.state / "hook-errors.log").chmod(0o444)
+        self._hook(CONFIG_CHANGE, {"session_id": SID, "source": "user_settings"})
+        self.assertEqual([e["rule"] for e in self._events()], ["config:change"])
+
+
+SLACK_TOKEN = "xoxb-" + "123456789012-" + "abcDEF123456"
+SK_ANT = "sk-" + "ant-api03-" + "Zx9Yw8" * 6
+JWT = "ey" + "JhbGciOiJIUzI1NiJ9.ey" + "JzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+KEY_HEADER = "-----BEGIN " + "RSA PRIVATE KEY-----"
+# (command, the secret that must not survive)
+REDACTION_CASES = [
+    ("curl -H 'Authorization: Basic YWRtaW46aHVudGVyMg=='", "YWRtaW46aHVudGVyMg"),
+    ("curl -H 'Authorization: Bearer abc123short'", "abc123short"),
+    (f"export ANTHROPIC={SK_ANT}", SK_ANT[:16]),
+    (f"echo {SK_ANT}", SK_ANT[:16]),
+    ("DB_PASS=hunter2 ./run", "hunter2"),
+    ("export PRIVATE_KEY=abcdef0123456789", "abcdef0123456789"),
+    ("mysql -u root -phunter2 prod", "hunter2"),
+    ("mysqldump --host db -phunter2 app", "hunter2"),
+    ("curl -u admin:hunter2 https://api.example.com", "hunter2"),
+    ("curl --user admin:hunter2 https://api.example.com", "hunter2"),
+    ("sshpass -p hunter2 ssh host", "hunter2"),
+    ("curl -H 'Cookie: session=0f9e8d7c6b5a' https://x.example.com", "0f9e8d7c6b5a"),
+    (f"curl -H 'X-Token: {JWT}'", "dozjgNryP4J3"),
+    (f"aws configure set key {AWS_KEY}", AWS_KEY),
+    ("AWS=" + "ASIA" + "Q7" * 8, "ASIA" + "Q7" * 8),
+    (f"git push https://{GITHUB_TOKEN}@github.com/o/r", GITHUB_TOKEN),
+    ("git clone https://glpat0123456789abcdefghij@git.example.com/o/r", "glpat0123456789abcdefghij"),
+    (f"echo {SLACK_TOKEN}", SLACK_TOKEN),
+    ("echo xox" + "b-123456-abcdef", "123456-abcdef"),
+    (f"echo '{KEY_HEADER} MIIBOgIBAAJBAKj34'", "MIIBOgIB"),
+    ("mongosh mongodb://app:pw1234@db.example.com", "pw1234"),
+    ("git clone https://deploy:s3cretpass@git.example.com/r.git", "s3cretpass"),
+    ("deploy --token tok-abc-123", "tok-abc-123"),
+    ("deploy --password 'hunter2'", "hunter2"),
+    ("DB_PASSWORD='tok-abc-123' ./migrate", "tok-abc-123"),
+    ("api_key=abcd1234 ./sync", "abcd1234"),
+    ('password: "correcthorsebattery"', "correcthorsebattery"),
+]
+KEPT = ["ssh://git@git.example.com/repo", "MAX_TOKENS=4096", "path=/usr/local", "mkdir -p build", "git log -p HEAD"]
+
+
+class RedactionTableTests(unittest.TestCase):
+    def test_every_secret_shape_is_masked_in_detail(self) -> None:
+        for command, secret in REDACTION_CASES:
+            with self.subTest(command=command):
+                self.assertNotIn(secret, redact(command))
+                self.assertNotIn(secret, guard_log.detail("Bash", command))
+
+    def test_near_misses_are_kept(self) -> None:
+        for text in KEPT:
+            self.assertEqual(redact(text), text)
+
+    def test_scanners_still_exports_the_one_pattern_set(self) -> None:
+        from agent_workbench import redaction, scanners
+
+        self.assertIs(scanners.REDACT_PATTERNS, redaction.REDACT_PATTERNS)
+        self.assertIs(scanners.SECRET_PATTERNS, redaction.SECRET_PATTERNS)
+
+
+class GapCounterTests(unittest.TestCase):
+    def test_parallel_failures_lose_no_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            script = (
+                "import sys; sys.path.insert(0, sys.argv[1]); import guard_log, pathlib\n"
+                "for _ in range(25): guard_log.count_gap(pathlib.Path(sys.argv[2]))"
+            )
+            procs = [
+                subprocess.Popen([sys.executable, "-c", script, str(REPO / "harness" / "hooks" / "lib"), tmp])
+                for _ in range(8)
+            ]
+            for proc in procs:
+                self.assertEqual(proc.wait(timeout=60), 0)
+            self.assertEqual(guard_log.gap_count(Path(tmp)), 200)
 
 
 if __name__ == "__main__":

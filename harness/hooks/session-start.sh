@@ -26,7 +26,7 @@ fi
 # --- Hook fingerprints --------------------------------------------------------
 # What this session loaded at start, so guard-report can flag it once that changes.
 if [ -n "$HOOK_SESSION_ID" ]; then
-    printf '%s' "$HOOK_PAYLOAD" | python3 "$WORKBENCH/harness/hooks/lib/guard_log.py" session-start 2>>"$HOOK_ERROR_LOG" || true
+    printf '%s' "$HOOK_PAYLOAD" | python3 "$WORKBENCH/harness/hooks/lib/guard_log.py" session-start 2>/dev/null || true
 fi
 
 # --- Rules after compact or clear ---------------------------------------------

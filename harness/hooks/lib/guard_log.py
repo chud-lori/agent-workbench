@@ -13,7 +13,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import sqlite3
 import subprocess
 import sys
@@ -28,7 +27,6 @@ DETAIL_CHARS = 120
 MARK_START = "<!-- agent-workbench:start -->"
 MARK_END = "<!-- agent-workbench:end -->"
 GAPS_FILE = "guard-telemetry-gaps"
-REDACTED = "[redacted]"
 
 SCHEMA = (
     "create table if not exists guard_events("
@@ -44,19 +42,6 @@ SCHEMA = (
     "create table if not exists session_fingerprints("
     "session_id text primary key, fp_start text not null, fp_live text not null, recorded_at text not null)",
 )
-
-sys.path.insert(0, str(WORKBENCH / "harness" / "gates"))
-from check_diff import SECRET_PATTERNS  # noqa: E402
-
-REDACTIONS = [
-    re.compile(r"(?i)\bbearer\s+(?P<secret>\S+)"),
-    re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://(?P<secret>[^\s/@]+)@"),
-    re.compile(
-        r"(?i)[\w.-]*(?:secret|token|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key|credential|auth)[\w.-]*"
-        r"\s*[=:]\s*(?P<secret>'[^']*'|\"[^\"]*\"|[^\s'\";&|]+)"
-    ),
-    re.compile(r"(?i)--(?:password|passwd|token|secret|api-key)\s+(?P<secret>'[^']*'|\"[^\"]*\"|\S+)"),
-]
 
 
 def state_dir() -> Path:
@@ -75,17 +60,12 @@ def patterns_file() -> Path:
 
 
 def redact(text: str) -> str:
-    """Mask check_diff's secret shapes, then bearer tokens, URL userinfo and secret-named key=value pairs."""
-    for _label, pattern in SECRET_PATTERNS:
-        text = pattern.sub(REDACTED, text)
-    for pattern in REDACTIONS:
-        text = pattern.sub(_mask, text)
-    return text
+    # Imported on use, so a broken package cannot fail this module's import before errors are logged.
+    if str(WORKBENCH) not in sys.path:
+        sys.path.insert(0, str(WORKBENCH))
+    from agent_workbench.redaction import redact as shared_redact
 
-
-def _mask(match: re.Match[str]) -> str:
-    start, end = (offset - match.start() for offset in match.span("secret"))
-    return match.group(0)[:start] + REDACTED + match.group(0)[end:]
+    return shared_redact(text)
 
 
 def detail(tool: str, command: str) -> str:
@@ -212,13 +192,32 @@ def log_event(
 
 
 def count_gap(state: Path) -> None:
-    path = state / GAPS_FILE
+    """One byte per gap, appended: O_APPEND keeps parallel writers from losing counts, and the size is the count."""
     try:
-        current = int(path.read_text().strip() or 0) if path.exists() else 0
         state.mkdir(parents=True, exist_ok=True)
-        path.write_text(f"{current + 1}\n")
-    except (OSError, ValueError) as exc:
+        fd = os.open(state / GAPS_FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            os.write(fd, b".")
+        finally:
+            os.close(fd)
+    except OSError as exc:
         print(f"guard_log: cannot count a telemetry gap: {exc!r}", file=sys.stderr)
+
+
+def gap_count(state: Path) -> int:
+    try:
+        return (state / GAPS_FILE).stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
+def log_errors_to_file(state: Path) -> None:
+    """Send stderr to hook-errors.log from here, since a failed shell redirect would skip the hook's whole command."""
+    try:
+        state.mkdir(parents=True, exist_ok=True)
+        sys.stderr = open(state / "hook-errors.log", "a", encoding="utf-8")
+    except OSError:
+        pass  # nowhere left to report to; the caller still runs
 
 
 def record_session_start(session_id: str, state: Path | None = None, now: float | None = None) -> None:
@@ -252,6 +251,7 @@ def record_session_start(session_id: str, state: Path | None = None, now: float 
 
 
 def main(argv: list[str]) -> int:
+    log_errors_to_file(state_dir())
     try:
         payload = json.loads(sys.stdin.read() or "{}")
     except ValueError as exc:

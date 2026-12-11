@@ -30,16 +30,21 @@ PATTERNS_FILE="${AGENT_WORKBENCH_GUARD_PATTERNS:-$WORKBENCH/.state/guard-pattern
 read_hook_input
 case "$HOOK_PAYLOAD" in *commit*) ;; *) [ -s "$PATTERNS_FILE" ] || exit 0 ;; esac
 
-# A failed stderr redirect would skip the guard itself, so fall back to discarding errors.
-[ -w "${HOOK_ERROR_LOG%/*}" ] || HOOK_ERROR_LOG=/dev/null
+# No shell redirect to the error log: one that fails skips the whole command, and the decision with it.
 GUARD_PATTERNS_FILE="$PATTERNS_FILE" GATES="$WORKBENCH/harness/gates/check_diff.py" \
-GUARD_LIB="$WORKBENCH/harness/hooks/lib" python3 - <<'EOF' 2>>"$HOOK_ERROR_LOG" || true
+GUARD_LIB="$WORKBENCH/harness/hooks/lib" HOOK_ERROR_LOG="$HOOK_ERROR_LOG" python3 - <<'EOF' 2>/dev/null || true
 import json
 import os
 import re
 import shlex
 import subprocess
 import sys
+
+try:
+    os.makedirs(os.path.dirname(os.environ["HOOK_ERROR_LOG"]), exist_ok=True)
+    sys.stderr = open(os.environ["HOOK_ERROR_LOG"], "a", encoding="utf-8")
+except OSError:
+    pass  # nowhere left to report to, and the decision below must still print
 
 try:
     payload = json.loads(os.environ.get("HOOK_PAYLOAD", ""))

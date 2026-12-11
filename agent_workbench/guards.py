@@ -111,10 +111,7 @@ def guard_report(config: WorkbenchConfig | None = None, now: float | None = None
     labels = pattern_labels(Path(patterns).expanduser() if patterns else config.workbench_home / "guard-patterns.txt", guard_log)
     for entry in rules:
         entry["label"] = labels.get(entry["rule"], "")
-    try:
-        gaps = int((config.workbench_home / guard_log.GAPS_FILE).read_text().strip() or 0)
-    except FileNotFoundError:
-        gaps = 0
+    gaps = guard_log.gap_count(config.workbench_home)
     return {
         "rules": rules,
         "telemetry_gaps": gaps,
