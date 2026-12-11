@@ -8,13 +8,15 @@ else. Stdlib only.
 
 Usage:
     python3 install_hooks.py                 # install/upgrade into ~/.claude/settings.json
-    python3 install_hooks.py --remove        # remove our hooks
+    python3 install_hooks.py --crew          # also the crew state hooks and the usage status line wrapper
+    python3 install_hooks.py --remove        # remove our hooks, crew ones included, and unwrap the status line
     python3 install_hooks.py --settings PATH # target a different settings file
 """
 from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 from pathlib import Path
 
@@ -33,6 +35,20 @@ HOOK_SPECS = [
     ("SubagentStart", None, "subagent-recall.sh", 10, "Recalling brain notes for subagent"),
 ]
 
+# Opt-in (--crew): one script records the session's state on each event that changes it.
+# SessionEnd gets 5 s because its default budget is 1.5 s.
+CREW_HOOK_SPECS = [
+    ("UserPromptSubmit", None, "session-state.sh", 5, "Recording session state"),
+    ("PermissionRequest", None, "session-state.sh", 5, "Recording session state"),
+    ("PreToolUse", "AskUserQuestion", "session-state.sh", 5, "Recording session state"),
+    ("PostToolUse", "AskUserQuestion", "session-state.sh", 5, "Recording session state"),
+    ("Notification", "idle_prompt|elicitation_dialog|elicitation_url_dialog", "session-state.sh", 5, "Recording session state"),
+    ("Stop", None, "session-state.sh", 5, "Recording session state"),
+    ("StopFailure", None, "session-state.sh", 5, "Recording session state"),
+    ("SessionEnd", None, "session-state.sh", 5, "Recording session state"),
+]
+STATUSLINE_SCRIPT = "statusline-usage.sh"
+
 
 def _load(path: Path) -> dict:
     try:
@@ -48,12 +64,12 @@ def _is_ours(hook: dict, script: str) -> bool:
     return f"harness/hooks/{script}" in command
 
 
-def install(settings_path: Path) -> list[str]:
+def install(settings_path: Path, crew: bool = False) -> list[str]:
     cfg = _load(settings_path)
     hooks = cfg.setdefault("hooks", {})
     changes: list[str] = []
 
-    for event, matcher, script, timeout, status in HOOK_SPECS:
+    for event, matcher, script, timeout, status in HOOK_SPECS + (CREW_HOOK_SPECS if crew else []):
         command = f"bash {WORKBENCH}/harness/hooks/{script}"
         desired_entry_fields = {"matcher": matcher} if matcher else {}
         desired_hook = {
@@ -79,6 +95,8 @@ def install(settings_path: Path) -> list[str]:
         if not found:
             entries.append({**desired_entry_fields, "hooks": [desired_hook]})
             changes.append(f"{event}: installed {script}")
+    if crew:
+        changes.extend(_wrap_statusline(cfg))
 
     if changes:
         settings_path.parent.mkdir(parents=True, exist_ok=True)
@@ -88,11 +106,13 @@ def install(settings_path: Path) -> list[str]:
 
 def remove(settings_path: Path) -> list[str]:
     cfg = _load(settings_path)
+    changes = _unwrap_statusline(cfg)
     hooks = cfg.get("hooks")
     if not isinstance(hooks, dict):
-        return []
-    changes: list[str] = []
-    scripts = [spec[2] for spec in HOOK_SPECS]
+        if changes:
+            settings_path.write_text(json.dumps(cfg, indent=2) + "\n")
+        return changes
+    scripts = [spec[2] for spec in HOOK_SPECS + CREW_HOOK_SPECS]
 
     for event in list(hooks):
         entries = hooks[event]
@@ -117,14 +137,50 @@ def remove(settings_path: Path) -> list[str]:
     return changes
 
 
+def _wrapped_statusline(cfg: dict) -> str | None:
+    """The command our wrapper runs, "" when it wraps none; None when the status line is not ours."""
+    command = (cfg.get("statusLine") or {}).get("command", "")
+    if f"harness/hooks/{STATUSLINE_SCRIPT}" not in command:
+        return None
+    args = shlex.split(command)
+    return args[2] if len(args) > 2 else ""
+
+
+def _wrap_statusline(cfg: dict) -> list[str]:
+    """Point the status line at our usage recorder, which then runs the user's own command."""
+    wrapped = _wrapped_statusline(cfg)
+    if wrapped is None:
+        wrapped = (cfg.get("statusLine") or {}).get("command", "")
+    command = f"bash {shlex.quote(str(WORKBENCH / 'harness' / 'hooks' / STATUSLINE_SCRIPT))}"
+    if wrapped:
+        command += f" {shlex.quote(wrapped)}"
+    status_line = cfg.setdefault("statusLine", {"type": "command"})
+    if status_line.get("command") == command:
+        return []
+    status_line["command"] = command
+    return ["statusLine: wrapped with the usage recorder"]
+
+
+def _unwrap_statusline(cfg: dict) -> list[str]:
+    wrapped = _wrapped_statusline(cfg)
+    if wrapped is None:
+        return []
+    if wrapped:
+        cfg["statusLine"]["command"] = wrapped
+    else:
+        del cfg["statusLine"]
+    return ["statusLine: restored"]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--settings", default=str(Path.home() / ".claude" / "settings.json"))
     parser.add_argument("--remove", action="store_true")
+    parser.add_argument("--crew", action="store_true", help="Also install the crew state hooks and the usage status line wrapper")
     args = parser.parse_args()
 
     settings_path = Path(args.settings).expanduser()
-    changes = remove(settings_path) if args.remove else install(settings_path)
+    changes = remove(settings_path) if args.remove else install(settings_path, crew=args.crew)
     for change in changes:
         print(change)
     if not changes:

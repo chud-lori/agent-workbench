@@ -298,9 +298,9 @@ STORES: list[dict[str, Any]] = [
     {
         "store": "session_ledger",
         "group": "harness",
-        "answers": "Which session is in which repo and branch, and which files it is editing",
-        "writers": "the SessionStart and claim-edit hooks",
-        "readers": "brief_task claim warnings, brain_health",
+        "answers": "Which session is in which repo and branch, what state it is in, and which files it is editing",
+        "writers": "the SessionStart and claim-edit hooks; the crew state hooks and status line wrapper when installed",
+        "readers": "brief_task claim warnings, brain_health, crew status",
         "when": "at session start and on every edit",
         "path": ".state/ledger.sqlite",
     },

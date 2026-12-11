@@ -10,7 +10,7 @@ from .code_index import code_search, codebase_overview, index_status, rebuild_in
 from .config import WorkbenchConfig, default_config
 from .graph_server import export_html as export_graph
 from .knowledge import WEEKLY_CHECKS, brain_health, brief_task, context_for_path, find_service_context, search_knowledge, stores
-from .ledger import claim_path, register_session
+from .ledger import claim_path, limit_until, record_usage, register_session, session_event, session_states
 from .mcp_server import serve
 from .prompt_recall import pop_spawn_prompt, prompt_hits, record_rules_shown, rules_shown, stash_spawn_prompt
 from .reminders import notify_due, reminder_brief
@@ -155,6 +155,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     session_cmd.add_argument("session_id")
     session_cmd.add_argument("--cwd", default=".", help="Directory whose repo and branch to record")
+    session_cmd.add_argument("--pid", type=int, default=None, help="The hook's parent process, whose death ends the session")
+    session_cmd.add_argument("--stdin", action="store_true", help="Read the SessionStart hook payload (model, transcript) on stdin")
+    sub.add_parser(
+        "session-event", help="Apply a hook payload on stdin to its session's state in the ledger (used by the crew hooks)"
+    )
+    sub.add_parser(
+        "usage-record", help="Record the rate_limits in a status line payload on stdin (used by the status line wrapper)"
+    )
+    crew_cmd = sub.add_parser("crew", help="The session registry: who is running, in what state")
+    crew_sub = crew_cmd.add_subparsers(dest="crew_command", required=True)
+    crew_status_cmd = crew_sub.add_parser("status", help="List sessions with their state, and any usage limit being held")
+    crew_status_cmd.add_argument("--all", action="store_true", help="Include ended sessions (kept for a week)")
+    crew_status_cmd.add_argument("--json", action="store_true")
     claim_cmd = sub.add_parser(
         "claim-edit", help="Claim the file in a PostToolUse edit payload on stdin for a session (used by the claim hook)"
     )
@@ -307,7 +320,24 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "rules-repair":
         print(_format_repairs(repair_rules(args.apply, config)))
     elif args.command == "session-register":
-        register_session(args.session_id, args.cwd, config)
+        import json
+        import sys
+
+        payload = json.loads(sys.stdin.read() or "{}") if args.stdin else None
+        register_session(args.session_id, args.cwd, config, payload=payload, pid=args.pid)
+    elif args.command == "session-event":
+        import json
+        import sys
+
+        session_event(json.loads(sys.stdin.read()), config)
+    elif args.command == "usage-record":
+        import json
+        import sys
+
+        record_usage(json.loads(sys.stdin.read()), config)
+    elif args.command == "crew":
+        report = {"sessions": session_states(config, include_ended=args.all), "limit_until": limit_until(config)}
+        print(dump_json(report) if args.json else _format_crew(report))
     elif args.command == "claim-edit":
         import json
         import sys
@@ -542,6 +572,20 @@ def _format_activity(report: dict) -> str:
         if report.get(key):
             lines.extend(["", report[key]])
     return "\n".join(lines)
+
+
+def _format_crew(report: dict) -> str:
+    lines = [f"Usage limit held until {report['limit_until']}"] if report["limit_until"] else []
+    for row in report["sessions"]:
+        state = row["state"] or "unknown"
+        if row.get("state_detail"):
+            state += f" ({row['state_detail']})"
+        where = Path(row["repo"]).name + (f"@{row['branch']}" if row.get("branch") else "") if row.get("repo") else "-"
+        lines.append(
+            f"{row['session_id'][:8]}  {state}  {where}  {row.get('model') or '-'}  since {row.get('state_at') or row['started_at']}"
+            + (f"  started by {row['started_by']}" if row.get("started_by") else "")
+        )
+    return "\n".join(lines) or "No sessions recorded."
 
 
 def _format_health(report: dict) -> str:

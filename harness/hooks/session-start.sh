@@ -17,8 +17,10 @@ read_hook_input
 
 # --- Session ledger ---------------------------------------------------------
 # Upserts by session_id, so resume and compact re-register the same session.
+# $PPID is Claude Code (or a shell it started); the registry ends the session when it dies.
 if [ -n "$HOOK_SESSION_ID" ]; then
-    python3 "$WORKBENCH/run_cli.py" session-register "$HOOK_SESSION_ID" --cwd "$PWD" >/dev/null 2>&1 || true
+    printf '%s' "$HOOK_PAYLOAD" | python3 "$WORKBENCH/run_cli.py" session-register "$HOOK_SESSION_ID" \
+        --cwd "$PWD" --pid "$PPID" --stdin >/dev/null 2>>"$HOOK_ERROR_LOG" || true
     # brief_task needs it to tell this session's file claims from another's.
     echo "This session's id: $HOOK_SESSION_ID (pass it as session_id to brief_task)."
 fi
