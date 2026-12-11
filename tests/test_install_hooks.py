@@ -24,11 +24,13 @@ class InstallHooksTests(unittest.TestCase):
 
     def test_fresh_install_wires_every_hook(self) -> None:
         changes = install_hooks.install(self.settings)
-        self.assertEqual(len(changes), 7)
+        self.assertEqual(len(changes), 8)
         cfg = self.read()
         self.assertEqual(
-            set(cfg["hooks"]), {"SessionStart", "UserPromptSubmit", "Stop", "PreToolUse", "PostToolUse", "SubagentStart"}
+            set(cfg["hooks"]),
+            {"SessionStart", "UserPromptSubmit", "Stop", "PreToolUse", "PostToolUse", "SubagentStart", "PostModelSwitch"},
         )
+        self.assertIn("harness/hooks/model-switch.sh", cfg["hooks"]["PostModelSwitch"][0]["hooks"][0]["command"])
         session = cfg["hooks"]["SessionStart"][0]
         self.assertEqual(session["matcher"], "startup|resume|clear|compact")
         self.assertIn("harness/hooks/session-start.sh", session["hooks"][0]["command"])

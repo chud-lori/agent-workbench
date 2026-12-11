@@ -264,6 +264,16 @@ Two layers, with different guarantees:
   `recall-brief` without session dedupe plus `rules-brief` as `additionalContext`,
   capped at 2000 characters. The stash exists because the `SubagentStart` payload
   has no prompt.
+- Model guidance (`model_guidance.py`, files in `harness/model-guidance/`):
+  `guidance-brief` reads a `SessionStart` or `PostModelSwitch` payload, records
+  the session's model in `.state/prompt-recall-sessions.json`, and prints that
+  model's `all` + `interactive` bullets. `session-start.sh` calls it on every
+  start but it prints only on `startup`, `compact` and `clear`, and never when
+  `AGENT_WORKBENCH_UNATTENDED=1`. `model-switch.sh` (`PostModelSwitch`) calls it
+  too and prints only when the model differs from the recorded one.
+  `subagent-brief` puts the `subagent` bullets first in its block. A headless
+  launcher passes `unattended_guidance(model)` with `--append-system-prompt` and
+  sets `AGENT_WORKBENCH_UNATTENDED=1`.
 - `harness/hooks/claim-edit.sh`, wired as `PostToolUse` on
   `Edit|Write|MultiEdit|NotebookEdit`: pipes the payload to `claim-edit`, which
   claims `tool_input.file_path` (or `notebook_path`) for the session in the

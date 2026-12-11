@@ -707,6 +707,7 @@ def _check_standing_instructions(scan: _Scan) -> dict[str, Any]:
 def _check_injected_blocks(scan: _Scan) -> dict[str, Any]:
     """Build each hook block in-process from a copy, since building one records recall and surfacing."""
     from .cli import _recall_brief, _rules_brief
+    from .model_guidance import BUDGETS, guidance_files, rendered_sizes
 
     over = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -726,14 +727,21 @@ def _check_injected_blocks(scan: _Scan) -> dict[str, Any]:
         for context in [[], *([key] for key in repo_keys)]:
             if len(_rules_brief(copy, context=context)) > BLOCK_BUDGETS["rules"]:
                 over.append(f"rules:{context[0] if context else 'global'}")
+    for guide in guidance_files():
+        over += [f"guidance:{guide['stem']}:{block}" for block, size in rendered_sizes(guide).items() if size > BUDGETS[block]]
     return _found(over)
 
 
 def _session_start_block(config: WorkbenchConfig) -> str:
-    """The id line and recent-notes block harness/hooks/session-start.sh prints."""
+    """The id line, the largest model guidance block and the recent notes harness/hooks/session-start.sh prints."""
     from .brain import recall
+    from .model_guidance import guidance_files, render
 
     lines = [f"This session's id: {'0' * 36} (pass it as session_id to brief_task)."]
+    roles = ((), ("lead",), ("member",))
+    blocks = [render(guide, ("all", "interactive", *role)) for guide in guidance_files() for role in roles]
+    if max(blocks, key=len, default=""):
+        lines.append(max(blocks, key=len))
     notes = recall(limit=5, config=config).get("notes") or []
     if notes:
         lines.append("Recent agent-workbench brain notes (brain_recall for more):")
