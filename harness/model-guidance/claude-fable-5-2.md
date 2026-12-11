@@ -28,7 +28,6 @@ Source: https://platform.claude.com/docs/en/build-with-claude/prompt-engineering
 - Name the routine steps members may take without approval. [§keep-caution-from-piling-up]
 
 ## member
-- Routine steps need no approval. Ask only for the actions your rules name. [§keep-caution-from-piling-up]
 
 ## subagent
 - Work through ordinary obstacles. Leave deliberate blockers alone and report them. [§finish-the-whole-task]
