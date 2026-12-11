@@ -9,7 +9,7 @@ from .brain import amend, export, forget, get_notes, promote, recall, remember, 
 from .code_index import code_search, codebase_overview, index_status, rebuild_index, refresh_index
 from .config import default_config
 from .graph import stats as graph_stats
-from .knowledge import brief_task, find_service_context, search_knowledge
+from .knowledge import WEEKLY_CHECKS, brain_health, brief_task, find_service_context, search_knowledge
 from .repo_state import repo_state
 from .rules import context_view, forget_rule, remember_rule, rule_feedback, rules_in_force
 from .scanners import doctor_report, mcp_health
@@ -220,6 +220,17 @@ TOOLS: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
         },
     },
+    "brain_health": {
+        "description": "Read-only hygiene checks over the brain and its rules, each with a count, sample ids, severity and cost: notes not recalled in 30 days (suppressed while recall stats are younger than that), notes changed in 7 days, references to missing, resolved or superseded notes, path:line references to missing files or lines, projects missing from the code index, near-duplicate rules and notes restating a rule, rules with swallowed markup, rules never surfaced or corrected twice, never/always rules without a why, and notes over 8 KB. Runs the daily tier by default; weekly=true adds injected hook block sizes and dead doc paths. Each run is kept in the ledger for trends.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "checks": {"type": "array", "items": {"type": "string", "enum": list(WEEKLY_CHECKS)}, "description": "Run only these checks"},
+                "weekly": {"type": "boolean", "description": "Run every check, the weekly ones included"},
+            },
+            "additionalProperties": False,
+        },
+    },
     "find_service_context": {
         "description": "Find likely repo/service context and commands for a service name.",
         "inputSchema": {
@@ -371,6 +382,7 @@ def serve() -> int:
         "brain_resolve": lambda args: resolve(args.get("id", 0), default_config()),
         "brain_export": lambda args: export(args.get("path"), default_config()),
         "brain_graph": lambda args: graph_stats(args.get("project"), default_config()),
+        "brain_health": lambda args: brain_health(checks=args.get("checks") or (WEEKLY_CHECKS if args.get("weekly") else None)),
         "work_sources_status": lambda args: work_sources_status(default_config()),
     }
     for line in sys.stdin:

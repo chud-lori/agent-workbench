@@ -419,16 +419,19 @@ def _specificity(keys: list[str]) -> tuple[int, int]:
     return (len(keys), max(ranks))
 
 
+def overlap(left: set[str], right: set[str]) -> float:
+    """Shared tokens over the larger set, so a short text inside a long one stays low."""
+    if not left or not right:
+        return 0.0
+    return len(left & right) / max(len(left), len(right))
+
+
 def _find_twin(conn: sqlite3.Connection, statement: str, scope_text: str) -> sqlite3.Row | None:
     wanted = set(_tokens(statement))
     if not wanted:
         return None
     for row in conn.execute("select * from rules where scope=? and retired_at is null", (scope_text,)):
-        existing = set(_tokens(row["statement"]))
-        if not existing:
-            continue
-        overlap = len(wanted & existing) / max(len(wanted), len(existing))
-        if overlap >= _SIMILAR_RATIO:
+        if overlap(wanted, set(_tokens(row["statement"]))) >= _SIMILAR_RATIO:
             return row
     return None
 
@@ -445,9 +448,7 @@ def _clashes(scored: list[tuple[tuple[int, int], dict[str, Any]]]) -> list[list[
         rivals = [
             other["id"]
             for other_score, other in scored[index + 1 :]
-            if other_score == score
-            and tokens
-            and len(tokens & set(_tokens(other["statement"]))) / max(len(tokens), len(set(_tokens(other["statement"])))) >= _SIMILAR_RATIO
+            if other_score == score and overlap(tokens, set(_tokens(other["statement"]))) >= _SIMILAR_RATIO
         ]
         if rivals:
             groups.append([rule["id"], *rivals])

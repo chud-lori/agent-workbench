@@ -8,7 +8,7 @@ from .brain import amend, export, forget, promote, recall, remember, resolve
 from .code_index import code_search, codebase_overview, index_status, rebuild_index, refresh_index
 from .config import WorkbenchConfig, default_config
 from .graph_server import export_html as export_graph, serve as serve_graph
-from .knowledge import brief_task, context_for_path, find_service_context, search_knowledge
+from .knowledge import WEEKLY_CHECKS, brain_health, brief_task, context_for_path, find_service_context, search_knowledge, stores
 from .ledger import claim_path, register_session
 from .mcp_server import serve
 from .prompt_recall import pop_spawn_prompt, prompt_hits, stash_spawn_prompt
@@ -168,6 +168,14 @@ def main(argv: list[str] | None = None) -> int:
     export_cmd = sub.add_parser("export", help="Export all brain notes as markdown")
     export_cmd.add_argument("--out", default=None, help="Optional file path; prints markdown to stdout when omitted")
 
+    health_cmd = sub.add_parser("brain-health", help="Read-only brain hygiene checks; the daily tier unless --check or --weekly")
+    health_cmd.add_argument("--check", action="append", default=None, choices=WEEKLY_CHECKS, help="Run only this check (repeatable)")
+    health_cmd.add_argument("--weekly", action="store_true", help="Add the weekly checks: injected hook blocks and doc paths")
+    health_cmd.add_argument("--json", action="store_true")
+
+    stores_cmd = sub.add_parser("stores", help="Where the workbench keeps knowledge, who writes and reads each store, and its size")
+    stores_cmd.add_argument("--json", action="store_true")
+
     graph_cmd = sub.add_parser("graph", help="Serve a read-only graph of the brain on 127.0.0.1")
     graph_cmd.add_argument("--port", type=int, default=0, help="Port on 127.0.0.1 (default: any free port)")
     graph_cmd.add_argument("--no-open", action="store_true", help="Print the URL without opening a browser")
@@ -283,6 +291,12 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "export":
         report = export(args.out, config)
         print(dump_json(report) if args.out else report["markdown"])
+    elif args.command == "brain-health":
+        report = brain_health(checks=args.check or (WEEKLY_CHECKS if args.weekly else None))
+        print(dump_json(report) if args.json else _format_health(report))
+    elif args.command == "stores":
+        report = stores()
+        print(dump_json(report) if args.json else _format_stores(report))
     elif args.command == "graph":
         if not args.export:
             return serve_graph(config, args.port, not args.no_open)
@@ -300,16 +314,20 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def _rules_brief(config: WorkbenchConfig) -> str:
+def _rules_brief(config: WorkbenchConfig, context: list[str] | None = None) -> str:
     """Rules whose scope matches the current repo and branch, as compact lines for a hook.
 
     Matched on scope only: trigger words are common enough to fire a rule on
     unrelated prompts. Not threshold-gated, because the short prompts that
     inject no notes ("yes", "go") are where an unrepeated rule gets forgotten.
+    A given context replaces the one read from git, so the block can be measured for any repo.
     """
     import subprocess
 
-    context: list[str] = []
+    if context is not None:
+        report = rules_in_force(context=context, limit=5, config=config)
+        return _format_rules_brief(report)
+    context = []
     try:
         top = subprocess.run(
             ["git", "rev-parse", "--show-toplevel"],
@@ -332,6 +350,10 @@ def _rules_brief(config: WorkbenchConfig) -> str:
     except (OSError, subprocess.SubprocessError):
         pass
     report = rules_in_force(context=context, limit=5, config=config)
+    return _format_rules_brief(report)
+
+
+def _format_rules_brief(report: dict) -> str:
     found = report.get("rules") or []
     if not found:
         return ""
@@ -421,6 +443,28 @@ def _format_activity(report: dict) -> str:
     for key in ("hint", "note"):
         if report.get(key):
             lines.extend(["", report[key]])
+    return "\n".join(lines)
+
+
+def _format_health(report: dict) -> str:
+    if report.get("error") or report.get("warning"):
+        return report.get("error") or report["warning"]
+    lines = []
+    for check in report["checks"]:
+        if check["suppressed"]:
+            lines.append(f"{check['check']}: suppressed, {check['reason']}")
+            continue
+        samples = ", ".join(str(item) for item in check["sample_ids"])
+        lines.append(f"{check['check']}: {check['count']} [{check['severity']}]" + (f" e.g. {samples}" if samples else ""))
+    return "\n".join(lines)
+
+
+def _format_stores(report: list) -> str:
+    lines = []
+    for store in report:
+        size = "missing" if store["size_bytes"] is None else f"{store['size_bytes']:,} bytes"
+        items = "" if store["items"] is None else f", {store['items']:,} items"
+        lines.append(f"[{store['group']}] {store['store']}: {store['answers']} ({size}{items}) {store['path']}")
     return "\n".join(lines)
 
 

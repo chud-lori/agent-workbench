@@ -74,6 +74,7 @@ Twenty-six tools, each with a CLI twin. The reference below mirrors the `TOOLS` 
 - `brain_resolve` / `brain_forget` (CLI `resolve` / `forget`) - mark done (kept, hidden from default recall) / delete. `brain_forget` deletes notes only and returns the deleted note's kind, project and title
 - `brain_export` (CLI `export`) - dump all notes to markdown. The index is rebuildable; the brain is not, so this is the backup
 - `brain_graph` (CLI `graph`) - how notes link through inline references (`gotcha#7`, `brain#42`) and supersedes chains. The MCP tool returns no note bodies: counts and sample ids of orphan notes and of references to ids that do not exist, and the ids and first lines of the most-cited notes. The CLI serves a read-only graph on 127.0.0.1 (see [Brain graph](#brain-graph))
+- `brain_health` (CLI `brain-health`) - read-only hygiene checks over notes and rules, each returning a count, sample ids, a severity and its cost in ms. See [Brain health](#brain-health)
 
 **Code index and docs:**
 
@@ -169,6 +170,8 @@ python3 run_cli.py recall "pagination"
 python3 run_cli.py resolve 7          # mark a todo done (kept, hidden from default recall)
 python3 run_cli.py export --out brain-backup.md
 python3 run_cli.py graph              # read-only graph of the brain on 127.0.0.1
+python3 run_cli.py brain-health       # daily hygiene checks; --weekly adds hook block sizes and doc paths
+python3 run_cli.py stores             # where knowledge lives, who writes and reads it, live sizes
 python3 run_cli.py index && python3 run_cli.py index-status
 python3 run_cli.py code-search "rate limiter"
 python3 run_cli.py repo-state my-api
@@ -189,6 +192,34 @@ Notes are nodes, coloured by kind and sized by how often they are cited. An edge
 The page is read-only by construction. The server binds 127.0.0.1 with no option to bind anything else, requires the random token from the printed URL on every request, refuses any `Host` other than `127.0.0.1:<port>` or `localhost:<port>` (DNS rebinding), answers GET and HEAD only, and opens the brain with SQLite `mode=ro`. Note bodies load on click and are rendered as text, never HTML, under a Content-Security-Policy with no inline script. The renderer is [force-graph](https://github.com/vasturiano/force-graph) 1.52.0 (MIT), vendored under `agent_workbench/web/vendor/` with its sha256 checked by a test, so the page loads nothing from a CDN.
 
 `--export` inlines the page, the renderer and every note into one file that opens offline. It prints a warning because that file holds the full text of the brain.
+
+## Brain health
+
+```bash
+python3 run_cli.py brain-health                    # the daily checks
+python3 run_cli.py brain-health --weekly --json    # every check, as JSON
+python3 run_cli.py brain-health --check rule_corrupt --check note_size
+python3 run_cli.py stores --json
+```
+
+The brain is opened with SQLite `mode=ro`, and so are the code index and the session ledger. Each run's counts and sample ids go to `brain_health_runs` in `.state/ledger.sqlite`, so a reader can draw trends.
+
+| Check | Flags | Tier |
+|---|---|---|
+| `stale_30d` | notes neither written nor recalled in 30 days. Suppressed, with a reason, until the oldest recall stamp is 30 days old, since before that every note reads as stale | daily |
+| `changed_7d` | notes created, or amended (`[AMENDED date]`), in the last 7 days | daily |
+| `dangling_brain_ref` | `kind#id` references to ids that do not exist, or to resolved or superseded notes | daily |
+| `dead_path_ref` | `dir/file.ext:line` references whose file is missing or shorter than the line. Relative paths resolve under the indexed repo named by the note's project; absolute ones are checked as they are. A bare file name is skipped, since it cannot be placed without guessing | daily |
+| `not_indexed` | projects named by notes or ledger sessions that the code index does not hold | daily |
+| `rule_near_dup` | rule pairs with token overlap of 0.6 or more, and notes that restate a rule | daily |
+| `rule_corrupt` | `<parameter`, `</statement>` or `</why>` in a statement, or a statement over 600 chars with no why | daily |
+| `rule_never_surfaced` / `rule_corrected` | never surfaced and older than 14 days / corrected twice or more | daily |
+| `absolute_rule_without_why` | "never" or "always" with no why | daily |
+| `note_size` / `standing_instructions_size` | notes over 8 KB / `harness/standing-instructions.md` over 60 lines | daily |
+| `injected_block_size` | hook blocks over budget: SessionStart 2,500, recall 800, rules 1,200 chars. Built in-process from a temporary copy of the brain, so measuring does not bump recall or surfacing counters | weekly |
+| `doc_dead_paths` | the doctor's stale doc path scan | weekly |
+
+`stores` lists every place the workbench keeps knowledge, grouped as brain, rules, harness and playbooks: what each answers, who writes and reads it, when, its path, size and item count.
 
 ## Optional: connector sidecar
 
