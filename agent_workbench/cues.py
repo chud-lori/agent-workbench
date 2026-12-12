@@ -12,6 +12,7 @@ import fcntl
 import hashlib
 import importlib
 import importlib.util
+import inspect
 import json
 import os
 import shutil
@@ -54,6 +55,8 @@ KILL_GRACE_S = 5
 ALERT_TITLE = "agent-workbench cue"
 GUARD_MISSING = "unattended guard not installed (#61)"
 SERVER_ONLY = "{}: not available in local mode (server mode only)"
+# The unattended guard resolves the claude binary from this when it is not passed one.
+CLAUDE_BIN_ENV = "AGENT_WORKBENCH_CLAUDE_BIN"
 MODES = ("local", "server")
 CATCHUP = ("run_once", "skip")
 FINISHED = ("done", "done_unproven", "failed", "cancelled", "expired")
@@ -92,7 +95,7 @@ create index if not exists queue_state on queue(state);
 create table if not exists runs(
   id integer primary key, queue_id integer, mode text not null, session_id text, pid integer,
   started_at integer not null, ended_at integer, exit_code integer, duration_ms integer, status text not null,
-  cost_usd real, output_tail text, proof text, proof_errors text, timeout_s integer);
+  cost_usd real, output_tail text, proof text, proof_errors text, timeout_s integer, run_key text);
 create index if not exists runs_queue on runs(queue_id);
 create index if not exists runs_status on runs(status);
 create table if not exists target_locks(
@@ -135,6 +138,10 @@ def _open(config: WorkbenchConfig) -> sqlite3.Connection:
     conn.execute("pragma journal_mode=wal")
     conn.execute("pragma busy_timeout=5000")
     conn.executescript(SCHEMA)
+    if "run_key" not in {row[1] for row in conn.execute("pragma table_info(runs)")}:
+        conn.execute("alter table runs add column run_key text")
+    if "gh_repo" not in {row[1] for row in conn.execute("pragma table_info(cues)")}:
+        conn.execute("alter table cues add column gh_repo text")
     return conn
 
 
@@ -202,7 +209,7 @@ def settings(config: WorkbenchConfig) -> dict[str, Any]:
     if budget is not None and (not isinstance(budget, (int, float)) or isinstance(budget, bool)):
         errors.append("dispatcher.json: daily_budget_usd must be a number")
         budget = None
-    claude = raw.get("claude", "claude")
+    claude = raw.get("claude") or os.environ.get(CLAUDE_BIN_ENV) or "claude"
     return {
         "mode": mode,
         "max_concurrent": min(max_concurrent, cpus),
@@ -381,14 +388,16 @@ def _hash(text: str) -> str:
 
 
 def _sync_commands(conn: sqlite3.Connection, config: WorkbenchConfig, now: int, errors: list[str]) -> None:
-    """Mirror commands.json into command cues when its mtime moved; a refused file disables them all."""
+    """Mirror commands.json into command cues when the file changed; a refused file disables them all."""
     path = crew_dir(config) / "commands.json"
     try:
-        mtime = str(path.stat().st_mtime_ns)
+        info = path.stat()
+        # ctime, mode and owner too: a chmod that makes a refused file acceptable leaves mtime alone.
+        key = f"{info.st_mtime_ns}:{info.st_ctime_ns}:{info.st_mode}:{info.st_uid}"
     except FileNotFoundError:
-        mtime = "absent"
+        key = "absent"
     seen = conn.execute("select value from control where key='mtime:commands.json'").fetchall()
-    if seen and seen[0][0] == mtime:
+    if seen and seen[0][0] == key:
         return
     raw, error = _declared(path)
     if error:
@@ -401,32 +410,42 @@ def _sync_commands(conn: sqlite3.Connection, config: WorkbenchConfig, now: int, 
         except (CueError, KeyError, TypeError) as exc:
             errors.append(f"commands.json: entry {entry.get('id') if isinstance(entry, dict) else entry!r}: {exc}")
     with conn:
-        current = {row["source_ref"]: row for row in conn.execute("select * from cues where kind='command' and cancelled_at is null")}
+        # Cancelled rows too: source_ref is unique, so an entry removed and added back reuses its row.
+        current = {row["source_ref"]: row for row in conn.execute("select * from cues where kind='command'")}
         for ref, row in current.items():
-            if ref not in wanted:
+            if ref not in wanted and row["cancelled_at"] is None:
                 conn.execute("update cues set enabled=0, cancelled_at=? where id=?", (now, row["id"]))
         for ref, spec in wanted.items():
             text = json.dumps(spec, sort_keys=True)
             row = current.get(ref)
-            if row and row["spec"] == text:
+            if row and row["spec"] == text and row["cancelled_at"] is None:
                 continue
             first = next_fire(spec["schedule"], now - 1, spec.get("tz"), now)
             if row:
                 conn.execute(
-                    "update cues set spec=?, tz=?, target=?, catchup=?, max_late_s=?, next_fire_at=? where id=?",
+                    "update cues set spec=?, tz=?, target=?, catchup=?, max_late_s=?, next_fire_at=?, enabled=1, "
+                    "cancelled_at=null where id=?",
                     (text, spec.get("tz"), spec["cwd"], spec["catchup"], spec["max_late_s"], first, row["id"]),
                 )
             else:
-                conn.execute(
-                    "insert into cues(kind, spec, tz, target, next_fire_at, catchup, max_late_s, created_by, created_by_kind, "
-                    "source_ref, source_trust, created_at) values('command',?,?,?,?,?,?,'commands.json','file',?,'internal',?)",
-                    (text, spec.get("tz"), spec["cwd"], first, spec["catchup"], spec["max_late_s"], ref, now),
-                )
-        conn.execute(
-            "insert into control(key, value, set_by, set_at) values('mtime:commands.json',?,'dispatcher',?) "
-            "on conflict(key) do update set value=excluded.value, set_at=excluded.set_at",
-            (mtime, now),
-        )
+                try:
+                    conn.execute(
+                        "insert into cues(kind, spec, tz, target, next_fire_at, catchup, max_late_s, created_by, "
+                        "created_by_kind, source_ref, source_trust, created_at) "
+                        "values('command',?,?,?,?,?,?,'commands.json','file',?,'internal',?)",
+                        (text, spec.get("tz"), spec["cwd"], first, spec["catchup"], spec["max_late_s"], ref, now),
+                    )
+                except sqlite3.IntegrityError:
+                    errors.append(f"commands.json: {ref} is already the source_ref of a cue that is not a command; skipped")
+        if error:
+            # Not remembered, so the file is read again each pass until it is fixed.
+            conn.execute("delete from control where key='mtime:commands.json'")
+        else:
+            conn.execute(
+                "insert into control(key, value, set_by, set_at) values('mtime:commands.json',?,'dispatcher',?) "
+                "on conflict(key) do update set value=excluded.value, set_at=excluded.set_at",
+                (key, now),
+            )
 
 
 def _command_spec(entry: dict[str, Any]) -> dict[str, Any]:
@@ -487,8 +506,12 @@ def _fire_due(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: 
             fires.append(following)
         latest = fires[-1]
         limit = cue["max_late_s"] if cue["max_late_s"] is not None else (None if cue["catchup"] == "run_once" else DEFAULT_MAX_LATE_S)
+        capped = _agent_cap(conn, cue, now) if cue["created_by_kind"] == "agent" else None
         with conn:
-            if limit is None or now - latest <= limit:
+            if capped and (limit is None or now - latest <= limit):
+                _skipped_fire(conn, cue, latest, now, capped)
+                report["missed"].append(cue["id"])
+            elif limit is None or now - latest <= limit:
                 _enqueue(conn, cue, latest, now, coalesced=len(fires) - 1 if cue["catchup"] == "run_once" else 0)
                 if cue["kind"] != "upkeep":
                     report["fired"].append(cue["id"])
@@ -529,6 +552,26 @@ def _missed(conn: sqlite3.Connection, cue: sqlite3.Row, fire_at: int, now: int, 
         )
 
 
+def _agent_cap(conn: sqlite3.Connection, cue: sqlite3.Row, now: int) -> str | None:
+    """Why an agent's repeating cue may not fire again in its chain, or None."""
+    from . import selfcue
+
+    return selfcue.chain_cap(conn, cue["chain_id"], cue["depth"], now)
+
+
+def _skipped_fire(conn: sqlite3.Connection, cue: sqlite3.Row, fire_at: int, now: int, why: str) -> None:
+    inserted = conn.execute(
+        "insert into queue(cue_id, fire_at, target, profile, prompt, prompt_hash, state, wait_reason, origin, created_at, "
+        "finished_at) values(?,?,?,?,?,?,'expired',?,?,?,?) on conflict(cue_id, fire_at) do nothing",
+        (cue["id"], fire_at, cue["target"], cue["profile"], cue["prompt"], cue["prompt_hash"], why, cue["created_by_kind"], now, now),
+    )
+    if inserted.rowcount:
+        conn.execute(
+            "insert into runs(queue_id, mode, started_at, ended_at, status, output_tail, proof) values(?,?,?,?,'skipped',?,'n/a')",
+            (inserted.lastrowid, _mode_of(cue["kind"]), now, now, f"fire skipped: {why}"),
+        )
+
+
 def _mode_of(kind: str | None) -> str:
     return {"command": "command", "upkeep": "upkeep"}.get(kind or "", "headless")
 
@@ -547,14 +590,20 @@ def _paused_file(config: WorkbenchConfig) -> Path:
 def _pause_scopes(conn: sqlite3.Connection, config: WorkbenchConfig) -> set[str]:
     """Every scope paused in the PAUSED file or the control table; an unreadable file pauses everything."""
     scopes = {row[0][len("pause:"):] for row in conn.execute("select key from control where key like 'pause:%'")}
-    path = _paused_file(config)
-    if path.exists():
-        try:
-            listed = json.loads(path.read_text()).get("scopes")
-            scopes.update(listed if isinstance(listed, list) and listed else ["all"])
-        except (OSError, ValueError, AttributeError):
-            scopes.add("all")
-    return scopes
+    return scopes | _file_scopes(config)
+
+
+def _file_scopes(config: WorkbenchConfig) -> set[str]:
+    """Scopes in the PAUSED file: none when it is absent, `all` when it is empty or unreadable, as a shell `touch` leaves it."""
+    try:
+        listed = json.loads(_paused_file(config).read_text()).get("scopes")
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError, AttributeError):
+        return {"all"}
+    if not isinstance(listed, list) or not listed or not all(isinstance(scope, str) for scope in listed):
+        return {"all"}
+    return set(listed)
 
 
 def _paused_reason(item: sqlite3.Row, scopes: set[str]) -> str | None:
@@ -577,11 +626,17 @@ def _unattended() -> Any:
         return None
 
 
-def _guard(config: WorkbenchConfig) -> tuple[Any, str | None]:
+def _guard(config: WorkbenchConfig, claude: str) -> tuple[Any, str | None]:
+    """The guard module when it is ready for the claude binary the runs will use."""
     module = _unattended()
     if module is None:
         return None, GUARD_MISSING
-    ready, why = module.guard_ready(config)
+    if "claude" in inspect.signature(module.guard_ready).parameters:
+        ready, why = module.guard_ready(config, claude=claude)
+    else:
+        # A guard that takes no binary probes the one this variable names, so name the one the runs launch.
+        os.environ[CLAUDE_BIN_ENV] = claude
+        ready, why = module.guard_ready(config)
     return (module, None) if ready else (None, f"unattended guard not ready: {why}")
 
 
@@ -599,12 +654,19 @@ def _dispatch(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: 
     day_start = now - now % 86400
     spent = conn.execute("select coalesce(sum(cost_usd), 0) from runs where started_at >= ?", (day_start,)).fetchall()[0][0]
     items = conn.execute(
-        "select q.*, c.kind as cue_kind, c.spec as cue_spec, c.budget_usd as cue_budget, c.require_proof as cue_proof from queue q "
+        "select q.*, c.kind as cue_kind, c.spec as cue_spec, c.budget_usd as cue_budget, c.require_proof as cue_proof, "
+        "c.expires_at as cue_expires from queue q "
         "left join cues c on c.id=q.cue_id where q.state in ('waiting', 'ready') and coalesce(c.kind, '') != 'upkeep' "
         "order by q.priority desc, coalesce(q.ready_at, q.not_before, q.created_at), q.id"
     ).fetchall()
     for item in items:
         agent = item["cue_kind"] != "command"
+        if item["cue_expires"] is not None and item["cue_expires"] <= now:
+            with conn:
+                conn.execute(
+                    "update queue set state='expired', wait_reason='expired', finished_at=? where id=?", (now, item["id"])
+                )
+            continue
         reason = _paused_reason(item, scopes)
         if not reason and (item["not_before"] or 0) > now:
             reason = "not_before"
@@ -613,7 +675,7 @@ def _dispatch(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: 
         if not reason and agent and limit:
             reason = f"limit until {limit}"
         if not reason and agent:
-            guard = guard or _guard(config)
+            guard = guard or _guard(config, st["claude"])
             if guard[1]:
                 reason = "guard"
                 if guard[1] not in report["errors"]:
@@ -660,7 +722,15 @@ def _over_budget(conn: sqlite3.Connection, item: sqlite3.Row, st: dict, spent: f
 
 
 def _lock_key(target: str) -> str:
-    return os.path.realpath(Path(target).expanduser()) if os.sep in target or target.startswith("~") else target
+    """One key per folder: its device and inode, so a case variant on a case-insensitive disk is the same lock."""
+    if not (os.sep in target or target.startswith("~")):
+        return target
+    path = os.path.realpath(Path(target).expanduser())
+    try:
+        info = os.stat(path)
+    except OSError:
+        return path
+    return f"inode:{info.st_dev}:{info.st_ino}"
 
 
 def _start(
@@ -692,10 +762,13 @@ def _start(
         if not ready:
             return _refuse(conn, st, item, now, f"preflight refused: {why}", report)
         timeout = int(profile.get("timeout_s") or DEFAULT_TIMEOUT_S)
+    # Unique across a wiped crew.sqlite, so old run files and old guard events never match a new run.
+    run_key = uuid.uuid4().hex
     with conn:
         run_id = conn.execute(
-            "insert into runs(queue_id, mode, session_id, started_at, status, timeout_s, proof) values(?,?,?,?,'running',?,'n/a')",
-            (item["id"], "command" if command else "headless", session_id, now, timeout),
+            "insert into runs(queue_id, mode, session_id, started_at, status, timeout_s, proof, run_key) "
+            "values(?,?,?,?,'running',?,'n/a',?)",
+            (item["id"], "command" if command else "headless", session_id, now, timeout, run_key),
         ).lastrowid
         if item["target"]:
             conn.execute(
@@ -704,7 +777,7 @@ def _start(
             )
         conn.execute("update queue set state='running', attempts=attempts+1 where id=?", (item["id"],))
     identity = {
-        "run_id": str(run_id), "cue_id": str(item["cue_id"]) if item["cue_id"] else "", "chain_id": item["chain_id"] or "",
+        "run_id": run_key, "cue_id": str(item["cue_id"]) if item["cue_id"] else "", "chain_id": item["chain_id"] or "",
         "depth": str(item["depth"]),
     }
     try:
@@ -717,12 +790,14 @@ def _start(
             if "stream-json" not in argv:
                 raise CueError("launch_argv did not ask for stream-json output, so a stuck start could not be seen")
             env = guard.launch_env(
-                dict(os.environ), run_id=str(run_id), cue_id=item["cue_id"], chain_id=item["chain_id"], profile=profile
+                dict(os.environ), run_id=run_key, cue_id=item["cue_id"], chain_id=item["chain_id"], profile=profile
             )
             argv = _memory_capped(argv, profile, st)
         env.update({name: identity[key] for key, name in RUN_ENV.items() if identity[key]})
-        base = runs_dir(config) / str(run_id)
+        base = runs_dir(config) / run_key
         base.parent.mkdir(parents=True, exist_ok=True)
+        for suffix in (".exit", ".out", ".err"):
+            Path(f"{base}{suffix}").unlink(missing_ok=True)
         proc = subprocess.Popen(
             [sys.executable, str(CLONE_ROOT / "run_cli.py"), "cue", "exec", str(base), "--", *argv],
             cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -782,7 +857,7 @@ def _reap(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: int,
         if proc.poll() is not None:
             del _children[pid]
     for run in conn.execute("select * from runs where status='running' and mode != 'upkeep'").fetchall():
-        base = runs_dir(config) / str(run["id"])
+        base = run_base(config, run)
         code = _exit_code(base)
         if code is not None:
             _finish(conn, config, st, run["id"], now, exit_code=code)
@@ -797,7 +872,7 @@ def _reap(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: int,
             elif run["timeout_s"] and now - run["started_at"] > run["timeout_s"]:
                 _kill_group(run["pid"], _marker(base))
                 _finish(conn, config, st, run["id"], now, status="timeout", detail=f"ran past {run['timeout_s']}s")
-            elif run["mode"] == "headless" and _too_many_denials(config, run["id"]):
+            elif run["mode"] == "headless" and _too_many_denials(config, run["run_key"] or str(run["id"])):
                 # A deny may not stop a run by itself, so the dispatcher ends it.
                 _kill_group(run["pid"], _marker(base))
                 _finish(conn, config, st, run["id"], now, status="failed", detail="stopped at the guard's denial limit")
@@ -808,6 +883,10 @@ def _reap(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: int,
             code = _exit_code(base)
             if code is not None:
                 _finish(conn, config, st, run["id"], now, exit_code=code)
+            elif run["pid"] and _orphaned_group(run["pid"]):
+                # Its retry may start on the same target this pass, so the old group must go first.
+                _kill_group(run["pid"], _marker(base))
+                _finish(conn, config, st, run["id"], now, status="lost", detail="the wrapper died; its process group was stopped")
             else:
                 _finish(conn, config, st, run["id"], now, status="lost", detail="the process is gone and left no exit code")
         report["reaped"].append(run["id"])
@@ -822,9 +901,14 @@ def _reap(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: int,
         )
 
 
-def _too_many_denials(config: WorkbenchConfig, run_id: int) -> bool:
+def run_base(config: WorkbenchConfig, run: sqlite3.Row) -> Path:
+    """Where a run's .out, .err and .exit files live."""
+    return runs_dir(config) / (run["run_key"] or str(run["id"]))
+
+
+def _too_many_denials(config: WorkbenchConfig, run_key: str) -> bool:
     guard = _unattended()
-    return guard is not None and guard.run_denials(str(run_id), config) >= guard.MAX_RUN_DENIALS
+    return guard is not None and guard.run_denials(run_key, config) >= guard.MAX_RUN_DENIALS
 
 
 def _exit_code(base: Path) -> int | None:
@@ -856,9 +940,27 @@ def _ours(pid: int, marker: str) -> bool:
     return marker in args
 
 
+def _orphaned_group(pid: int) -> bool:
+    """The wrapper is gone but its process group lives on; a pid is not reused while a group with that id exists."""
+    if pid in _children:
+        _children[pid].poll()
+    try:
+        os.kill(pid, 0)
+        return False
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        return False
+    try:
+        os.killpg(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
+
+
 def _kill_group(pid: int, marker: str, grace_s: float = KILL_GRACE_S) -> bool:
     """SIGTERM the run's process group, then SIGKILL whatever is left after grace_s."""
-    if not _ours(pid, marker):
+    if not (_ours(pid, marker) or _orphaned_group(pid)):
         return False
     try:
         os.killpg(pid, signal.SIGTERM)
@@ -923,11 +1025,12 @@ def _finish(
 ) -> str:
     """Record how a run ended, release its target, settle its queue item, and alert on what needs a human."""
     run = conn.execute(
-        "select r.*, q.cue_id, q.chain_id, q.target, q.attempts, q.max_attempts, c.require_proof, c.kind as cue_kind, c.spec as cue_spec "
+        "select r.*, q.cue_id, q.chain_id, q.target, q.attempts, q.max_attempts, c.require_proof, c.kind as cue_kind, c.spec as cue_spec, "
+        "c.gh_repo "
         "from runs r join queue q on q.id=r.queue_id left join cues c on c.id=q.cue_id where r.id=?",
         (run_id,),
     ).fetchone()
-    base = runs_dir(config) / str(run_id)
+    base = run_base(config, run)
     found = _result(base)
     result = found["result"] or {}
     if status is None:
@@ -979,7 +1082,7 @@ def _finish(
         limit = guard.limit_kind(result) or limit
     if guard is not None and limit:
         guard.record_limit(
-            limit, run_id=str(run_id), session_id=run["session_id"], cue_id=str(cue) if cue else None,
+            limit, run_id=run["run_key"] or str(run_id), session_id=run["session_id"], cue_id=str(cue) if cue else None,
             chain_id=run["chain_id"], detail=detail, config=config,
         )
     if status == "stuck_start":
@@ -1003,7 +1106,9 @@ def _proof(config: WorkbenchConfig, run: sqlite3.Row, result: dict[str, Any]) ->
         entry for entry in entries if isinstance(entry, list) and entry and all(isinstance(arg, str) for arg in entry)
     ] if isinstance(entries, list) else []
     text = result.get("result") if isinstance(result.get("result"), str) else ""
-    verdict, problems, failed = proofs.check(text, run["target"] or "", commands)
+    verdict, problems, failed = proofs.check(
+        text, run["target"] or "", commands, started_at=run["started_at"], gh_repo=run["gh_repo"]
+    )
     if error and verdict != "proof_ok":
         problems.append(error)
     return verdict, "; ".join(problems)[:OUTPUT_TAIL_CHARS] or None, failed
@@ -1107,7 +1212,11 @@ def _upkeep_vacuum(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, 
 
 
 def _upkeep_logs(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: int) -> tuple[bool, str]:
-    """Rotate each .state/*.log over LOG_MAX_BYTES, keeping LOG_KEEP old copies."""
+    """Rotate each .state/*.log over LOG_MAX_BYTES, keeping LOG_KEEP old copies.
+
+    Copy, then truncate in place: launchd and shell redirects keep the file open, and a rename would leave them
+    writing to the .1 copy without bound.
+    """
     rotated = []
     for log in sorted(config.workbench_home.glob("*.log")):
         if not log.is_file() or log.is_symlink() or log.stat().st_size <= LOG_MAX_BYTES:
@@ -1116,7 +1225,8 @@ def _upkeep_logs(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, no
             older = Path(f"{log}.{number}")
             if older.exists():
                 os.replace(older, f"{log}.{number + 1}")
-        os.replace(log, f"{log}.1")
+        shutil.copyfile(log, f"{log}.1")
+        os.truncate(log, 0)
         rotated.append(log.name)
     return True, f"rotated {', '.join(rotated)}" if rotated else "nothing to rotate"
 
@@ -1195,6 +1305,7 @@ def _pass(config: WorkbenchConfig, now: int | None = None) -> dict[str, Any]:
         _seed_upkeep(conn, now)
         _sync_commands(conn, config, now, report["errors"])
         _reap(conn, config, st, now, report)
+        _wake_agent_cues(conn, config, now, report)
         _fire_due(conn, config, st, now, report)
         _dispatch(conn, config, st, now, report)
         with conn:
@@ -1206,6 +1317,13 @@ def _pass(config: WorkbenchConfig, now: int | None = None) -> dict[str, Any]:
     finally:
         conn.close()
     return report
+
+
+def _wake_agent_cues(conn: sqlite3.Connection, config: WorkbenchConfig, now: int, report: dict) -> None:
+    """Release agent cues whose ask was answered and fire when cues whose condition holds."""
+    from . import selfcue
+
+    selfcue.wake(conn, config, now, report)
 
 
 def run_loop(config: WorkbenchConfig | None = None, max_passes: int | None = None) -> int:
@@ -1266,12 +1384,7 @@ def pause(
     """Stop new starts for a scope, in the PAUSED file and the control table; --hard also stops running groups."""
     scope = _scope(config, member, chain)
     now = int(time.time())
-    path = _paused_file(config)
-    try:
-        listed = set(json.loads(path.read_text()).get("scopes") or [])
-    except (FileNotFoundError, ValueError, AttributeError):
-        listed = set()
-    write_declared(path, {"scopes": sorted(listed | {scope}), "set_by": set_by, "set_at": now})
+    write_declared(_paused_file(config), {"scopes": sorted(_file_scopes(config) | {scope}), "set_by": set_by, "set_at": now})
     conn = _open(config)
     try:
         with conn:
@@ -1289,12 +1402,7 @@ def pause(
 def resume(config: WorkbenchConfig, member: str | None = None, chain: str | None = None) -> dict[str, Any]:
     scope = _scope(config, member, chain)
     path = _paused_file(config)
-    try:
-        listed = set(json.loads(path.read_text()).get("scopes") or [])
-    except FileNotFoundError:
-        listed = set()
-    except (ValueError, AttributeError):
-        listed = {"all"}
+    listed = _file_scopes(config)
     listed.discard(scope)
     if listed:
         write_declared(path, {"scopes": sorted(listed), "set_by": "cli", "set_at": int(time.time())})
@@ -1310,7 +1418,7 @@ def resume(config: WorkbenchConfig, member: str | None = None, chain: str | None
 
 
 def _kill_running(conn: sqlite3.Connection, config: WorkbenchConfig, now: int, scope: str, why: str, where: str = "", params: tuple = ()) -> list[int]:
-    query = "select r.id, r.pid from runs r join queue q on q.id=r.queue_id where r.status='running' and r.mode != 'upkeep'"
+    query = "select r.* from runs r join queue q on q.id=r.queue_id where r.status='running' and r.mode != 'upkeep'"
     if scope.startswith("chain:"):
         query, params = query + " and q.chain_id=?", (scope[6:],)
     elif scope.startswith("member:"):
@@ -1319,11 +1427,11 @@ def _kill_running(conn: sqlite3.Connection, config: WorkbenchConfig, now: int, s
         query += where
     killed = []
     st = settings(config)
-    for run_id, pid in conn.execute(query, params).fetchall():
-        if pid:
-            _kill_group(pid, _marker(runs_dir(config) / str(run_id)))
-        _finish(conn, config, st, run_id, now, status="failed", detail=why)
-        killed.append(run_id)
+    for run in conn.execute(query, params).fetchall():
+        if run["pid"]:
+            _kill_group(run["pid"], _marker(run_base(config, run)))
+        _finish(conn, config, st, run["id"], now, status="failed", detail=why)
+        killed.append(run["id"])
     return killed
 
 
@@ -1376,11 +1484,21 @@ def deadman(config: WorkbenchConfig | None = None, restart: bool = False, now: i
     finally:
         conn.close()
     killed = False
-    if restart and beat is not None and _ours(beat["pid"], "cue run"):
+    if restart and beat is not None and _is_loop(beat["pid"]):
         # SIGKILL, because a stopped process holds SIGTERM until it is continued.
         os.kill(beat["pid"], signal.SIGKILL)
         killed = True
     return {"ok": False, "age_s": age, "alerted": alerted, "killed": killed}
+
+
+def _is_loop(pid: int) -> bool:
+    """The pid is a `run_cli.py cue run` process: its argv ends there, so `cue runs` does not match."""
+    try:
+        os.kill(pid, 0)
+        args = subprocess.run(["ps", "-o", "args=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout
+    except (ProcessLookupError, PermissionError, OSError, subprocess.SubprocessError):
+        return False
+    return args.rstrip().endswith("run_cli.py cue run")
 
 
 def _installer() -> Any:

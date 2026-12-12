@@ -8,14 +8,14 @@ Each record makes one claim and names one typed piece of evidence:
 
 | type | fields | what the dispatcher re-checks |
 |---|---|---|
-| `file` | `path`, `sha256` | the file exists inside the run's folder and its sha256 matches |
-| `cite` | `cite` as `path:line` | the file exists inside the run's folder and has that line |
-| `command` | `command`, optional `exit_code` (default 0) | the command is on the human's list in `.state/crew/proof-commands.json`; it is re-run in the run's folder and must exit with `exit_code` |
-| `gh` | `gh` as `pr:<n>`, `issue:<n>` or `run:<id>`, `state`, optional `repo` | `gh` re-reads the state (a run's conclusion) and it must equal `state` |
+| `file` | `path`, `sha256` | the file exists inside the run's folder, was written during the run, and its sha256 matches |
+| `cite` | `cite` as `path:line` | the file exists inside the run's folder, was written during the run, and has that line |
+| `command` | `command`, optional `exit_code` (default 0) | the command is, word for word, an argv the human listed in `.state/crew/proof-commands.json`; it is re-run in the run's folder and must exit with `exit_code` |
+| `gh` | `gh` as `pr:<n>`, `issue:<n>` or `run:<id>`, `state` | `gh` re-reads the state (a run's conclusion) in the folder's GitHub repository, pinned when the item was queued; `repo` in the record is ignored |
 | `ref` | `url`, `note_id` or `run_id` | nothing can re-check it, so a `done` record of this type leaves the item unproven |
 
 `status` is `done`, `failed` or `blocked`. A `failed` or `blocked` record fails the item. A `done` record that
-does not re-check leaves the item `done_unproven`, which never satisfies another item's `depends_on`.
+does not re-check leaves the item `done_unproven`. At most 20 records are re-checked, within two minutes, which never satisfies another item's `depends_on`.
 
 ```returns-schema
 {

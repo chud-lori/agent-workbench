@@ -234,7 +234,7 @@ def main(argv: list[str] | None = None) -> int:
     set_when.add_argument("--at", help="ISO datetime (local unless it has an offset)")
     set_when.add_argument("--cron", help="Five-field cron expression, at most every 15 minutes")
     set_when.add_argument("--every", type=int, help="Seconds between fires, at least 900")
-    set_when.add_argument("--when", help='JSON: {"after": id}, {"ask": id}, {"watch": id} or {"before_event": "cal:<id>", "minutes": 5}')
+    set_when.add_argument("--when", help='JSON: {"after": id}, {"ask": id} or {"watch": id}')
     cue_queue_add = cue_sub.add_parser("queue-add", help="An agent's one-shot queue item (same as the queue_add MCP tool)")
     cue_queue_add.add_argument("--depends-on", type=int, action="append", default=[], help="A queue item that must be done first")
     cue_queue_add.add_argument("--not-before", default=None, help="ISO datetime")
@@ -243,11 +243,13 @@ def main(argv: list[str] | None = None) -> int:
         parser_.add_argument("--prompt", required=True)
         parser_.add_argument("--profile", default=None, help="Profile to run under; a cue run may only use its own")
         parser_.add_argument("--priority", type=int, default=0)
-        parser_.add_argument("--no-proof", action="store_true", help="Do not require re-checkable proof")
         parser_.add_argument("--ref", action="append", default=[], help="A reference such as cal:<id>; repeatable")
         parser_.add_argument("--reason", default=None)
         parser_.add_argument("--source-ref", default=None)
-        parser_.add_argument("--source-trust", choices=("internal", "allowlisted", "external"), default="internal")
+        parser_.add_argument(
+            "--source-trust", choices=("internal", "allowlisted", "external"), default=None,
+            help="Default: internal from an interactive session, external from a cue run; never above the run's own",
+        )
     cue_set.add_argument("--tz", default=None, help="IANA zone for --cron (default: local)")
     cue_set.add_argument("--budget-usd", type=float, default=None)
     cue_set.add_argument("--expires-at", default=None, help="ISO datetime after which it never fires")
@@ -639,7 +641,7 @@ def _self_cue(args: argparse.Namespace, config: WorkbenchConfig) -> int:
     command = args.cue_command
     if command in ("set", "queue-add"):
         common = {
-            "profile": args.profile, "priority": args.priority, "require_proof": not args.no_proof, "refs": args.ref,
+            "profile": args.profile, "priority": args.priority, "refs": args.ref,
             "reason": args.reason, "source_ref": args.source_ref, "source_trust": args.source_trust,
         }
     if command == "set":
