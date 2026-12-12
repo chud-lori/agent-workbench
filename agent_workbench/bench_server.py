@@ -514,6 +514,7 @@ def _etag(data: bytes) -> str:
 
 class _Handler(BaseHTTPRequestHandler):
     server_version = "agent-workbench-bench"
+    timeout = 30  # seconds before an idle or slow client's connection, and its thread, is dropped
     sys_version = ""
 
     def do_GET(self) -> None:

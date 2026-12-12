@@ -86,12 +86,13 @@ REMOTE_TOOLS: dict[str, dict[str, Any]] = {
 
 
 class Refused(Exception):
-    """A request the gate turns away: (HTTP status, reason)."""
+    """A request the gate turns away: (HTTP status, reason); a quiet one is counted rather than audited."""
 
-    def __init__(self, status: int, reason: str) -> None:
+    def __init__(self, status: int, reason: str, quiet: bool = False) -> None:
         super().__init__(reason)
         self.status = status
         self.reason = reason
+        self.quiet = quiet
 
 
 def tailnet_ip() -> ipaddress.IPv4Address:
@@ -237,6 +238,8 @@ class Gate:
         self._lock = threading.Lock()
         self._whois: dict[str, tuple[float, dict[str, Any] | Refused]] = {}
         self._hits: dict[str, deque[float]] = {}
+        # Principals over the limit, with how many of their 429s went unaudited.
+        self._suppressed: dict[str, int] = {}
 
     def handle(self, handler: Any, send_body: bool = True) -> bool:
         """True when the bench should go on to serve this GET or HEAD; otherwise the gate answered it."""
@@ -244,7 +247,11 @@ class Gate:
             "peer_ip": handler.client_address[0], "method": handler.command, "path": urlsplit(handler.path).path,
         }
         try:
-            self._identify(handler, row)
+            suppressed = self._identify(handler, row)
+            if suppressed and not self._record(
+                handler, {**row, "method": None, "path": None}, "refused", f"rate_limited: {suppressed} suppressed", send_body
+            ):
+                return False
             if handler.command == "POST" and row["path"] == "/mcp":
                 return self._mcp(handler, row)
             if handler.command not in ("GET", "HEAD"):
@@ -253,10 +260,12 @@ class Gate:
                 raise Refused(405, "/mcp takes POST only")
         except Refused as exc:
             return self._refuse(handler, row, exc, send_body)
+        except Exception as exc:
+            return self._refuse(handler, row, Refused(400, f"bad request: {type(exc).__name__}"), send_body)
         return self._record(handler, row, "admitted", None, send_body)
 
-    def _identify(self, handler: Any, row: dict[str, Any]) -> None:
-        """Fill in the peer's tailnet identity, or raise Refused."""
+    def _identify(self, handler: Any, row: dict[str, Any]) -> int:
+        """Fill in the peer's tailnet identity, or raise Refused; returns 429s suppressed since the last audited one."""
         peer = ipaddress.ip_address(handler.client_address[0])
         if not any(peer in net for net in TAILNET_NETS):
             raise Refused(403, "peer is not on the tailnet")
@@ -265,12 +274,15 @@ class Gate:
         if any(name.lower().startswith("tailscale-user-") for name in handler.headers.keys()):
             raise Refused(403, "client sent a tailscale identity header")
         row.update(self._whois_cached(str(peer)))
-        if handler.headers.get("Host") not in handler.server.allowed_hosts:
+        suppressed = self._rate(" ".join(principals(row)))
+        # A page on the peer's own localhost must not pass as this bench.
+        hosts = {host for host in handler.server.allowed_hosts if not host.startswith("localhost:")}
+        if handler.headers.get("Host") not in hosts:
             raise Refused(403, "forbidden host")
         origin = handler.headers.get("Origin")
-        if origin is not None and origin not in {f"http://{host}" for host in handler.server.allowed_hosts}:
+        if origin is not None and origin not in {f"http://{host}" for host in hosts}:
             raise Refused(403, "forbidden origin")
-        self._rate(" ".join(principals(row)))
+        return suppressed
 
     def _whois_cached(self, ip: str) -> dict[str, Any]:
         now = time.monotonic()
@@ -288,18 +300,22 @@ class Gate:
             raise cached[1]
         return cached[1]
 
-    def _rate(self, key: str) -> None:
+    def _rate(self, key: str) -> int:
+        """Count a hit, or raise 429; only the first 429 of a run is audited, the rest are counted."""
         now = time.monotonic()
         with self._lock:
             hits = self._hits.setdefault(key, deque())
             while hits and now - hits[0] > RATE_WINDOW_S:
                 hits.popleft()
             if len(hits) >= RATE_LIMIT:
-                raise Refused(429, "rate limited")
+                quiet = key in self._suppressed
+                self._suppressed[key] = self._suppressed.get(key, -1) + 1
+                raise Refused(429, "rate limited", quiet=quiet)
             hits.append(now)
+            return self._suppressed.pop(key, 0)
 
     def _refuse(self, handler: Any, row: dict[str, Any], exc: Refused, send_body: bool = True) -> bool:
-        if not self._record(handler, row, "refused", exc.reason, send_body):
+        if not exc.quiet and not self._record(handler, row, "refused", exc.reason, send_body):
             return False
         extra = {"Allow": "POST" if row["path"] == "/mcp" else "GET, HEAD"} if exc.status == 405 else {}
         if exc.status == 429:
@@ -317,14 +333,20 @@ class Gate:
         return True
 
     def _mcp(self, handler: Any, row: dict[str, Any]) -> bool:
+        if (handler.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
+            raise Refused(415, "Content-Type must be application/json")
         length = handler.headers.get("Content-Length")
-        if length is None or not length.isdigit():
+        if length is None or not (length.isascii() and length.isdigit()):
             raise Refused(411, "Content-Length required")
         if int(length) > MAX_BODY:
             raise Refused(413, f"body over {MAX_BODY} bytes")
         try:
-            request = json.loads(handler.rfile.read(int(length)))
-        except ValueError:
+            body = handler.rfile.read(int(length))
+        except TimeoutError:
+            raise Refused(408, "body timed out") from None
+        try:
+            request = json.loads(body)
+        except (ValueError, RecursionError):
             raise Refused(400, "body is not JSON") from None
         if not isinstance(request, dict):
             raise Refused(400, "one JSON-RPC request per POST")

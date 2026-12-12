@@ -4,11 +4,13 @@ import http.client
 import ipaddress
 import json
 import os
+import socket
 import socketserver
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -331,6 +333,61 @@ class GateTests(_TailnetCase):
         status, body = self.call("crew_result", {"cue_id": 7})
         self.assertEqual(len(body["result"]["structuredContent"]["items"]), 2)
         self.assertNotIn("hunter2", json.dumps(body))
+
+    def raw(self, data: bytes) -> bytes:
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        self.addCleanup(sock.close)
+        sock.sendall(data)
+        return sock.recv(200)
+
+    def test_handler_times_out_slow_clients(self) -> None:
+        self.assertEqual(bench_server._Handler.timeout, 30)
+
+    def test_short_body_times_out_with_an_audit_row(self) -> None:
+        with mock.patch.object(bench_server._Handler, "timeout", 1):
+            reply = self.raw(
+                f"POST /mcp HTTP/1.1\r\nHost: {OWN}:{self.port}\r\nContent-Type: application/json\r\n"
+                "Content-Length: 100\r\n\r\n{".encode()
+            )
+        self.assertIn(b" 408 ", reply)
+        self.assertEqual([row["reason"] for row in self.audit()], ["body timed out"])
+
+    def test_malformed_bodies_are_answered_and_audited(self) -> None:
+        head = f"POST /mcp HTTP/1.1\r\nHost: {OWN}:{self.port}\r\nContent-Type: application/json\r\n".encode()
+        self.assertIn(b" 411 ", self.raw(head + b"Content-Length: \xb2\r\n\r\nab"))
+        deep = b"[" * 16000
+        self.assertIn(b" 400 ", self.raw(head + b"Content-Length: %d\r\n\r\n" % len(deep) + deep))
+        self.assertEqual([row["reason"] for row in reversed(self.audit())], ["Content-Length required", "body is not JSON"])
+
+    def test_unexpected_error_is_answered_and_audited(self) -> None:
+        with mock.patch.object(remote, "granted", side_effect=KeyError("boom")):
+            status, body = self.rpc("tools/list")
+        self.assertEqual(status, 400)
+        self.assertEqual([row["reason"] for row in self.audit()], ["bad request: KeyError"])
+
+    def test_localhost_is_not_an_allowed_host_or_origin(self) -> None:
+        status, body = self.rpc("tools/list", Origin=f"http://localhost:{self.port}")
+        self.assertEqual(status, 403)
+        self.assertIn(b"forbidden origin", body)
+        response, raw = self.request("GET", "/", headers={"Host": f"localhost:{self.port}"})
+        self.assertEqual(response.status, 403)
+
+    def test_mcp_needs_a_json_content_type(self) -> None:
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode()
+        head = f"POST /mcp HTTP/1.1\r\nHost: {OWN}:{self.port}\r\nContent-Type: text/plain\r\n".encode()
+        self.assertIn(b" 415 ", self.raw(head + b"Content-Length: %d\r\n\r\n" % len(body) + body))
+
+    def test_a_rate_limited_flood_writes_one_row_then_a_summary(self) -> None:
+        with mock.patch.object(remote, "RATE_LIMIT", 3), mock.patch.object(remote, "RATE_WINDOW_S", 1):
+            for _ in range(10):
+                self.request("GET", "/", headers={"Host": "evil.example"})
+            reasons = [row["reason"] for row in reversed(self.audit())]
+            self.assertEqual(reasons, ["forbidden host"] * 3 + ["rate limited"])
+            time.sleep(1.2)
+            response, _ = self.request("GET", "/")
+        self.assertEqual(response.status, 403)
+        reasons = [row["reason"] for row in reversed(self.audit())]
+        self.assertEqual(reasons[4:], ["rate_limited: 6 suppressed", None])
 
 
 class GrantTests(_TailnetCase):
