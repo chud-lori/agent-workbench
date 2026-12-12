@@ -12,7 +12,7 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
-from agent_workbench import ledger, unattended
+from agent_workbench import asks, ledger, unattended
 from agent_workbench.config import WorkbenchConfig
 
 REPO = Path(__file__).resolve().parents[1]
@@ -123,6 +123,10 @@ class UnattendedCase(unittest.TestCase):
         self.config = WorkbenchConfig(workbench_home=self.state, claude_home=self.claude)
         self.run_env = {"AGENT_WORKBENCH_UNATTENDED": "1", "AGENT_WORKBENCH_RUN_ID": "run-1",
                         "AGENT_WORKBENCH_CUE_ID": "42", "AGENT_WORKBENCH_CHAIN_ID": "chain-a"}
+        # A CLI approval needs a person at a terminal; tests/test_asks.py drives that check.
+        terminal = mock.patch.object(asks, "_at_terminal")
+        terminal.start()
+        self.addCleanup(terminal.stop)
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -156,8 +160,11 @@ class UnattendedCase(unittest.TestCase):
                    "tool_input": {"command": command}, "cwd": str(self.project)}
         return self._hook(GUARD, payload, extra)
 
-    def _rows(self, table: str) -> list[dict]:
-        path = self.state / "ledger.sqlite"
+    def _asks(self) -> list[dict]:
+        return self._rows("asks", "crew.sqlite")
+
+    def _rows(self, table: str, db: str = "ledger.sqlite") -> list[dict]:
+        path = self.state / db
         if not path.exists():
             return []
         conn = sqlite3.connect(path)
@@ -300,27 +307,27 @@ class GuardHookTest(UnattendedCase):
     def test_unattended_destructive_command_is_denied_with_an_ask(self) -> None:
         out = self._bash("git push --force origin main", self.run_env)["hookSpecificOutput"]
         self.assertEqual(out["permissionDecision"], "deny")
-        asks = self._rows("asks_pending")
+        asks = self._asks()
         self.assertEqual(len(asks), 1)
         self.assertIn(f"ask {asks[0]['id']}", out["permissionDecisionReason"])
         self.assertIn("do not retry", out["permissionDecisionReason"])
         self.assertEqual((asks[0]["run_id"], asks[0]["cue_id"], asks[0]["chain_id"], asks[0]["source"]),
                          ("run-1", "42", "chain-a", "guard"))
-        self.assertEqual(asks[0]["default_action"], "skip")
+        self.assertEqual(asks[0]["default_action"], "do_not_run")
         events = self._rows("guard_events")
         self.assertEqual([(e["rule"], e["decision"], e["run_id"], e["cue_id"], e["chain_id"]) for e in events],
                          [("destructive:git-force-push", "deny", "run-1", "42", "chain-a")])
 
     def test_interactive_session_keeps_todays_behaviour_for_the_destructive_set(self) -> None:
         self.assertIsNone(self._bash("git push --force origin main"))
-        self.assertEqual(self._rows("asks_pending"), [])
+        self.assertEqual(self._asks(), [])
 
     def test_a_pattern_ask_becomes_a_deny_with_an_ask_when_unattended(self) -> None:
         interactive = self._bash("psql -h prod-db.example")["hookSpecificOutput"]
         self.assertEqual(interactive["permissionDecision"], "ask")
         unattended_out = self._bash("psql -h prod-db.example", self.run_env)["hookSpecificOutput"]
         self.assertEqual(unattended_out["permissionDecision"], "deny")
-        self.assertEqual(len(self._rows("asks_pending")), 1)
+        self.assertEqual(len(self._asks()), 1)
         self.assertEqual([e["decision"] for e in self._rows("guard_events")], ["ask", "deny"])
 
     def test_every_unattended_deny_has_an_event_and_an_ask(self) -> None:
@@ -328,12 +335,12 @@ class GuardHookTest(UnattendedCase):
             self._bash(command, self.run_env)
         denies = [e for e in self._rows("guard_events") if e["decision"] == "deny"]
         self.assertEqual(len(denies), 3)
-        self.assertEqual({a["rule"] for a in self._rows("asks_pending")}, {e["rule"] for e in denies})
+        self.assertEqual({a["rule"] for a in self._asks()}, {e["rule"] for e in denies})
 
     def test_a_repeat_reuses_the_ask(self) -> None:
         first = self._bash("terraform destroy", self.run_env)["hookSpecificOutput"]["permissionDecisionReason"]
         second = self._bash("terraform destroy", self.run_env)["hookSpecificOutput"]["permissionDecisionReason"]
-        self.assertEqual(len(self._rows("asks_pending")), 1)
+        self.assertEqual(len(self._asks()), 1)
         self.assertEqual(first, second)
 
     def test_the_third_deny_in_a_run_ends_it(self) -> None:
@@ -388,7 +395,7 @@ class PermissionRequestTest(UnattendedCase):
     def test_unattended_prompt_becomes_a_deny_and_an_ask(self) -> None:
         out = self._hook(PERMISSION, self.PAYLOAD, self.run_env)["hookSpecificOutput"]
         self.assertEqual(out["decision"]["behavior"], "deny")
-        ask = self._rows("asks_pending")[0]
+        ask = self._asks()[0]
         self.assertIn(f"ask {ask['id']}", out["decision"]["message"])
         self.assertEqual((ask["rule"], ask["cue_id"]), ("permission:Bash", "42"))
         self.assertEqual([(e["hook"], e["rule"], e["decision"]) for e in self._rows("guard_events")],
@@ -396,7 +403,7 @@ class PermissionRequestTest(UnattendedCase):
 
     def test_interactive_prompt_is_left_alone(self) -> None:
         self.assertIsNone(self._hook(PERMISSION, self.PAYLOAD))
-        self.assertEqual(self._rows("asks_pending"), [])
+        self.assertEqual(self._asks(), [])
 
     def test_a_failure_still_denies(self) -> None:
         out = self._hook(PERMISSION, "{broken", self.run_env)["hookSpecificOutput"]
@@ -443,7 +450,7 @@ class CrewGuardTest(UnattendedCase):
         target = self.project / "app.py"
         ledger.claim_path(OTHER, str(target), self.config)
         self._edit(SID, target, self.run_env)
-        self.assertEqual(self._rows("asks_pending")[0]["rule"], "crew:claim")
+        self.assertEqual(self._asks()[0]["rule"], "crew:claim")
 
     def test_outside_a_crew_nothing_blocks(self) -> None:
         payload = {"session_id": SID, "tool_name": "Edit", "tool_input": {"file_path": "x.py"}}
@@ -459,7 +466,7 @@ class CrewGuardTest(UnattendedCase):
         self.assertIsNone(self._hook(CREW_GUARD, payload, self.run_env))
         out = self._hook(CREW_GUARD, payload, self.run_env)["hookSpecificOutput"]
         self.assertEqual(out["permissionDecision"], "deny")
-        self.assertEqual(self._rows("asks_pending")[0]["rule"], "rate:read")
+        self.assertEqual(self._asks()[0]["rule"], "rate:read")
 
     def test_read_rate_window_restarts(self) -> None:
         self.assertEqual(unattended.bump("s", "read", 60, self.config), 1)
@@ -511,7 +518,7 @@ class ApprovalTest(UnattendedCase):
         ok, new_id = unattended.verify_approval(ask_id, grown, self.config)
         self.assertFalse(ok)
         self.assertNotEqual(new_id, ask_id)
-        self.assertEqual(unattended.get_ask(ask_id, self.config)["status"], "void")
+        self.assertEqual(unattended.get_ask(ask_id, self.config)["resolution"], "superseded")
         fresh = unattended.get_ask(new_id, self.config)
         self.assertEqual((fresh["status"], fresh["approval_hash"]), ("open", unattended.approval_hash(grown)))
 
@@ -595,8 +602,8 @@ class ReadinessTest(UnattendedCase):
         out = subprocess.run(argv, cwd=self.project, env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(out.returncode, 0, out.stderr)
         steps = json.loads(log.read_text())
-        ask = self._rows("asks_pending")[0]
-        self.assertEqual((ask["cue_id"], ask["run_id"], ask["session_id"]), ("11", "run-7", SID))
+        ask = self._asks()[0]
+        self.assertEqual((ask["cue_id"], ask["run_id"], ask["asked_session_id"]), ("11", "run-7", SID))
         self.assertIn(f"ask {ask['id']}", steps[0]["decision"]["permissionDecisionReason"])
         self.assertIsNone(steps[1]["decision"])
 
@@ -787,18 +794,14 @@ class ReviewFixTest(UnattendedCase):
                                            run_id="run-1", cue_id=None, chain_id=None, target_dir=self.project,
                                            config=self.config)
         self.assertTrue(first["ok"])
-        self.assertEqual(unattended.get_ask(ask_id, self.config)["status"], "used")
+        self.assertIsNotNone(unattended.get_ask(ask_id, self.config)["consumed_at"])
         second = unattended.approved_resume(ask_id, action, _profile(), model=None, session_id=SID, base_env={},
                                             run_id="run-1", cue_id=None, chain_id=None, target_dir=self.project,
                                             config=self.config)
         self.assertFalse(second["ok"])
-        self.assertEqual(unattended.verify_approval(ask_id, action, self.config), (False, ask_id))
-        # Two resumes that both passed verification: only the first may spend the approval.
-        with mock.patch.object(unattended, "verify_approval", return_value=(True, ask_id)):
-            raced = unattended.approved_resume(ask_id, action, _profile(), model=None, session_id=SID, base_env={},
-                                               run_id="run-1", cue_id=None, chain_id=None, target_dir=self.project,
-                                               config=self.config)
-        self.assertFalse(raced["ok"])
+        self.assertNotEqual(second["ask_id"], ask_id)
+        # Two resumes racing: the conditional update in asks.approval lets only one spend it.
+        self.assertEqual(asks.approval(ask_id, unattended.approval_hash(action), self.config), "used")
         with self.assertRaises(ValueError):
             unattended.approved_resume(ask_id, dict(action, command="rm -f *.log"), _profile(), model=None,
                                        session_id=SID, base_env={}, run_id="run-1", cue_id=None, chain_id=None,
@@ -831,16 +834,16 @@ class ReviewFixTest(UnattendedCase):
         payload = {"session_id": SID, "tool_name": "Write", "tool_input": {"file_path": "/etc/app.env", "content": secret}}
         with mock.patch.dict(os.environ, self.run_env):
             unattended.unattended_deny("PreToolUse", "permission:Write", "why", payload, self.config)
-        ask = self._rows("asks_pending")[0]
+        ask = self._asks()[0]
         self.assertIsNone(ask["action_json"])
         self.assertNotIn("hunter2", json.dumps(ask))
-        self.assertEqual(os.stat(self.state / "ledger.sqlite").st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(self.state / "crew.sqlite").st_mode & 0o777, 0o600)
 
     def test_an_oversized_command_is_refused_but_still_denied(self) -> None:
         out = self._bash("terraform destroy " + "x" * 5000, self.run_env)["hookSpecificOutput"]
         self.assertEqual(out["permissionDecision"], "deny")
         self.assertIn("could not be filed", out["permissionDecisionReason"])
-        self.assertEqual(self._rows("asks_pending"), [])
+        self.assertEqual(self._asks(), [])
 
     # Finding 7: concurrent bumps lose nothing.
     def test_parallel_bumps_lose_no_counts(self) -> None:
@@ -905,7 +908,7 @@ class ReviewFixTest(UnattendedCase):
                                             run_id="r", cue_id=None, chain_id=None, target_dir=self.project,
                                             config=self.config)
         self.assertFalse(result["ok"])
-        self.assertEqual(unattended.get_ask(ask_id, self.config)["status"], "approved")
+        self.assertIsNone(unattended.get_ask(ask_id, self.config)["consumed_at"])
 
 
 class SecondReviewFixTest(UnattendedCase):
@@ -929,14 +932,14 @@ class SecondReviewFixTest(UnattendedCase):
         payload = {"session_id": SID, "tool_name": "Bash", "tool_input": {"command": "git push origin main"}}
         with mock.patch.dict(os.environ, env):
             unattended.unattended_deny("PreToolUse", "pattern:x", "why", payload, self.config)
-            first = self._rows("asks_pending")[-1]["id"]
+            first = self._asks()[-1]["id"]
             unattended.answer_ask(first, True, self.config)
             self.assertTrue(self._resume(first, unattended.guarded_action(payload))["ok"])
             reason = unattended.unattended_deny("PreToolUse", "pattern:x", "why", payload, self.config)
-        second = self._rows("asks_pending")[-1]["id"]
+        second = self._asks()[-1]["id"]
         self.assertNotEqual(second, first)
         self.assertIn(f"ask {second} ", reason["hookSpecificOutput"]["permissionDecisionReason"])
-        self.assertEqual(unattended.get_ask(first, self.config)["status"], "used")
+        self.assertIsNotNone(unattended.get_ask(first, self.config)["consumed_at"])
 
     # Finding B: the approval is checked against the engine and profile this resume launches, not the caller's copy.
     def test_resume_binds_the_approval_to_the_engine_it_launches(self) -> None:
@@ -1012,7 +1015,7 @@ class SecondReviewFixTest(UnattendedCase):
         self.assertEqual(out["permissionDecision"], "deny")
         self.assertIn("could not check", out["permissionDecisionReason"])
         self.assertNotIn("Gate-tier violations", out["permissionDecisionReason"])
-        self.assertEqual(self._rows("asks_pending")[-1]["rule"], "gate:error")
+        self.assertEqual(self._asks()[-1]["rule"], "gate:error")
 
 
 class GapFixTest(UnattendedCase):
@@ -1042,7 +1045,8 @@ class GapFixTest(UnattendedCase):
                                                 run_id="r", cue_id=None, chain_id=None, target_dir=self.project,
                                                 config=self.config)
         self.assertFalse(result["ok"])
-        self.assertEqual(unattended.get_ask(ask_id, self.config)["status"], "approved")
+        ask = unattended.get_ask(ask_id, self.config)
+        self.assertEqual((ask["consumed_at"], ask["approved"]), (None, 1))
 
     def test_a_substituted_command_word_is_unknown(self) -> None:
         for command in ("$(echo rm) -rf /", "`echo rm` -rf /", '"$(echo rm)" -rf /', "<(echo rm) -rf /", ">(cat) x"):
@@ -1090,7 +1094,7 @@ class DispatcherContractTest(UnattendedCase):
         self.assertEqual(unattended.run_denials(run_id, self.config), 1)
         self._bash("terraform destroy", dict(self.run_env, AGENT_WORKBENCH_RUN_ID=run_id))
         self.assertEqual(unattended.run_denials(run_id, self.config), 2)
-        self.assertEqual(self._rows("asks_pending")[-1]["run_id"], run_id)
+        self.assertEqual(self._asks()[-1]["run_id"], run_id)
 
 if __name__ == "__main__":
     unittest.main()

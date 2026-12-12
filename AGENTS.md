@@ -67,6 +67,7 @@ New machine? See **Harness setup** below to register the MCP and install the sta
 | `find_service_context` | locate repo + commands for a service name |
 | `rebuild_code_index` / `refresh_code_index` / `index_status` | manage the index |
 | `doctor_report` / `mcp_health` / `work_sources_status` | diagnostics |
+| `ask_file` / `ask_status` / `ask_list` / `ask_answer` / `ask_withdraw` | asks: a question for a human or crew member with a safe default (`do_not_run`, `do_not_send`, `hold`, `proceed`) and a deadline. `why_human` is required; `proceed` needs `outward=false` and `external=false` stated and is refused for outward actions; a prior decision comes back as `prior` instead of an ask. Non-blocking: check `ask_status`; in a cue run, `blocking=true` queues the task's continuation. A human answers from the bench or a terminal (`ask answer`); over MCP only the addressed member named by the server's `AGENT_WORKBENCH_MEMBER`, or a chat relay that stays unconfirmed. These checks stop accidents, not a determined same-user process. Readers `asks.list_asks`, `asks.get`; the bench answers with `asks.answer_ask` |
 
 ## Harness setup (per user machine)
 

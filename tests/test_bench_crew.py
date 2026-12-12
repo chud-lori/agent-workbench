@@ -240,11 +240,12 @@ class CrewReadTests(_ServerCase):
         self.assertIsInstance(rule["last_fired_at"], int)
         self.assertEqual([item["rule"] for item in self.get("/api/guard?decision=deny")["items"]], ["destructive"])
 
-    def test_guard_asks_show_without_the_asks_module(self) -> None:
-        data = self.get("/api/asks")
-        self.assertIn("not installed", data["note"])
-        ask = data["items"][0]
-        self.assertEqual((ask["store"], ask["tab"], ask["default_action"], ask["why_human"]), ("guard", "on_you", "skip", "irreversible delete"))
+    def test_guard_asks_show_from_the_asks_store(self) -> None:
+        ask = self.get("/api/asks")["items"][0]
+        self.assertEqual(
+            (ask["store"], ask["guard"], ask["tab"], ask["default_action"], ask["why_human"]),
+            ("asks", True, "on_you", "do_not_run", "irreversible delete"),
+        )
 
     def test_no_read_returns_a_secret(self) -> None:
         for path in (*self.LISTS, "/api/runs?status=all", "/api/queue?stage=all"):
@@ -527,16 +528,18 @@ class AllowedWriteTests(_WriteCase):
 
     def test_answer_a_guard_ask(self) -> None:
         response, data = self.assertOneAudit(
-            lambda: self.post("/api/actions/answer", {"id": self.ids["guard_ask"], "store": "guard", "approve": False}),
+            lambda: self.post("/api/actions/answer", {"id": self.ids["guard_ask"], "store": "asks", "approve": False}),
             "bench:answer", "log",
         )
         self.assertEqual(response.status, 200, data)
-        self.assertEqual(unattended.get_ask(self.ids["guard_ask"], self.config)["status"], "rejected")
-        again, _ = self.post("/api/actions/answer", {"id": self.ids["guard_ask"], "store": "guard", "approve": True})
+        ask = unattended.get_ask(self.ids["guard_ask"], self.config)
+        self.assertEqual((ask["status"], ask["approved"], ask["answered_via"]), ("resolved", 0, "bench"))
+        again, _ = self.post("/api/actions/answer", {"id": self.ids["guard_ask"], "store": "asks", "approve": True})
         self.assertEqual(again.status, 409)
 
     def test_answer_without_the_asks_module_is_501(self) -> None:
-        response, data = self.post("/api/actions/answer", {"id": 1, "store": "asks", "answer": "yes"})
+        with mock.patch.dict(sys.modules, {bench_crew.ASKS_MODULE: None}):
+            response, data = self.post("/api/actions/answer", {"id": 1, "store": "asks", "answer": "yes"})
         self.assertEqual(response.status, 501)
         self.assertIn("not installed", data["error"])
 
@@ -547,14 +550,18 @@ class AllowedWriteTests(_WriteCase):
                 lambda: self.post("/api/actions/answer", {"id": 3, "store": "asks", "answer": "yes, ship it"}), "bench:answer", "log"
             )
         self.assertEqual(response.status, 200, data)
-        asks.answer.assert_called_once_with(3, "yes, ship it", by="bench", via="bench", approve=None, config=self.config)
+        asks.answer.assert_called_once_with(
+            3, "yes, ship it", by="bench", via="bench", approve=None, config=self.config, bench_secret=self.server.ask_secret
+        )
 
     def test_a_guard_ask_in_the_asks_store_is_approved_or_rejected(self) -> None:
         asks = _fake_asks([])
         with mock.patch.dict(sys.modules, {bench_crew.ASKS_MODULE: asks}):
             response, data = self.post("/api/actions/answer", {"id": 7, "store": "asks", "approve": True})
             self.assertEqual(response.status, 200, data)
-            asks.answer.assert_called_once_with(7, None, by="bench", via="bench", approve=True, config=self.config)
+            asks.answer.assert_called_once_with(
+                7, None, by="bench", via="bench", approve=True, config=self.config, bench_secret=self.server.ask_secret
+            )
             asks.answer.side_effect = asks.AskError("ask 7 is already resolved")
             response, data = self.assertOneAudit(
                 lambda: self.post("/api/actions/answer", {"id": 7, "store": "asks", "approve": False}), "bench:answer", "deny"
