@@ -59,14 +59,22 @@ class InstallCuesTests(unittest.TestCase):
         return self.home / "Library" / "LaunchAgents"
 
     def test_local_mode_on_macos_replaces_the_notifier_with_the_tick_timer(self) -> None:
+        os.environ["PATH"] = "/opt/node/bin:/usr/bin"
         install_notify.install(self.home, "Darwin", self.run_stub)
+        notifier = plistlib.loads((self.agents() / "agent-workbench.notify-due.plist").read_bytes())
+        self.assertEqual(notifier["EnvironmentVariables"], {"AGENT_WORKBENCH_STATE_DIR": str(self.state)})
         self.assertTrue((self.agents() / "agent-workbench.notify-due.plist").exists())
-        install_notify.install_cues(self.home, "Darwin", "local", self.run_stub, self.which)
+        which = lambda name: "/opt/tools/claude" if name == "claude" else None
+        install_notify.install_cues(self.home, "Darwin", "local", self.run_stub, which)
         self.assertFalse((self.agents() / "agent-workbench.notify-due.plist").exists())
         tick = plistlib.loads((self.agents() / "agent-workbench.cue-tick.plist").read_bytes())
         self.assertEqual(tick["ProgramArguments"][-2:], ["cue", "tick"])
         self.assertEqual(tick["StartInterval"], 120)
-        self.assertEqual(tick["EnvironmentVariables"], {"AGENT_WORKBENCH_STATE_DIR": str(self.state)})
+        self.assertEqual(tick["EnvironmentVariables"], {
+            "AGENT_WORKBENCH_STATE_DIR": str(self.state),
+            "AGENT_WORKBENCH_CLAUDE_BIN": "/opt/tools/claude",
+            "PATH": "/opt/node/bin:/usr/bin",
+        })
         entries = json.loads((self.state / "crew" / "os-entries.json").read_text())
         self.assertEqual((entries["mode"], [entry["job"] for entry in entries["entries"]]), ("local", ["cue-tick"]))
         self.assertEqual((self.state / "crew" / "os-entries.json").stat().st_mode & 0o777, 0o600)
@@ -75,6 +83,31 @@ class InstallCuesTests(unittest.TestCase):
             install_notify.install(self.home, "Darwin", self.run_stub),
             ["the cue dispatcher notifies due reminders itself - nothing installed"],
         )
+
+    def test_a_missing_claude_is_reported(self) -> None:
+        changes = install_notify.install_cues(self.home, "Darwin", "local", self.run_stub, lambda name: None)
+        self.assertTrue(any(change.startswith("claude is not on PATH") for change in changes), changes)
+
+    def test_a_refused_dispatcher_json_is_replaced_not_trusted(self) -> None:
+        crew = self.state / "crew"
+        crew.mkdir(parents=True)
+        path = crew / "dispatcher.json"
+        for content, mode in ((json.dumps({"mode": "local", "claude": "/tmp/elsewhere/claude", "alert_argv": ["x"]}), 0o666), ("{not json", 0o600)):
+            path.write_text(content)
+            os.chmod(path, mode)
+            changes = install_notify.install_cues(self.home, "Darwin", "server", self.run_stub, self.which)
+            self.assertEqual(json.loads(path.read_text()), {"mode": "server"})
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(any("replaced with the mode alone" in change for change in changes), changes)
+
+    def test_an_accepted_dispatcher_json_keeps_its_settings(self) -> None:
+        crew = self.state / "crew"
+        crew.mkdir(parents=True)
+        path = crew / "dispatcher.json"
+        path.write_text(json.dumps({"mode": "local", "max_concurrent": 3}))
+        os.chmod(path, 0o600)
+        install_notify.install_cues(self.home, "Darwin", "server", self.run_stub, self.which)
+        self.assertEqual(json.loads(path.read_text()), {"mode": "server", "max_concurrent": 3})
 
     def test_server_mode_on_macos_keeps_the_loop_alive(self) -> None:
         install_notify.install_cues(self.home, "Darwin", "server", self.run_stub, self.which)

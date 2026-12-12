@@ -44,6 +44,9 @@ INTERVAL_SECONDS = 300
 CRON_MARK = "# agent-workbench notify-due"
 # The job runs outside the shell profile, so a custom state dir has to travel with it.
 PASSED_ENV = ("AGENT_WORKBENCH_STATE_DIR",)
+CLAUDE_BIN_ENV = "AGENT_WORKBENCH_CLAUDE_BIN"
+# The dispatcher launches claude, and the scheduler's own PATH may not reach it or the runtime it needs.
+DISPATCHER_ENV = (CLAUDE_BIN_ENV, "PATH")
 
 Runner = Callable[..., subprocess.CompletedProcess]
 
@@ -84,8 +87,9 @@ def _command(job: Job = NOTIFY) -> list[str]:
     return [sys.executable, str(WORKBENCH / "run_cli.py"), *job.args]
 
 
-def _env() -> dict[str, str]:
-    return {name: os.environ[name] for name in PASSED_ENV if os.environ.get(name)}
+def _env(job: Job = NOTIFY) -> dict[str, str]:
+    names = PASSED_ENV + (DISPATCHER_ENV if job is not NOTIFY else ())
+    return {name: os.environ[name] for name in names if os.environ.get(name)}
 
 
 def _state_dir() -> Path:
@@ -132,6 +136,11 @@ def install_cues(
 ) -> list[str]:
     """Install the dispatcher jobs for one mode, take out the other mode's and the notifier, and record them."""
     changes: list[str] = []
+    claude = os.environ.get(CLAUDE_BIN_ENV) or which("claude")
+    if claude:
+        os.environ[CLAUDE_BIN_ENV] = os.path.abspath(claude)
+    else:
+        changes.append(f"claude is not on PATH - set {CLAUDE_BIN_ENV} to its full path and run this again; no run can start without it")
     for job in ALL_JOBS:
         if job not in MODE_JOBS[mode]:
             changes += remove(home, system, run, which, job)
@@ -142,7 +151,7 @@ def install_cues(
         lingered = run(["loginctl", "enable-linger"])
         if lingered.returncode != 0:
             changes.append(f"loginctl enable-linger failed: {(lingered.stderr or '').strip()}")
-    _write_settings_mode(mode)
+    changes += _write_settings_mode(mode)
     _write_entries(mode, entries(home, system, run, which, MODE_JOBS[mode]))
     return changes
 
@@ -173,8 +182,8 @@ def _plist(job: Job) -> bytes:
         spec.update(KeepAlive={"SuccessfulExit": False}, RunAtLoad=True)
     else:
         spec["StartInterval"] = job.interval
-    if _env():
-        spec["EnvironmentVariables"] = _env()
+    if _env(job):
+        spec["EnvironmentVariables"] = _env(job)
     return plistlib.dumps(spec)
 
 
@@ -221,7 +230,7 @@ def _systemd_quote(value: str) -> str:
 
 def _units(job: Job) -> dict[str, str]:
     """File name to content for a job's systemd user units."""
-    env_lines = "".join(f"Environment={_systemd_quote(f'{k}={v}')}\n" for k, v in _env().items())
+    env_lines = "".join(f"Environment={_systemd_quote(f'{k}={v}')}\n" for k, v in _env(job).items())
     exec_start = f"ExecStart={' '.join(_systemd_quote(arg) for arg in _command(job))}\n"
     if job.interval is None:
         # KillMode=process: a restart of the loop leaves its runs alone; the next tick reaps them.
@@ -271,7 +280,7 @@ def _remove_systemd(home: Path, run: Runner, job: Job = NOTIFY) -> list[str]:
 
 
 def _cron_line(job: Job = NOTIFY) -> str:
-    env = " ".join(f"{k}={shlex.quote(v)}" for k, v in _env().items())
+    env = " ".join(f"{k}={shlex.quote(v)}" for k, v in _env(job).items())
     command = " ".join(shlex.quote(arg) for arg in _command(job))
     minutes = max(1, (job.interval or 60) // 60)
     line = f"*/{minutes} * * * * {env + ' ' if env else ''}{command} >>{shlex.quote(str(_log_path(job)))} 2>&1"
@@ -337,14 +346,23 @@ def _write_private(path: Path, data: dict) -> None:
     os.replace(tmp, path)
 
 
-def _write_settings_mode(mode: str) -> None:
+def _write_settings_mode(mode: str) -> list[str]:
+    """Set the mode in dispatcher.json. A file the dispatcher would refuse is replaced, never copied into a trusted one."""
     path = _crew_dir() / "dispatcher.json"
     try:
-        settings = json.loads(path.read_text())
+        info = path.stat()
+        settings = json.loads(path.read_text()) if info.st_uid == os.getuid() and not info.st_mode & 0o077 else None
     except FileNotFoundError:
+        settings = {}
+    except (OSError, ValueError):
+        settings = None
+    changes = []
+    if not isinstance(settings, dict):
+        changes.append(f"{path} was not owned by you with mode 0600, or did not parse - replaced with the mode alone")
         settings = {}
     settings["mode"] = mode
     _write_private(path, settings)
+    return changes
 
 
 def _sha(data: bytes) -> str:
