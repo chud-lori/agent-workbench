@@ -37,7 +37,7 @@ if ! . "$WORKBENCH/harness/hooks/lib/hook-input.sh"; then
 fi
 read_hook_input
 if [ -z "${AGENT_WORKBENCH_UNATTENDED:-}${AGENT_WORKBENCH_CREW:-}" ]; then
-    case "$HOOK_PAYLOAD" in *commit*) ;; *) [ -s "$PATTERNS_FILE" ] || exit 0 ;; esac
+    case "$HOOK_PAYLOAD" in *commit*|*ask*answer*) ;; *) [ -s "$PATTERNS_FILE" ] || exit 0 ;; esac
 fi
 
 # A heredoc inside $(...) trips old bash parsers, so the program lives in a function.
@@ -53,6 +53,8 @@ import subprocess
 import sys
 
 UNATTENDED = os.environ.get("AGENT_WORKBENCH_UNATTENDED") == "1"
+# The workbench CLI answering an ask: only a human answers one, from the bench or their own terminal.
+ASK_ANSWER = re.compile(r"((run_cli\.py|agent[_-]workbench|\baw\b|\$\{?AW\b)[^;&|\n]*?\bask\s+answer\b)|\basks\.answer\b")
 SERVER = UNATTENDED or bool(os.environ.get("AGENT_WORKBENCH_CREW"))
 EVENT = "PreToolUse"
 
@@ -161,6 +163,13 @@ def decide():
         return None, None, None
     cwd = payload.get("cwd") or os.getcwd()
     scope = os.environ.get("AGENT_WORKBENCH_RUN_ID") or payload.get("session_id") or ""
+
+    if ASK_ANSWER.search(command):
+        # Not through deny(): an unattended deny files an ask, and this one has nothing a human could approve.
+        return {"hookSpecificOutput": {"hookEventName": EVENT, "permissionDecision": "deny", "permissionDecisionReason": (
+            "agent-workbench guard: an agent does not answer asks. A human answers from the bench or their own "
+            "terminal; a crew member the ask is addressed to uses ask_answer."
+        )}}, "ask:self-answer", "deny"
 
     approved = os.environ.get("AGENT_WORKBENCH_APPROVED_SHA256")
     if UNATTENDED and approved and approved == hashlib.sha256(command.encode()).hexdigest():

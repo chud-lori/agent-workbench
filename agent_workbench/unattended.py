@@ -44,21 +44,11 @@ WEBFETCH_RULE = re.compile(r"WebFetch\(domain:(?!\*\))[A-Za-z0-9*.-]+\)")
 DOMAIN = re.compile(r"(\*\.)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+")
 MEMORY = re.compile(r"[1-9][0-9]*[KMGT]?")
 
-ASKS_SCHEMA = (
-    "create table if not exists asks_pending("
-    "id integer primary key, created_at text not null, source text not null, run_id text, session_id text, "
-    "cue_id text, chain_id text, rule text, cmd_sha256 text, question text not null, why_human text not null, "
-    "default_action text not null, approval_hash text not null, action_json text, status text not null, "
-    "answered_at text, dedupe text unique)"
-)
 COUNTERS_SCHEMA = (
     "create table if not exists guard_counters("
     "scope text not null, key text not null, window_start real not null, count integer not null, "
     "primary key(scope, key))"
 )
-# The asks feature widens this; a guarded action defaults to not running it.
-DEFAULT_ACTIONS = ("skip", "wait")
-ASK_STATUSES = ("open", "approved", "rejected", "void")
 MAX_RUN_DENIALS = 3
 CLAIM_LIVE_SECONDS = 30 * 60
 READ_RATE_N = 100
@@ -88,7 +78,6 @@ def _now() -> str:
 def _ledger(config: WorkbenchConfig) -> sqlite3.Connection:
     config.workbench_home.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(config.workbench_home / "ledger.sqlite", timeout=DB_TIMEOUT_S)
-    conn.execute(ASKS_SCHEMA)
     conn.execute(COUNTERS_SCHEMA)
     return conn
 
@@ -591,78 +580,52 @@ def file_ask(
     chain_id: str | None = None,
     config: WorkbenchConfig | None = None,
 ) -> int:
-    """Open an ask in asks_pending and return its id; an open ask for the same (run, rule, cmd_sha256) is reused.
+    """Open an ask bound to approval_hash and return its id; an open ask for the same (run, rule, cmd_sha256) is reused."""
+    from . import asks
 
-    The interim store for the asks feature, which takes these rows over as they are.
-    """
-    if not why_human.strip():
-        raise ValueError("an ask needs why_human")
-    if default_action not in DEFAULT_ACTIONS:
-        raise ValueError(f"default_action must be one of {DEFAULT_ACTIONS}")
-    from .redaction import redact
-
-    dedupe = "\0".join((run_id or session_id or "", rule or "", cmd_sha256 or approval_hash))
-    conn = _ledger(config or default_config())
-    try:
-        with conn:
-            conn.execute(
-                "insert into asks_pending(created_at, source, run_id, session_id, cue_id, chain_id, rule, cmd_sha256, "
-                "question, why_human, default_action, approval_hash, action_json, status, dedupe) "
-                "values(?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?) on conflict(dedupe) do nothing",
-                (_now(), source, run_id, session_id, cue_id, chain_id, rule, cmd_sha256, redact(question), why_human,
-                 default_action, approval_hash, json.dumps(action, sort_keys=True) if action is not None else None, dedupe),
-            )
-            return conn.execute("select id from asks_pending where dedupe=?", (dedupe,)).fetchall()[0][0]
-    finally:
-        conn.close()
+    return asks.file_guard(
+        question, why_human, default_action, approval_hash, action=action, source=source, rule=rule,
+        cmd_sha256=cmd_sha256, run_id=run_id, session_id=session_id, cue_id=cue_id, chain_id=chain_id, config=config,
+    )
 
 
 def get_ask(ask_id: int, config: WorkbenchConfig | None = None) -> dict[str, Any] | None:
-    conn = _ledger(config or default_config())
-    conn.row_factory = sqlite3.Row
-    try:
-        row = conn.execute("select * from asks_pending where id=?", (ask_id,)).fetchone()
-    finally:
-        conn.close()
-    return dict(row) if row else None
+    from . import asks
+
+    return asks.get(ask_id, config)
 
 
 def answer_ask(ask_id: int, approve: bool, config: WorkbenchConfig | None = None) -> bool:
-    """Record a human's answer to an open ask."""
-    conn = _ledger(config or default_config())
+    """Record a human's approval or rejection from the CLI; False when the ask is not open."""
+    import getpass
+
+    from . import asks
+
     try:
-        with conn:
-            return bool(conn.execute(
-                "update asks_pending set status=?, answered_at=? where id=? and status='open'",
-                ("approved" if approve else "rejected", _now(), ask_id),
-            ).rowcount)
-    finally:
-        conn.close()
+        asks.answer(ask_id, None, by=getpass.getuser(), via="cli", approve=approve, config=config)
+    except asks.AskError:
+        return False
+    return True
 
 
 def verify_approval(ask_id: int, action: dict, config: WorkbenchConfig | None = None) -> tuple[bool, int]:
-    """(True, ask_id) when the approved ask covers exactly this action; otherwise (False, id of the ask to wait on).
+    """(True, ask_id) the one time an approved ask covers exactly this action; otherwise (False, id of the ask to wait on).
 
-    A changed action voids the approval and files a new ask for what would run now.
+    A changed action, or an approval already used, files a new ask for what would run now.
     """
+    from . import asks
+
     config = config or default_config()
-    ask = get_ask(ask_id, config)
-    if ask is None:
-        raise ValueError(f"no ask {ask_id}")
-    if ask["status"] != "approved":
-        return False, ask_id
     digest = approval_hash(action)
-    if digest == ask["approval_hash"]:
+    verdict = asks.approval(ask_id, digest, config)
+    if verdict == "ok":
         return True, ask_id
-    conn = _ledger(config)
-    try:
-        with conn:
-            conn.execute("update asks_pending set status='void', dedupe=null where id=?", (ask_id,))
-    finally:
-        conn.close()
+    if verdict in ("open", "rejected"):
+        return False, ask_id
+    ask = asks.get(ask_id, config)
     new_id = file_ask(
         ask["question"], ask["why_human"], ask["default_action"], digest, action=action, source=ask["source"],
-        rule=ask["rule"], cmd_sha256=ask["cmd_sha256"], run_id=ask["run_id"], session_id=ask["session_id"],
+        rule=ask["rule"], cmd_sha256=ask["cmd_sha256"], run_id=ask["run_id"], session_id=ask["asked_session_id"],
         cue_id=ask["cue_id"], chain_id=ask["chain_id"], config=config,
     )
     return False, new_id

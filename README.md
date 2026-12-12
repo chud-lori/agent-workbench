@@ -102,7 +102,7 @@ Twenty-six tools, each with a CLI twin. The reference below mirrors the `TOOLS` 
 - `doctor_report` (CLI `doctor`) - findings from five scans: MCP configs, permission allowlists, secrets on disk, oversized state, stale doc paths
 - `mcp_health` / `work_sources_status` (CLI `mcp-check` / `work-sources`) - MCP config checks / connector sidecar health, with no secrets printed
 
-Six CLI commands have no MCP twin: `cue` (the cue dispatcher), `context` summarises one path, `recall-brief` returns the compact note lines the prompt hook injects, `reminders-brief` returns the lines for due reminders, `notify-due` shows a desktop notification for each reminder that fell due since its last run (what `setup.sh --notify` schedules), and `mcp-server` is what the MCP registration runs.
+Six CLI commands have no MCP twin: `cue` (the cue dispatcher; `ask` has the `ask_*` tools), `context` summarises one path, `recall-brief` returns the compact note lines the prompt hook injects, `reminders-brief` returns the lines for due reminders, `notify-due` shows a desktop notification for each reminder that fell due since its last run (what `setup.sh --notify` schedules), and `mcp-server` is what the MCP registration runs.
 
 ## Hooks (Claude Code)
 
@@ -258,6 +258,22 @@ The brain is opened with SQLite `mode=ro`, and so are the code index and the ses
 | `doc_dead_paths` | the doctor's stale doc path scan | weekly |
 
 `stores` lists every place the workbench keeps knowledge, grouped as brain, rules, harness and playbooks: what each answers, who writes and reads it, when, its path, size and item count.
+
+## Asks
+
+When an agent needs a human it files an ask instead of stalling at a prompt: the question, why a human must decide, a safe default, and a deadline.
+
+```bash
+python3 run_cli.py ask list --tab on_you      # waiting on you; each shows "If no answer by <time>: <default>"
+python3 run_cli.py ask answer 12 "use release-2"
+python3 run_cli.py ask answer 13 --approve    # a guard ask: approves that exact action, once
+```
+
+- MCP `ask_file` needs `why_human` (authority, a missing fact, taste, something irreversible); without it the agent is told to decide itself. The default is `do_not_run`, `do_not_send`, `hold` or `proceed`, and `proceed` is refused for anything that reaches other people or came from outside.
+- A stored decision that may already answer the question comes back as `prior` and nothing is filed.
+- At the deadline the default applies and the ask turns `unconfirmed`. The asking session sees the answer or the default on its next prompt, and a queue item with `when={"ask": N}` starts with it.
+- Reminders ride on `notify-due`: at filing, +1 h, +4 h, daily at 09:00 and 30 min before the deadline, never 20:00 to 08:00.
+- Over MCP, `ask_answer` is for a crew member the ask names, or for relaying chat; a sender not in `.state/crew/answerers.json` lands `unconfirmed`. The guard denies `ask answer` inside agent sessions.
 
 ## Optional: connector sidecar
 

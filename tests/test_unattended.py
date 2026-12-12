@@ -136,8 +136,11 @@ class UnattendedCase(unittest.TestCase):
                    "tool_input": {"command": command}, "cwd": str(self.project)}
         return self._hook(GUARD, payload, extra)
 
-    def _rows(self, table: str) -> list[dict]:
-        path = self.state / "ledger.sqlite"
+    def _asks(self) -> list[dict]:
+        return self._rows("asks", "crew.sqlite")
+
+    def _rows(self, table: str, db: str = "ledger.sqlite") -> list[dict]:
+        path = self.state / db
         if not path.exists():
             return []
         conn = sqlite3.connect(path)
@@ -280,27 +283,27 @@ class GuardHookTest(UnattendedCase):
     def test_unattended_destructive_command_is_denied_with_an_ask(self) -> None:
         out = self._bash("git push --force origin main", self.run_env)["hookSpecificOutput"]
         self.assertEqual(out["permissionDecision"], "deny")
-        asks = self._rows("asks_pending")
+        asks = self._asks()
         self.assertEqual(len(asks), 1)
         self.assertIn(f"ask {asks[0]['id']}", out["permissionDecisionReason"])
         self.assertIn("do not retry", out["permissionDecisionReason"])
         self.assertEqual((asks[0]["run_id"], asks[0]["cue_id"], asks[0]["chain_id"], asks[0]["source"]),
                          ("run-1", "42", "chain-a", "guard"))
-        self.assertEqual(asks[0]["default_action"], "skip")
+        self.assertEqual(asks[0]["default_action"], "do_not_run")
         events = self._rows("guard_events")
         self.assertEqual([(e["rule"], e["decision"], e["run_id"], e["cue_id"], e["chain_id"]) for e in events],
                          [("destructive:git-force-push", "deny", "run-1", "42", "chain-a")])
 
     def test_interactive_session_keeps_todays_behaviour_for_the_destructive_set(self) -> None:
         self.assertIsNone(self._bash("git push --force origin main"))
-        self.assertEqual(self._rows("asks_pending"), [])
+        self.assertEqual(self._asks(), [])
 
     def test_a_pattern_ask_becomes_a_deny_with_an_ask_when_unattended(self) -> None:
         interactive = self._bash("psql -h prod-db.example")["hookSpecificOutput"]
         self.assertEqual(interactive["permissionDecision"], "ask")
         unattended_out = self._bash("psql -h prod-db.example", self.run_env)["hookSpecificOutput"]
         self.assertEqual(unattended_out["permissionDecision"], "deny")
-        self.assertEqual(len(self._rows("asks_pending")), 1)
+        self.assertEqual(len(self._asks()), 1)
         self.assertEqual([e["decision"] for e in self._rows("guard_events")], ["ask", "deny"])
 
     def test_every_unattended_deny_has_an_event_and_an_ask(self) -> None:
@@ -308,12 +311,12 @@ class GuardHookTest(UnattendedCase):
             self._bash(command, self.run_env)
         denies = [e for e in self._rows("guard_events") if e["decision"] == "deny"]
         self.assertEqual(len(denies), 3)
-        self.assertEqual({a["rule"] for a in self._rows("asks_pending")}, {e["rule"] for e in denies})
+        self.assertEqual({a["rule"] for a in self._asks()}, {e["rule"] for e in denies})
 
     def test_a_repeat_reuses_the_ask(self) -> None:
         first = self._bash("terraform destroy", self.run_env)["hookSpecificOutput"]["permissionDecisionReason"]
         second = self._bash("terraform destroy", self.run_env)["hookSpecificOutput"]["permissionDecisionReason"]
-        self.assertEqual(len(self._rows("asks_pending")), 1)
+        self.assertEqual(len(self._asks()), 1)
         self.assertEqual(first, second)
 
     def test_the_third_deny_in_a_run_ends_it(self) -> None:
@@ -368,7 +371,7 @@ class PermissionRequestTest(UnattendedCase):
     def test_unattended_prompt_becomes_a_deny_and_an_ask(self) -> None:
         out = self._hook(PERMISSION, self.PAYLOAD, self.run_env)["hookSpecificOutput"]
         self.assertEqual(out["decision"]["behavior"], "deny")
-        ask = self._rows("asks_pending")[0]
+        ask = self._asks()[0]
         self.assertIn(f"ask {ask['id']}", out["decision"]["message"])
         self.assertEqual((ask["rule"], ask["cue_id"]), ("permission:Bash", "42"))
         self.assertEqual([(e["hook"], e["rule"], e["decision"]) for e in self._rows("guard_events")],
@@ -376,7 +379,7 @@ class PermissionRequestTest(UnattendedCase):
 
     def test_interactive_prompt_is_left_alone(self) -> None:
         self.assertIsNone(self._hook(PERMISSION, self.PAYLOAD))
-        self.assertEqual(self._rows("asks_pending"), [])
+        self.assertEqual(self._asks(), [])
 
     def test_a_failure_still_denies(self) -> None:
         out = self._hook(PERMISSION, "{broken", self.run_env)["hookSpecificOutput"]
@@ -423,7 +426,7 @@ class CrewGuardTest(UnattendedCase):
         target = self.project / "app.py"
         ledger.claim_path(OTHER, str(target), self.config)
         self._edit(SID, target, self.run_env)
-        self.assertEqual(self._rows("asks_pending")[0]["rule"], "crew:claim")
+        self.assertEqual(self._asks()[0]["rule"], "crew:claim")
 
     def test_outside_a_crew_nothing_blocks(self) -> None:
         payload = {"session_id": SID, "tool_name": "Edit", "tool_input": {"file_path": "x.py"}}
@@ -439,7 +442,7 @@ class CrewGuardTest(UnattendedCase):
         self.assertIsNone(self._hook(CREW_GUARD, payload, self.run_env))
         out = self._hook(CREW_GUARD, payload, self.run_env)["hookSpecificOutput"]
         self.assertEqual(out["permissionDecision"], "deny")
-        self.assertEqual(self._rows("asks_pending")[0]["rule"], "rate:read")
+        self.assertEqual(self._asks()[0]["rule"], "rate:read")
 
     def test_read_rate_window_restarts(self) -> None:
         self.assertEqual(unattended.bump("s", "read", 60, self.config), 1)
@@ -487,7 +490,7 @@ class ApprovalTest(UnattendedCase):
         ok, new_id = unattended.verify_approval(ask_id, grown, self.config)
         self.assertFalse(ok)
         self.assertNotEqual(new_id, ask_id)
-        self.assertEqual(unattended.get_ask(ask_id, self.config)["status"], "void")
+        self.assertEqual(unattended.get_ask(ask_id, self.config)["resolution"], "superseded")
         fresh = unattended.get_ask(new_id, self.config)
         self.assertEqual((fresh["status"], fresh["approval_hash"]), ("open", unattended.approval_hash(grown)))
 
@@ -571,8 +574,8 @@ class ReadinessTest(UnattendedCase):
         out = subprocess.run(argv, cwd=self.project, env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(out.returncode, 0, out.stderr)
         steps = json.loads(log.read_text())
-        ask = self._rows("asks_pending")[0]
-        self.assertEqual((ask["cue_id"], ask["run_id"], ask["session_id"]), ("11", "run-7", SID))
+        ask = self._asks()[0]
+        self.assertEqual((ask["cue_id"], ask["run_id"], ask["asked_session_id"]), ("11", "run-7", SID))
         self.assertIn(f"ask {ask['id']}", steps[0]["decision"]["permissionDecisionReason"])
         self.assertIsNone(steps[1]["decision"])
 

@@ -22,6 +22,11 @@ read_hook_input
 # Due reminders come first and ignore the prompt text: one indexed query, at most 10 lines.
 python3 "$WORKBENCH/run_cli.py" reminders-brief 2>>"$HOOK_ERROR_LOG" || true
 
+# Answers to asks this session filed, each shown once; no crew store means no asks, so no Python start.
+if [ -n "$HOOK_SESSION_ID" ] && [ -f "${AGENT_WORKBENCH_STATE_DIR:-$WORKBENCH/.state}/crew.sqlite" ]; then
+    python3 "$WORKBENCH/run_cli.py" ask brief --session "$HOOK_SESSION_ID" 2>>"$HOOK_ERROR_LOG" || true
+fi
+
 # Extract .prompt from the hook payload; empty on any parse failure.
 prompt="$(python3 - <<'EOF' 2>/dev/null || true
 import json

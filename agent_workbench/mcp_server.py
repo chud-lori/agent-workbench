@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from typing import Any, Callable
 
+from . import asks
 from .activity import recent_activity
 from .brain import amend, export, forget, get_notes, promote, recall, remember, resolve, snooze
 from .code_index import code_search, codebase_overview, index_status, rebuild_index, refresh_index
@@ -357,6 +359,81 @@ TOOLS: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
         },
     },
+    "ask_file": {
+        "description": (
+            "Ask a human (or a crew member) a question you cannot settle yourself, with a safe default applied if "
+            "nobody answers by the deadline. why_human is required: name what you cannot decide (authority, a missing "
+            "fact, taste, something irreversible); if none applies, decide it yourself. default_action proceed is "
+            "refused for actions that reach other people (send, post, merge, invite, publish) or came from outside. "
+            "When a stored decision or rule may already answer it, nothing is filed and `prior` lists them. "
+            "The call never blocks: carry on and check ask_status, or with blocking=true end your turn."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string"},
+                "why_human": {"type": "string"},
+                "default_action": {"type": "string", "enum": list(asks.DEFAULT_ACTIONS)},
+                "deadline": {"type": "string", "description": "Absolute ISO datetime (local unless it has an offset) or a date (09:00 local); resolve relative phrases yourself"},
+                "context": {"type": "string"},
+                "refs": {"type": "array", "items": {"type": "string"}, "description": "Sources: ticket keys, file paths, docs, channel + date. Required when durable"},
+                "on": {"type": "string", "description": "human (default) or a crew member's name"},
+                "blocking": {"type": "boolean"},
+                "durable": {"type": "boolean", "description": "Store the answer as a decision note"},
+                "outward": {"type": "boolean", "description": "The action reaches other people"},
+                "external": {"type": "boolean", "description": "The action was prompted by outside content"},
+                "session_id": {"type": "string", "description": "This session's id, printed at session start, so the prompt hook can show you the answer"},
+                "repo": {"type": "string"},
+                "ask_anyway": {"type": "boolean", "description": "File even though `prior` came back"},
+            },
+            "required": ["question", "why_human", "default_action", "deadline"],
+            "additionalProperties": False,
+        },
+    },
+    "ask_status": {
+        "description": "Read-only. An ask's state, its answer or the default applied, and the line a wake carries.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "integer"}},
+            "required": ["id"],
+            "additionalProperties": False,
+        },
+    },
+    "ask_list": {
+        "description": "Read-only. Asks newest first; tab on_you (open, for a human), others (open, for members), unconfirmed or resolved.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"tab": {"type": "string", "enum": list(asks.TABS)}, "limit": {"type": "integer"}},
+            "additionalProperties": False,
+        },
+    },
+    "ask_answer": {
+        "description": (
+            "Answer an ask as a crew member it is addressed to (via=member, by=your member name), or relay a chat "
+            "answer (via=chat, by=the sender). A sender not on the answerers allowlist lands unconfirmed. Asks for a "
+            "human and guard approvals cannot be answered as a member."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "answer": {"type": "string"},
+                "via": {"type": "string", "enum": ["member", "chat"]},
+                "by": {"type": "string"},
+            },
+            "required": ["id", "answer", "via", "by"],
+            "additionalProperties": False,
+        },
+    },
+    "ask_withdraw": {
+        "description": "Withdraw an open ask you filed and no longer need; by is the asked_by it was filed under.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "integer"}, "by": {"type": "string"}},
+            "required": ["id", "by"],
+            "additionalProperties": False,
+        },
+    },
 }
 
 
@@ -422,6 +499,11 @@ def serve() -> int:
         "brain_health": lambda args: brain_health(checks=args.get("checks") or (WEEKLY_CHECKS if args.get("weekly") else None)),
         "guard_report": lambda args: guard_report(default_config()),
         "work_sources_status": lambda args: work_sources_status(default_config()),
+        "ask_file": lambda args: _asks(_ask_file, args),
+        "ask_status": lambda args: _asks(lambda a: asks.status(a.get("id", 0), default_config()), args),
+        "ask_list": lambda args: _asks(lambda a: asks.list_asks(default_config(), a.get("tab"), a.get("limit", 100)), args),
+        "ask_answer": lambda args: _asks(_ask_answer, args),
+        "ask_withdraw": lambda args: _asks(lambda a: asks.withdraw(a.get("id", 0), a.get("by", ""), default_config()), args),
     }
     for line in sys.stdin:
         if not line.strip():
@@ -489,6 +571,31 @@ def _handle_request(request: dict[str, Any], handlers: dict[str, ToolHandler]) -
             },
         }
     return _error(request_id, -32601, f"Method not found: {method}")
+
+
+def _asks(call: ToolHandler, args: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return call(args)
+    except asks.AskError as exc:
+        return {"error": str(exc)}
+
+
+def _ask_file(args: dict[str, Any]) -> dict[str, Any]:
+    return asks.file(
+        args.get("question", ""), args.get("why_human", ""), args.get("default_action", ""), args.get("deadline", ""),
+        context=args.get("context"), refs=args.get("refs"), on=args.get("on", "human"),
+        blocking=bool(args.get("blocking")), durable=bool(args.get("durable")), outward=bool(args.get("outward")),
+        external=bool(args.get("external")), asked_by=os.environ.get("AGENT_WORKBENCH_RUN_ID") or args.get("session_id"),
+        session_id=args.get("session_id"), repo=args.get("repo"), ask_anyway=bool(args.get("ask_anyway")),
+        config=default_config(),
+    )
+
+
+def _ask_answer(args: dict[str, Any]) -> dict[str, Any]:
+    # The bench and the CLI are the human channels; an agent cannot claim them.
+    if args.get("via") not in ("member", "chat"):
+        return {"error": "over MCP an ask is answered via member or chat"}
+    return asks.answer(args.get("id", 0), args.get("answer", ""), by=args.get("by", ""), via=args["via"], config=default_config())
 
 
 def _brain_recall(args: dict[str, Any]) -> dict[str, Any]:
