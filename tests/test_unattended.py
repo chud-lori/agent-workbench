@@ -734,6 +734,63 @@ class ReviewFixTest(UnattendedCase):
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
         self.assertIsNone(self._bash("echo fine", self.run_env))
 
+    def test_a_guard_that_fails_closed_on_locked_stores_denies_inside_the_hook_timeout(self) -> None:
+        stubs = self.root / "slowbin"
+        stubs.mkdir()
+        (stubs / "git").write_text("#!/bin/sh\nsleep 6\n")
+        (stubs / "git").chmod(0o755)
+        asks._open(self.config).close()
+        holder = subprocess.Popen(
+            [sys.executable, "-c", (
+                "import sqlite3, sys, time\n"
+                "sys.path.insert(0, sys.argv[2])\n"
+                "import guard_log\n"
+                "from pathlib import Path\n"
+                "guard_log.connect(Path(sys.argv[1])).close()\n"
+                "held = [sqlite3.connect(f'{sys.argv[1]}/{name}', isolation_level=None) for name in ('crew.sqlite', 'ledger.sqlite')]\n"
+                "for conn in held:\n"
+                "    conn.execute('begin exclusive')\n"
+                "print('locked', flush=True)\n"
+                "time.sleep(30)\n"
+            ), str(self.state), str(HOOKS / "lib")],
+            stdout=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline().strip(), "locked")
+        # The crew guard's spawn check hangs until the alarm, the way a slow store would.
+        copy = _copy_workbench(self.root / "slow", "")
+        (copy / "agent_workbench" / "subagent_caps.py").write_text(
+            "import time\nRULE = 'subagent:cap'\n\ndef spawn_check(run_id, profile):\n    time.sleep(30)\n"
+        )
+        calls = (
+            (GUARD, {"tool_name": "Bash", "tool_input": {"command": "git commit -m 'ship it'"}}),
+            (copy / "harness" / "hooks" / "crew-guard.sh", {"tool_name": "Agent", "tool_input": {"prompt": "go"}}),
+        )
+        for script, call in calls:
+            with self.subTest(script=script.name):
+                started = time.monotonic()
+                out = self._hook(script, {"session_id": SID, "cwd": str(self.project), **call}, self.run_env,
+                                 path=f"{stubs}:{os.environ['PATH']}")
+                self.assertLess(time.monotonic() - started, 9.5)
+                self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_a_slow_guard_log_cannot_hold_the_hook_past_its_timeout(self) -> None:
+        copy = _copy_workbench(self.root / "slowlog", "")
+        with (copy / "harness" / "hooks" / "lib" / "guard_log.py").open("a") as handle:
+            handle.write("\n\ndef log_event(*args, **kwargs):\n    time.sleep(30)\n")
+        calls = (
+            ("pretooluse-guard.sh", {"tool_name": "Bash", "tool_input": {"command": "psql -h prod-db.example"}}),
+            ("crew-guard.sh", {"tool_name": "Write", "tool_input": {"file_path": str(self.state / "x"), "content": ""}}),
+        )
+        for script, call in calls:
+            with self.subTest(script=script):
+                started = time.monotonic()
+                out = self._hook(copy / "harness" / "hooks" / script, {"session_id": SID, "cwd": str(self.project), **call},
+                                 self.run_env)
+                self.assertLess(time.monotonic() - started, 9.5)
+                self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
     def test_a_commit_gate_that_hangs_or_fails_denies_unattended(self) -> None:
         for name, gate in (("hangs", "import time\ntime.sleep(30)\n"), ("fails", "import sys\nsys.exit(2)\n")):
             with self.subTest(gate=name):

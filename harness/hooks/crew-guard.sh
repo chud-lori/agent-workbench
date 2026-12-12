@@ -24,13 +24,17 @@ import json
 import os
 import signal
 import sys
+import time
 
+START = time.monotonic()
 UNATTENDED = os.environ.get("AGENT_WORKBENCH_UNATTENDED") == "1"
 CREW = os.environ.get("AGENT_WORKBENCH_CREW") or ""
 EVENT = "PreToolUse"
 EDITS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 READS = ("Read", "Grep", "Glob")
 SPAWNS = ("Agent", "Task")
+# Telemetry stops by then, so the hook ends inside Claude Code's 10 s.
+RECORD_BY_S = 8.5
 try:
     sys.stderr = open(os.environ["HOOK_ERROR_LOG"], "a", encoding="utf-8")
 except OSError:
@@ -117,26 +121,29 @@ except (Exception, GuardTimeout) as exc:
     signal.alarm(0)
     print(f"crew-guard: failed closed: {exc!r}", file=sys.stderr)
     rule, decision, detail = "guard:error", "deny", None
-    try:
-        from agent_workbench import unattended
-
-        output = unattended.unattended_deny(EVENT, rule, f"the guard failed ({type(exc).__name__})", payload)
-    except Exception:
-        output = {"hookSpecificOutput": {"hookEventName": EVENT, "permissionDecision": "deny", "permissionDecisionReason": (
-            f"agent-workbench guard failed in an unattended run ({type(exc).__name__}), so the call is refused."
-        )}}
+    # No ask: filing one waits on the stores that may be why the guard failed.
+    output = {"hookSpecificOutput": {"hookEventName": EVENT, "permissionDecision": "deny", "permissionDecisionReason": (
+        f"agent-workbench guard failed in an unattended run ({type(exc).__name__}), so the call is refused."
+    )}}
 signal.alarm(0)
 if output:
     print(json.dumps(output))
-    sys.stdout.flush()
+sys.stdout.flush()
+# The decision is out; nothing after this may write to it.
+os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
 if rule:
     try:
+        if UNATTENDED:
+            signal.setitimer(signal.ITIMER_REAL, max(RECORD_BY_S - (time.monotonic() - START), 0.01))
         sys.path.insert(0, os.environ["GUARD_LIB"])
         import guard_log
 
         guard_log.log_event(EVENT, rule, decision, payload if isinstance(payload, dict) else {},
                             tool=payload.get("tool_name") if isinstance(payload, dict) else None,
                             detail_text=guard_log.redact(detail)[:guard_log.DETAIL_CHARS] if detail else None)
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    except GuardTimeout:
+        print(f"crew-guard: out of time to record {rule}", file=sys.stderr)
     except Exception as exc:
         print(f"crew-guard: cannot record {rule}: {exc!r}", file=sys.stderr)
 EOF

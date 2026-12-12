@@ -51,13 +51,17 @@ import shlex
 import signal
 import subprocess
 import sys
+import time
 
+START = time.monotonic()
 UNATTENDED = os.environ.get("AGENT_WORKBENCH_UNATTENDED") == "1"
 # An agent answering an ask. A speed bump only: text is easy to disguise, and the store is the user's to write.
 ASK_ANSWER = re.compile(r"((run_cli\.py|agent[_-]workbench|\baw\b|\$\{?AW\b)[^;&|\n]*?\bask\s+answer\b)|\basks\.answer\b|\banswer_ask\b|\bbench_secret\b")
 SERVER = UNATTENDED or bool(os.environ.get("AGENT_WORKBENCH_CREW"))
 EVENT = "PreToolUse"
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+# Telemetry stops by then, so the hook ends inside Claude Code's 10 s.
+RECORD_BY_S = 8.5
 
 
 class GuardTimeout(BaseException):
@@ -266,17 +270,24 @@ except (Exception, GuardTimeout) as exc:
     signal.alarm(0)
     print(f"pretooluse-guard: failed closed: {exc!r}", file=sys.stderr)
     rule, decision = "guard:error", "deny"
-    try:
-        output = unattended().unattended_deny(EVENT, rule, f"the guard failed ({type(exc).__name__})", payload)
-    except Exception:
-        output = {"hookSpecificOutput": {"hookEventName": EVENT, "permissionDecision": "deny", "permissionDecisionReason": (
-            f"agent-workbench guard failed in an unattended run ({type(exc).__name__}), so the call is refused."
-        )}}
+    # No ask: filing one waits on the stores that may be why the guard failed.
+    output = {"hookSpecificOutput": {"hookEventName": EVENT, "permissionDecision": "deny", "permissionDecisionReason": (
+        f"agent-workbench guard failed in an unattended run ({type(exc).__name__}), so the call is refused."
+    )}}
 signal.alarm(0)
 if output:
     print(json.dumps(output))
+sys.stdout.flush()
+# The decision is out; nothing after this may write to it.
+os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
 if rule:
-    record(rule, decision)
+    try:
+        if UNATTENDED:
+            signal.setitimer(signal.ITIMER_REAL, max(RECORD_BY_S - (time.monotonic() - START), 0.01))
+        record(rule, decision)
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    except GuardTimeout:
+        print(f"pretooluse-guard: out of time to record {rule}", file=sys.stderr)
 EOF
 }
 
