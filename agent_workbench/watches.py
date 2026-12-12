@@ -713,7 +713,8 @@ def change_emit(
     now = int(time.time())
     conn = _open(config)
     try:
-        origin = _run_origin(conn, str(run_key), env) if run_key else None
+        # An emit names its run itself, so an unknown run key gets no chain or depth from what the emitter's env says.
+        origin = _run_origin(conn, str(run_key)) if run_key else None
         recorded = []
         with conn:
             for watch in conn.execute(

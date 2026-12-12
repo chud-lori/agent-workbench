@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-from . import cues, ledger, proof
+from . import asks, cues, ledger, proof
 from .brain import due_label, parse_due
 from .config import CLONE_ROOT, WorkbenchConfig, default_config
 from .redaction import redact
@@ -30,14 +30,22 @@ WHEN = ("after", "ask", "watch")
 # Agent source refs live under this prefix, so they can never take a command's or upkeep task's ref.
 AGENT_REF = "agent:"
 EXTERNAL_PROFILE = "external"
+# Ref prefixes the dispatcher writes itself; an agent may not use them in any case.
+RESERVED_REFS = ("ask:",)
 RUNSPEC = ("cwd", "prompt", "prompt_path", "profile", "started_by", "priority", "host", "member", "permission_mode", "bare")
 RUN_ENV = cues.RUN_ENV["run_id"]
 CHAIN_ENV = cues.RUN_ENV["chain_id"]
 DEPTH_ENV = cues.RUN_ENV["depth"]
 SUBAGENT_TOOLS = ("Agent", "Task")
 UNATTENDED_ENV = "AGENT_WORKBENCH_UNATTENDED"
-# The environment a start() pass runs the dispatcher in: these basics, plus workbench settings that name no caller.
-KEEP_ENV = ("HOME", "PATH", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ")
+# The environment a start() pass runs the dispatcher in: these basics, what claude needs to find its settings, sign in
+# and reach the API, plus workbench settings that name no caller.
+KEEP_ENV = (
+    "HOME", "PATH", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "XDG_CONFIG_HOME",
+    "CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+    "http_proxy", "https_proxy", "no_proxy", "all_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+)
 CALLER_ENV = (
     *ledger.LAUNCH_ENV.values(), *cues.RUN_ENV.values(), UNATTENDED_ENV, "AGENT_WORKBENCH_PROFILE",
     "AGENT_WORKBENCH_PROFILE_VERSION", "AGENT_WORKBENCH_APPROVED_SHA256",
@@ -51,7 +59,7 @@ CueError = cues.CueError
 def caller(conn: sqlite3.Connection | None, env: dict[str, str] | None = None) -> dict[str, Any]:
     """The calling agent: a cue run, known by its run key, or an interactive session, with its chain and depth.
 
-    A run key that names no run is refused, and so is an unattended session with none. The environment is
+    A run key that names no running run is refused, and so is an unattended session with none. The environment is
     only what the caller says: a profile that can run shell commands can unset it, so the guard hooks and the
     sandbox are the boundary, not this.
     """
@@ -64,11 +72,11 @@ def caller(conn: sqlite3.Connection | None, env: dict[str, str] | None = None) -
                 "depth": None, "trust": None}
     rows = conn.execute(
         "select q.id, q.chain_id, q.depth, q.target, q.profile, c.source_trust from runs r join queue q on q.id=r.queue_id "
-        "left join cues c on c.id=q.cue_id where r.run_key=?",
+        "left join cues c on c.id=q.cue_id where r.run_key=? and r.status='running'",
         (run_key,),
     ).fetchall() if conn is not None else []
     if not rows:
-        raise CueError(f"run {run_key} is not a run the dispatcher started")
+        raise CueError(f"run {run_key} is not a running run the dispatcher started")
     row = rows[0]
     depth = env.get(DEPTH_ENV) or ""
     return {
@@ -338,7 +346,7 @@ def _create(
         raise CueError("source_ref is a string")
     if refs is not None and not (isinstance(refs, list) and all(isinstance(ref, str) for ref in refs)):
         raise CueError("refs is a list of strings")
-    if any(ref.startswith("ask:") for ref in refs or []):
+    if any(ref.lower().startswith(RESERVED_REFS) for ref in refs or []):
         raise CueError("ask: refs are the dispatcher's own; wait on an ask with when={\"ask\": id}")
     conn = cues._open(config)
     try:
@@ -350,33 +358,53 @@ def _create(
         prompt_hash = cues._hash(prompt)
         chain, depth = _child(conn, who)
         _admit(conn, who, chain, depth, folder, prompt_hash, now)
+        if kind == "when" and "watch" in json.loads(spec)["when"]:
+            _check_watch(conn, json.loads(spec)["when"]["watch"], folder, name, who)
         held = trust == "external"
         try:
             cue_id = conn.execute(
                 "insert into cues(kind, spec, tz, target, profile, prompt, prompt_hash, next_fire_at, catchup, max_late_s, "
                 "priority, require_proof, budget_usd, created_by, created_by_kind, reason, source_ref, source_trust, "
-                "chain_id, depth, refs, expires_at, enabled, created_at, gh_repo) "
-                "values(?,?,?,?,?,?,?,?,'skip',?,?,1,?,?,'agent',?,?,?,?,?,?,?,?,?,?)",
+                "chain_id, depth, refs, expires_at, enabled, created_at) "
+                "values(?,?,?,?,?,?,?,?,'skip',?,?,1,?,?,'agent',?,?,?,?,?,?,?,?,?)",
                 (
                     kind, spec, tz, folder, name, prompt, prompt_hash, next_fire_at, cues.DEFAULT_MAX_LATE_S, priority,
                     budget_usd, who["created_by"], reason, AGENT_REF + source_ref if source_ref else None, trust, chain,
-                    depth, json.dumps(refs or []), expires, int(not held), now, proof.pinned_repo(folder),
+                    depth, json.dumps(refs or []), expires, int(not held), now,
                 ),
             ).lastrowid
         except sqlite3.IntegrityError:
             raise CueError(f"a cue with source_ref {source_ref!r} already exists") from None
         result: dict[str, Any] = {"cue_id": cue_id, "chain_id": chain, "depth": depth, "status": "scheduled"}
-        if held:
-            result.update(status="held", ask_id=_hold(config, conn, cue_id, prompt, reason, chain, who))
-        elif kind == "queue":
+        if not held and kind == "queue":
             result.update(queue_id=_enqueue(conn, cue_id, now), status="waiting")
         conn.commit()
-        return result
     except BaseException:
         conn.rollback()
+        conn.close()
         raise
+    # After the commit: the ask is filed on its own connection to this database, and git may block on the
+    # folder's config; neither may run holding the write lock. A held cue is stored disabled, so it waits meanwhile.
+    try:
+        if held:
+            result.update(status="held", ask_id=_hold(config, conn, cue_id, prompt, reason, chain, who))
+        with conn:
+            conn.execute("update cues set gh_repo=? where id=?", (proof.pinned_repo(folder), cue_id))
     finally:
         conn.close()
+    return result
+
+
+def _check_watch(conn: sqlite3.Connection, watch_id: int, folder: str, profile: str, who: dict[str, Any]) -> None:
+    """A watch cue needs a watch that exists; a run may only wait on a watch woken in its own folder and profile."""
+    exists = conn.execute("select 1 from sqlite_master where name='watches'").fetchall()
+    rows = conn.execute(
+        "select c.target, c.profile from watches w join cues c on c.id=w.cue_id where w.id=?", (watch_id,)
+    ).fetchall() if exists else []
+    if not rows:
+        raise CueError(f"there is no watch {watch_id}")
+    if who["queue_id"] is not None and (_canonical(rows[0]["target"]) != folder or rows[0]["profile"] != profile):
+        raise CueError(f"watch {watch_id} wakes another folder or profile; a run may only wait on its own")
 
 
 def _hold(
@@ -393,8 +421,9 @@ def _hold(
         run_id=who["created_by"][4:] if who["created_by"].startswith("run:") else None,
         cue_id=str(cue_id), chain_id=chain, config=config,
     )
-    refs = json.loads(conn.execute("select refs from cues where id=?", (cue_id,)).fetchall()[0][0] or "[]")
-    conn.execute("update cues set refs=? where id=?", (json.dumps([*refs, f"ask:{ask_id}"]), cue_id))
+    with conn:
+        refs = json.loads(conn.execute("select refs from cues where id=?", (cue_id,)).fetchall()[0][0] or "[]")
+        conn.execute("update cues set refs=? where id=?", (json.dumps([*refs, f"ask:{ask_id}"]), cue_id))
     return ask_id
 
 
@@ -492,14 +521,18 @@ def fire_when(
     """
     def work(conn: sqlite3.Connection) -> dict[str, Any]:
         if caused_by_run is not None:
-            cause = caller(conn, {RUN_ENV: str(caused_by_run)})
+            cause = _lineage(conn, str(caused_by_run))
+            if cause is None:
+                raise CueError(f"run {caused_by_run} is not a run the dispatcher started")
             return _fire(conn, cue_id, cause["chain_id"] or chain_id, cause["depth"], int(time.time()))
         return _fire(conn, cue_id, chain_id, depth, int(time.time()))
 
     return _write(config or default_config(), work)
 
 
-def _fire(conn: sqlite3.Connection, cue_id: int, chain_id: str | None, depth: int | None, now: int) -> dict[str, Any]:
+def _fire(
+    conn: sqlite3.Connection, cue_id: int, chain_id: str | None, depth: int | None, now: int, repeats: bool = False,
+) -> dict[str, Any]:
     rows = conn.execute(
         "select * from cues where id=? and kind='when' and enabled=1 and cancelled_at is null "
         "and (expires_at is null or expires_at > ?)",
@@ -510,7 +543,12 @@ def _fire(conn: sqlite3.Connection, cue_id: int, chain_id: str | None, depth: in
     cue = rows[0]
     chain = chain_id or cue["chain_id"]
     item_depth = max(cue["depth"], depth + 1 if depth is not None else 0)
-    _admit(conn, None, chain, item_depth, cue["target"], cue["prompt_hash"], now, cue_id=cue_id)
+    if repeats:
+        capped = chain_cap(conn, chain, item_depth, now)
+        if capped:
+            raise CueError(capped)
+    else:
+        _admit(conn, None, chain, item_depth, cue["target"], cue["prompt_hash"], now, cue_id=cue_id)
     queue_id = _enqueue(conn, cue_id, now, chain, item_depth)
     return {"cue_id": cue_id, "queue_id": queue_id, "chain_id": chain, "depth": item_depth}
 
@@ -520,28 +558,26 @@ def wake(conn: sqlite3.Connection, config: WorkbenchConfig, now: int, report: di
 
     A refusal (depth, chain size, a loop) is reported and the condition is marked seen, so it is not retried.
     """
-    guard = cues._unattended()
-    asks = getattr(guard, "get_ask", None)
     rows = conn.execute(
         "select * from cues where created_by_kind='agent' and cancelled_at is null and "
-        "((enabled=0 and refs like '%\"ask:%') or (enabled=1 and kind='when'))"
+        "((enabled=0 and instr(refs, '\"ask:') > 0) or (enabled=1 and kind='when'))"
     ).fetchall()
     for cue in rows:
         try:
             with conn:
                 if not cue["enabled"]:
-                    ask_id = next(int(ref[4:]) for ref in json.loads(cue["refs"]) if ref.startswith("ask:"))
-                    status = _ask_status(asks, ask_id, config)
-                    if status in ("approved", "rejected", "void"):
-                        _release(conn, cue["id"], ask_id, status == "approved", now)
+                    ask_id = next((int(ref[4:]) for ref in json.loads(cue["refs"]) if ref.startswith("ask:")), None)
+                    approved = _approved(conn, ask_id) if ask_id is not None else None
+                    if approved is not None:
+                        _release(conn, cue["id"], ask_id, approved, now)
                     continue
                 when = json.loads(cue["spec"])["when"]
                 if "ask" in when:
-                    status = _ask_status(asks, when["ask"], config)
-                    if status == "approved":
+                    approved = _approved(conn, when["ask"])
+                    if approved:
                         _fire(conn, cue["id"], None, None, now)
                         conn.execute("update cues set enabled=0 where id=?", (cue["id"],))
-                    elif status in ("rejected", "void"):
+                    elif approved is not None:
                         conn.execute("update cues set cancelled_at=? where id=?", (now, cue["id"]))
                 elif "watch" in when:
                     _wake_watch(conn, cue, when, now)
@@ -552,26 +588,38 @@ def wake(conn: sqlite3.Connection, config: WorkbenchConfig, now: int, report: di
             report["errors"].append(f"cue {cue['id']}: could not read its condition: {exc}")
 
 
-def _ask_status(asks: Any, ask_id: int, config: WorkbenchConfig) -> str | None:
-    if asks is None:
+def _approved(conn: sqlite3.Connection, ask_id: int) -> bool | None:
+    """True once the ask is settled with approved=1, False once it settled any other way or does not exist, else None.
+
+    An approval already spent (consumed_at) is settled too.
+    """
+    state = asks.state_of(conn, ask_id)
+    if state is None:
+        return False
+    row = conn.execute("select approved, consumed_at from asks where id=?", (ask_id,)).fetchall()[0]
+    if state == "open" and row["consumed_at"] is None:
         return None
-    ask = asks(ask_id, config)
-    return ask["status"] if ask else "void"
+    return row["approved"] == 1
 
 
 def _wake_watch(conn: sqlite3.Connection, cue: sqlite3.Row, when: dict[str, Any], now: int) -> None:
-    """Fire on the newest change the watch recorded since the last fire, carrying the chain and depth it was caused in."""
+    """Fire on the newest live change the watch recorded since the last fire, charged to this cue's own chain.
+
+    A change caused by a run passes its depth on, so a loop through the watch still ends at the depth limit; the
+    repeat check is skipped, because every fire of one watch cue is the same prompt on the same folder.
+    """
     if not conn.execute("select 1 from sqlite_master where name='changes'").fetchall():
         return
     changes = conn.execute(
-        "select id, chain_id, depth from changes where watch_id=? and id>? order by id desc limit 1",
+        "select id, depth from changes where watch_id=? and id>? and state in ('new', 'delivered', 'coalesced') "
+        "order by id desc limit 1",
         (when["watch"], when.get("seen", 0)),
     ).fetchall()
     if not changes:
         return
     change = changes[0]
     conn.execute("update cues set spec=? where id=?", (json.dumps({"when": {**when, "seen": change["id"]}}), cue["id"]))
-    _fire(conn, cue["id"], change["chain_id"], change["depth"], now)
+    _fire(conn, cue["id"], None, change["depth"], now, repeats=True)
 
 
 def _mark_seen(conn: sqlite3.Connection, cue: sqlite3.Row) -> None:
@@ -591,11 +639,15 @@ def run_lineage(config: WorkbenchConfig | None, run_id: str) -> dict[str, Any] |
     if conn is None:
         return None
     try:
-        rows = conn.execute(
-            "select q.chain_id, q.depth from runs r join queue q on q.id=r.queue_id where r.run_key=?", (run_id,)
-        ).fetchall()
+        return _lineage(conn, run_id)
     finally:
         conn.close()
+
+
+def _lineage(conn: sqlite3.Connection, run_key: str) -> dict[str, Any] | None:
+    rows = conn.execute(
+        "select q.chain_id, q.depth from runs r join queue q on q.id=r.queue_id where r.run_key=?", (run_key,)
+    ).fetchall()
     return {"chain_id": rows[0]["chain_id"], "depth": rows[0]["depth"]} if rows else None
 
 

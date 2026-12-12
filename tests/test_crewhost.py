@@ -498,7 +498,7 @@ class ReviewFixTests(CrewCase):
         ]})
         self.agent("done")
         for env, why in (
-            ({"AGENT_WORKBENCH_RUN_ID": "no-such-run"}, "not a run the dispatcher started"),
+            ({"AGENT_WORKBENCH_RUN_ID": "no-such-run"}, "not a running run the dispatcher started"),
             ({"AGENT_WORKBENCH_MEMBER": "scout", "AGENT_WORKBENCH_PROFILE": "default"}, "may not wake a member on 'default'"),
             ({"AGENT_WORKBENCH_MEMBER": "ghost"}, "not a declared crew member"),
             ({"AGENT_WORKBENCH_UNATTENDED": "1"}, "unattended session"),
