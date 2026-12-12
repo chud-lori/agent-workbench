@@ -40,7 +40,9 @@ cd agent-workbench
 
 `./setup.sh --notify` also installs a job that shows a desktop notification when a reminder falls due: a launchd agent on macOS, or a systemd user timer on Linux (a crontab line where systemd is absent), running every 5 minutes. It is off unless you pass the flag, and `./uninstall.sh` (or `python3 harness/install_notify.py --remove`) removes it. Under cron, `notify-send` may need `DBUS_SESSION_BUS_ADDRESS` to reach your desktop.
 
-`./setup.sh --crew` also installs the crew state hooks and wraps your status line (both in the hooks table below), so the session registry knows what each session is doing and when a usage limit resets. It is off unless you pass the flag; `./uninstall.sh` removes the hooks and puts your own status line back.
+`./setup.sh --crew` also installs the crew state hooks and wraps your status line (both in the hooks table below), so the session registry knows what each session is doing and when a usage limit resets. On a server it also installs the cue dispatcher loop under launchd or systemd, plus a dead-man check every 5 minutes. It is off unless you pass the flag; `./uninstall.sh` removes the hooks and puts your own status line back.
+
+`./setup.sh --cues` installs the cue dispatcher for a laptop instead: an OS timer that runs one `cue tick` pass every 2 minutes, with no resident process. A cue is a stored trigger (a time, a cron line, an interval) plus a folder and a prompt; when it fires, the dispatcher starts your own `claude -p` there, headless, one run at a time. It takes over the reminder notifier. Runs start only once the unattended guard is installed; until then `cue tick` holds them and says so. Without either flag nothing is scheduled. `--max-budget-usd` caps spend on API-billed accounts only; on a subscription plan the dispatcher holds cues until the usage window resets instead.
 
 `setup.sh` is a bash script that writes symlinks, so it targets a Unix shell. Manual per-harness steps are in [AGENTS.md → Harness setup](AGENTS.md).
 
@@ -100,7 +102,7 @@ Twenty-six tools, each with a CLI twin. The reference below mirrors the `TOOLS` 
 - `doctor_report` (CLI `doctor`) - findings from five scans: MCP configs, permission allowlists, secrets on disk, oversized state, stale doc paths
 - `mcp_health` / `work_sources_status` (CLI `mcp-check` / `work-sources`) - MCP config checks / connector sidecar health, with no secrets printed
 
-Five CLI commands have no MCP twin: `context` summarises one path, `recall-brief` returns the compact note lines the prompt hook injects, `reminders-brief` returns the lines for due reminders, `notify-due` shows a desktop notification for each reminder that fell due since its last run (what `setup.sh --notify` schedules), and `mcp-server` is what the MCP registration runs.
+Six CLI commands have no MCP twin: `cue` (the cue dispatcher), `context` summarises one path, `recall-brief` returns the compact note lines the prompt hook injects, `reminders-brief` returns the lines for due reminders, `notify-due` shows a desktop notification for each reminder that fell due since its last run (what `setup.sh --notify` schedules), and `mcp-server` is what the MCP registration runs.
 
 ## Hooks (Claude Code)
 
@@ -200,6 +202,10 @@ python3 run_cli.py code-search "rate limiter"
 python3 run_cli.py repo-state my-api
 python3 run_cli.py doctor --all
 python3 run_cli.py mcp-server         # what the MCP registration runs
+python3 run_cli.py cue add --cron "55 14 * * 1-5" --target ~/repo/my-api --profile review --prompt "review open PRs"
+python3 run_cli.py cue list && python3 run_cli.py cue queue && python3 run_cli.py cue runs
+python3 run_cli.py cue pause          # stop new starts now; --hard also stops running ones; cue resume undoes it
+python3 run_cli.py cue os-diff        # the OS scheduler against what setup.sh installed; --apply restores it
 ```
 
 ## The bench

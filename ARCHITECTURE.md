@@ -15,7 +15,8 @@ capabilities: a searchable code/product index, a persistent cross-tool memory
   The harness LLM is the reasoning layer; the workbench returns the same output for the
   same input and state, every time.
 - **Local-first state.** All persistent state is SQLite under `.state/`:
-  `index.sqlite`, `brain.sqlite`, and `ledger.sqlite` for in-flight session rows.
+  `index.sqlite`, `brain.sqlite`, `ledger.sqlite` for in-flight session rows, and
+  `crew.sqlite` for cues, their queue and run history.
   Nothing leaves the machine; backup is `brain_export` to markdown.
 - **No credentials.** Connector secrets (Slack tokens, Google OAuth, Atlassian auth)
   live in their own sidecar MCPs (the work-mcp repo). The workbench only *reports*
@@ -48,6 +49,7 @@ capabilities: a searchable code/product index, a persistent cross-tool memory
         |  graph.py        note links from inline refs (read-only)      |
         |  graph_server.py graph HTML export, shared page assets        |
         |  bench_server.py loopback read-only console (web/, web/bench/)|
+        |  cues.py         cue dispatcher: queue, runs, upkeep, kill switch|
         |  scanners.py     doctor: secrets/MCP/permissions/stale docs   |
         |  work_sources.py sidecar connector health (no secrets)        |
         |            (config.py = paths/env, util.py = fs/proc)         |
@@ -188,6 +190,30 @@ path:
   `FETCH_HEAD` from the common dir — the naive `<repo>/.git/FETCH_HEAD` path
   never exists in a worktree, so staleness checks silently no-opped.
 
+### Cue dispatcher (`cues.py` → `.state/crew.sqlite`, `.state/crew/`)
+
+A cue is a stored trigger plus a target and a prompt. Firing adds a queue item; the
+dispatcher starts an item once its conditions hold, through the user's own `claude -p`.
+
+| Part | How |
+|---|---|
+| Store | `crew.sqlite`, WAL, `busy_timeout=5000`, apart from the brain so a write every 15 s never contends with the prompt hook's reads and nothing in flight reaches `brain_export`. Tables `cues`, `queue` (`unique(cue_id, fire_at)`, so firing is idempotent), `runs`, `target_locks`, `alerts`, `heartbeat`, `control`, `metrics_daily`. Times are UTC epoch seconds |
+| One pass | `tick()` holds `fcntl.flock` on `.state/cue.lock`, then: seed the upkeep cues; mirror `commands.json` into command cues when its mtime moved; reap runs; fire due cues; start ready items by priority, then due time; write the heartbeat |
+| Drivers | local: `cue tick` from an OS timer every 2 min, no resident process. Server: `cue run` loops the same pass at least every 15 s under launchd `KeepAlive` or systemd `Restart=on-failure` (`KillMode=process`, so a restart leaves runs alone). Both come from `harness/install_notify.py --cues local|server`, which also removes the reminder notifier and records what it wrote in `crew/os-entries.json` |
+| Firing | `at`, `every` (phase kept from the last fire) or 5-field `cron` with an optional IANA `tz`. A backlog is one queue item: `catchup=run_once` coalesces it, `skip` records the earlier fires `missed`. Either way the newest fire runs only while `now - due <= max_late_s` (default 300 for `skip`, none for `run_once`); past it the fire is a `missed` run and an alert |
+| Waiting | an item stays `waiting` with a `wait_reason`: `paused`, `not_before`, `depends_on` (only `done` counts, not `done_unproven`), `limit until <stamp>` from `ledger.limit_until` for the dispatcher's account, `guard`, `target_busy` (a `target_locks` row, one run per target), `capacity` (`max_concurrent`: 1 local, 2 server, clamped to the CPU count), `budget` |
+| Guard gate | agent runs need `agent_workbench.unattended`, imported lazily. Missing, the pass holds them with "unattended guard not installed (#61)"; `guard_ready` false holds them too; `preflight` false fails the item. The argv is `unattended.launch_argv(...)` and must ask for stream-json, plus `--append-system-prompt` with `unattended_guidance(model)`. The env is `launch_env(...)` plus `AGENT_WORKBENCH_UNATTENDED=1`, `STARTED_BY=cue`, `HOST_KIND=headless` and `AGENT_WORKBENCH_{RUN,CUE,CHAIN}_ID`, which `guard_log` writes into `guard_events` |
+| A run | `run_cli.py cue exec <base> -- argv` is the process-group leader (`start_new_session`); it writes `crew/runs/<id>.out`, `.err` and finally `.exit`. In server mode with a profile `memory_max` and `systemd-run` present the argv runs in `systemd-run --user --scope -p MemoryMax=...`. macOS has no per-process cap, so local mode relies on `max_concurrent=1` and the wall-clock timeout |
+| Reap | `.exit` present: `ok` (a stream `result` event, or exit 0 for a command), `no_report`, or `failed`. Alive with no stream output after `start_timeout_s`: the group is killed, the run is `stuck_start`, the session is marked stuck, an alert is raised, and it is not retried. Past `timeout_s`: the group is killed, `timeout`. Gone with no `.exit`: `lost`, retried while `attempts < max_attempts`. A pid is signalled only when `ps` shows it is this run's wrapper |
+| Kill switch | `cue pause [--all | --chain N | --member X] [--hard]` writes the scope to both `crew/PAUSED` and a `control` row; either one holds starts, and an unreadable file holds everything. `--hard` SIGTERMs running groups in scope. `cue kill --item N | --cue N` |
+| Upkeep | built-in cues run inline: `notify-due` (5 min, the reminder notifier), `gc` and the WAL checkpoint (hourly), log rotation over 5 MB keeping 5 (hourly), claim purge (hourly), `.state/tmp/` files over 7 days (daily), `VACUUM` (weekly). Retention: runs 30 days, or past the newest 200 per cue once a day old; finished queue items and alerts 30 days. Every delete has an age bound |
+| Alerts | raised by a failure streak of 3, a stuck start, a missed fire, a refused start, a proof warning or the dead-man, deduped per key for 6 h. Local: the reminders' argv-safe desktop notifier. Server: the user's `alert_argv`, text on stdin |
+| Server only | `cue run`, `cue deadman [--restart]` (alerts when the heartbeat is over 3 min old; `--restart` SIGKILLs the loop for its supervisor), `pause --member`, `alert_argv`, MemoryMax. In local mode each fails with "<feature>: not available in local mode (server mode only)". Local mode's check is `doctor`, which reports a timer whose heartbeat is over 15 min old |
+| Declared files | `.state/crew/dispatcher.json` (`mode`, `max_concurrent`, `alert_argv`, `start_timeout_s`, `daily_budget_usd`, `claude`), `profiles.json`, `commands.json` (`{id, schedule, argv, cwd, timeout_s, catchup, max_late_s, alert}`), `os-entries.json`. Each is read only when owned by the user and mode 0600, so only the user declares commands; `cue add` makes prompt cues only |
+| Readers | `list_cues`, `queue_view`, `list_runs`, read-only, plain dicts, `{"available": false, "reason"}` with no store. `cue os-diff` compares crontab, LaunchAgents and systemd user units with `os-entries.json` and writes only with `--apply` |
+
+`--max-budget-usd` (a profile's `max_budget_usd`) caps spend on API-billed accounts only; on a subscription plan it caps nothing, and the usage-limit hold is what stops runs.
+
 ### Brain health and the store map (`knowledge.py`; reads `.state/brain.sqlite`, writes `.state/ledger.sqlite`)
 
 | Aspect | Implementation |
@@ -282,9 +308,9 @@ Two layers, with different guarantees:
   `AGENT_WORKBENCH_ROLE` (`lead` or `member`) adds that role's bullets, and a
   `PostModelSwitch` with `source: resume` prints nothing. `subagent-brief` puts
   the `subagent` bullets first in its block, and a guidance failure there leaves
-  recall and rules in place. `unattended_guidance(model)` is to be called by the
+  recall and rules in place. `unattended_guidance(model)` is called by the
   cue dispatcher (#58), which passes it with `--append-system-prompt` and sets
-  `AGENT_WORKBENCH_UNATTENDED=1`; nothing calls it yet.
+  `AGENT_WORKBENCH_UNATTENDED=1` for every headless run it starts.
 - `harness/hooks/claim-edit.sh`, wired as `PostToolUse` on
   `Edit|Write|MultiEdit|NotebookEdit`: pipes the payload to `claim-edit`, which
   claims `tool_input.file_path` (or `notebook_path`) for the session in the
@@ -380,4 +406,7 @@ cap) and `max_search_results` (50 — default `search_knowledge` limit).
   (and its `graph` alias) listens on loopback while it runs and makes no outbound connection.
   `bench` opens no browser unless `--open` is passed; `graph` keeps its `--no-open`.
 - **No daemon.** The index is a snapshot refreshed on demand (CLI, MCP tool, or the
-  SessionStart hook), not a file watcher.
+  SessionStart hook), not a file watcher. The MCP server and CLI stay daemon-free and
+  offline. The one exception is opt-in: the server cue dispatcher (`cue run`, installed
+  only by `setup.sh --crew`) is a separate process that only launches the user's own
+  CLI. Network access happens only inside commands the user declares.
