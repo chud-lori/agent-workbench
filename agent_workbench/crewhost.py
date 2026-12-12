@@ -1,0 +1,801 @@
+"""Crew hosts on a server: a lead and members kept in background sessions or tmux windows.
+
+Server mode only. The dispatcher and the lead reach a member through its CrewSink and never run tmux or
+claude for it themselves. A background session's state comes from `claude agents --json --all`, the
+supported outside view; a tmux window's from the session registry's hooks plus capture-pane, whose text is
+only matched against SCREEN_PATTERNS and then dropped. Text for a member that is not idle waits in its
+inbox, which the Stop and UserPromptSubmit hooks deliver, or the next crew pass once the member is idle.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Literal, Protocol
+
+from . import cues, ledger
+from .config import WorkbenchConfig, default_config
+
+MEMBER_ENV = "AGENT_WORKBENCH_MEMBER"
+HOSTS = ("bg", "tmux")
+ROLES = ("lead", "member")
+MEMBER_KEYS = ("name", "host", "role", "cwd", "profile", "prompt")
+NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+DEFAULT_PROMPT = "You are a crew member. Wait for work; it arrives as messages from your inbox."
+# The documented `claude --resume <id> --bg` wake path needs this version.
+MIN_CLAUDE = (2, 1, 285)
+STALE_S = 120
+STOP_GRACE_S = 30
+# launchd's SIGKILL timeout is system-defined, so the shutdown grace stays short.
+SHUTDOWN_GRACE_S = 15
+POLL_S = 1.0
+CLI_TIMEOUT_S = 30
+TEXT_MAX_CHARS = 4000
+# Environment a member must not inherit: the launcher's own run identity and anything that skips hooks.
+DROPPED_ENV = ("CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_SAFE_MODE")
+KEPT_ENV = ("AGENT_WORKBENCH_STATE_DIR",)
+# What a tmux screen can show that no hook reports. Matched by name only; the screen text is never kept.
+SCREEN_PATTERNS = {
+    "trust dialog": re.compile(r"trust (the files in )?this folder", re.I),
+    "not logged in": re.compile(r"not logged in|please run /login|/login to sign in", re.I),
+    "update prompt": re.compile(r"update available|new version (of claude code )?is available", re.I),
+}
+# `claude agents --json --all` states; anything unlisted reads as working, so nothing is typed or started.
+BG_STATES = {"working": "working", "blocked": "at_prompt", "done": "idle", "failed": "absent", "stopped": "absent"}
+# Session registry states for a tmux member, whose session id the crew chose.
+HOOK_STATES = {
+    "registered": "working", "working": "working", "idle": "idle", "failed": "idle", "at_prompt": "at_prompt",
+    "stuck": "at_prompt", "limit": "limit", "ended": "absent",
+}
+
+SCHEMA = """
+create table if not exists crew_members(
+  name text primary key, host text not null, session_id text, handle text, state text, state_detail text,
+  observed_at integer, started_at integer, restarts integer not null default 0);
+create table if not exists inbox(
+  id integer primary key, member text not null, text text not null, from_run text, started_by text,
+  created_at integer not null, delivered_at integer, delivered_via text);
+create index if not exists inbox_pending on inbox(member, delivered_at);
+"""
+
+State = Literal["working", "idle", "at_prompt", "limit", "absent"]
+CrewError = cues.CueError
+
+
+class CrewSink(Protocol):
+    """What the dispatcher and the lead call for a live member; the host behind it stays out of their code."""
+
+    def state(self, member: dict[str, Any]) -> State: ...
+
+    def inject(self, member: dict[str, Any], text: str, *, run_id: str | None) -> tuple[bool, str]: ...
+
+    def ensure(self, member: dict[str, Any], profile: dict[str, Any]) -> bool: ...
+
+
+def _open(config: WorkbenchConfig) -> Any:
+    conn = cues._open(config)
+    conn.executescript(SCHEMA)
+    return conn
+
+
+def _cli(argv: list[str], env: dict[str, str] | None = None, cwd: str | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        argv, capture_output=True, text=True, timeout=CLI_TIMEOUT_S, env=env, cwd=cwd, stdin=subprocess.DEVNULL, check=False
+    )
+
+
+def _claude(st: dict[str, Any]) -> str:
+    return st["claude"] if st["claude"] != "claude" else os.environ.get("AGENT_WORKBENCH_CLAUDE_BIN") or "claude"
+
+
+# Members ---------------------------------------------------------------------------
+
+
+def members(config: WorkbenchConfig) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """.state/crew/members.json (owned by you, mode 0600): each member by name, and what was refused."""
+    raw, error = cues._declared(cues.crew_dir(config) / "members.json")
+    errors = [error] if error else []
+    raw = raw if isinstance(raw, dict) else {}
+    crew = raw.get("crew", "crew")
+    if not isinstance(crew, str) or not NAME.fullmatch(crew):
+        return {}, errors + ["members.json: crew is a short lower-case name"]
+    tmux_session = f"aw-{crew}"
+    found: dict[str, dict[str, Any]] = {}
+    for entry in raw.get("members") if isinstance(raw.get("members"), list) else []:
+        why = _invalid(entry, found)
+        if why:
+            errors.append(f"members.json: {why}")
+            continue
+        found[entry["name"]] = {
+            "role": "member", "profile": "default", "prompt": DEFAULT_PROMPT, **entry,
+            "cwd": os.path.realpath(Path(entry["cwd"]).expanduser()), "crew": crew, "tmux_session": tmux_session,
+        }
+    return found, errors
+
+
+def _invalid(entry: Any, found: dict[str, Any]) -> str | None:
+    if not isinstance(entry, dict):
+        return "a member is an object"
+    unknown = set(entry) - set(MEMBER_KEYS)
+    if unknown:
+        return f"unknown member keys {sorted(unknown)}"
+    name = entry.get("name")
+    if not isinstance(name, str) or not NAME.fullmatch(name):
+        return f"member name {name!r} is not a short lower-case name"
+    if name in found:
+        return f"member {name} is declared twice"
+    if entry.get("host") not in HOSTS:
+        return f"member {name}: host is one of {', '.join(HOSTS)}"
+    if entry.get("role", "member") not in ROLES:
+        return f"member {name}: role is one of {', '.join(ROLES)}"
+    if not isinstance(entry.get("cwd"), str) or not Path(entry["cwd"]).expanduser().is_dir():
+        return f"member {name}: cwd is not a folder"
+    if not isinstance(entry.get("profile", "default"), str):
+        return f"member {name}: profile is a name"
+    if "prompt" in entry:
+        refused = refused_text(entry["prompt"])
+        if refused or not re.search(r"\s", entry["prompt"].strip()):
+            return f"member {name}: prompt {refused or 'is one word, which claude would read as a subcommand'}"
+    return None
+
+
+def session_name(member: dict[str, Any]) -> str:
+    """The display name a member's session runs under, which is how `claude agents` finds it."""
+    return f"aw-{member['crew']}-{member['name']}"
+
+
+def member_env(member: dict[str, Any], profile_name: str, base: dict[str, str] | None = None) -> dict[str, str]:
+    """A member's environment: the launcher's minus its own run identity, plus who the member is."""
+    env = {
+        key: value for key, value in (os.environ if base is None else base).items()
+        if key not in DROPPED_ENV and (not key.startswith("AGENT_WORKBENCH_") or key in KEPT_ENV)
+    }
+    env.update(_identity(member, profile_name))
+    return env
+
+
+def _identity(member: dict[str, Any], profile_name: str) -> dict[str, str]:
+    return {
+        ledger.LAUNCH_ENV["crew"]: member["crew"],
+        ledger.LAUNCH_ENV["role"]: member["role"],
+        ledger.LAUNCH_ENV["host_kind"]: member["host"],
+        ledger.LAUNCH_ENV["started_by"]: "crew",
+        MEMBER_ENV: member["name"],
+        "AGENT_WORKBENCH_PROFILE": profile_name,
+    }
+
+
+def member_of(config: WorkbenchConfig | None = None, env: dict[str, str] | None = None, session_id: str | None = None) -> str | None:
+    """The crew member a caller is, for a feature that must not trust a self-declared name; read-only.
+
+    The launch environment names it. Given the caller's session id, the name only counts when it matches the
+    session the crew recorded for that member, so a session cannot claim another member's name.
+    """
+    config = config or default_config()
+    env = dict(os.environ) if env is None else env
+    name = env.get(MEMBER_ENV) or ""
+    if not NAME.fullmatch(name):
+        return None
+    if session_id is None:
+        return name
+    recorded = _rows(config, "select session_id from crew_members where name=?", (name,))
+    if recorded and recorded[0]["session_id"] and recorded[0]["session_id"] != session_id:
+        return None
+    return name
+
+
+def _rows(config: WorkbenchConfig, query: str, params: tuple = ()) -> list[Any]:
+    """Rows from crew.sqlite without creating it or its tables; for read-only callers."""
+    conn = cues._read(config)
+    if conn is None:
+        return []
+    try:
+        if not conn.execute("select 1 from sqlite_master where name='crew_members'").fetchall():
+            return []
+        return conn.execute(query, params).fetchall()
+    finally:
+        conn.close()
+
+
+def refused_text(text: Any) -> str | None:
+    """Why text may not be sent to a session: a slash command or shell escape would run, not be read."""
+    if not isinstance(text, str) or not text.strip():
+        return "is empty"
+    if len(text) > TEXT_MAX_CHARS:
+        return f"is over {TEXT_MAX_CHARS} characters"
+    if text.lstrip()[0] in "/!-":
+        return "starts with /, ! or -, which a session would run as a command or read as a flag"
+    if any(ord(char) < 32 and char not in "\n\t" for char in text):
+        return "holds control characters"
+    return None
+
+
+# Hosts -----------------------------------------------------------------------------
+
+
+class _Host:
+    kind = ""
+
+    def __init__(self, config: WorkbenchConfig, st: dict[str, Any]) -> None:
+        self.config, self.st, self.claude = config, st, _claude(st)
+
+    def state(self, member: dict[str, Any]) -> State:
+        state, detail, ids = self._observe(member)
+        self._record(member, state, detail, ids)
+        return state
+
+    def inject(self, member: dict[str, Any], text: str, *, run_id: str | None) -> tuple[bool, str]:
+        """Send text as the member's next prompt, only while it is idle; never into a dialog."""
+        refused = refused_text(text)
+        if refused:
+            return False, f"the text {refused}"
+        state = self.state(member)
+        if state != "idle":
+            return False, f"{member['name']} is {state}, not idle"
+        return self._inject(member, text, run_id)
+
+    def ensure(self, member: dict[str, Any], profile: dict[str, Any]) -> bool:
+        """Start an absent member, then wait start_timeout_s for idle or working; otherwise record it stuck."""
+        state = self.state(member)
+        if state != "absent":
+            return True
+        self._start(member, profile)
+        deadline = time.monotonic() + self.st["start_timeout_s"]
+        while True:
+            state, detail, ids = self._observe(member)
+            if state in ("idle", "working"):
+                self._record(member, state, detail, ids)
+                return True
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(POLL_S)
+        self._stuck(member, f"{state}: {detail}" if detail else state, ids)
+        return False
+
+    def _row(self, member: dict[str, Any]) -> dict[str, Any]:
+        conn = _open(self.config)
+        try:
+            rows = conn.execute("select * from crew_members where name=?", (member["name"],)).fetchall()
+        finally:
+            conn.close()
+        return dict(rows[0]) if rows else {}
+
+    def _record(self, member: dict[str, Any], state: str, detail: str | None, ids: dict[str, Any]) -> None:
+        """The member's last observed state; a stuck member stays stuck until it shows idle or working."""
+        conn = _open(self.config)
+        try:
+            with conn:
+                conn.execute(
+                    "insert into crew_members(name, host, session_id, handle, state, state_detail, observed_at) "
+                    "values(?,?,?,?,?,?,?) on conflict(name) do update set host=excluded.host, "
+                    "session_id=coalesce(excluded.session_id, session_id), handle=coalesce(excluded.handle, handle), "
+                    "state=case when state='stuck' and excluded.state not in ('idle', 'working') then state else excluded.state end, "
+                    "state_detail=case when state='stuck' and excluded.state not in ('idle', 'working') then state_detail "
+                    "else excluded.state_detail end, observed_at=excluded.observed_at",
+                    (member["name"], self.kind, ids.get("session_id"), ids.get("handle"), state, detail, int(time.time())),
+                )
+        finally:
+            conn.close()
+
+    def _started(self, member: dict[str, Any], session_id: str | None, handle: str | None) -> None:
+        conn = _open(self.config)
+        try:
+            with conn:
+                conn.execute(
+                    "insert into crew_members(name, host, session_id, handle, state, observed_at, started_at) "
+                    "values(?,?,?,?,'starting',?,?) on conflict(name) do update set host=excluded.host, "
+                    "session_id=excluded.session_id, handle=excluded.handle, state='starting', state_detail=null, "
+                    "observed_at=excluded.observed_at, started_at=excluded.started_at",
+                    (member["name"], self.kind, session_id, handle, int(time.time()), int(time.time())),
+                )
+        finally:
+            conn.close()
+
+    def _stuck(self, member: dict[str, Any], why: str, ids: dict[str, Any]) -> None:
+        now = int(time.time())
+        text = f"crew member {member['name']} did not reach idle or working in {self.st['start_timeout_s']}s ({why})"
+        session_id = ids.get("session_id") or self._row(member).get("session_id")
+        if session_id:
+            ledger.mark_stuck(session_id, why, self.config)
+        conn = _open(self.config)
+        try:
+            with conn:
+                conn.execute(
+                    "update crew_members set state='stuck', state_detail=?, observed_at=? where name=?", (why, now, member["name"])
+                )
+            cues._alert(conn, self.st, f"crew_stuck:{member['name']}", text, now)
+        finally:
+            conn.close()
+
+    def _hook_state(self, session_id: str | None) -> tuple[str, str] | None:
+        if not session_id:
+            return None
+        for row in ledger.session_states(self.config, self.st["start_timeout_s"], include_ended=True):
+            if row["session_id"] == session_id:
+                return row.get("state") or "registered", row.get("state_detail") or ""
+        return None
+
+    def _observe(self, member: dict[str, Any]) -> tuple[State, str | None, dict[str, Any]]:
+        raise NotImplementedError
+
+    def _inject(self, member: dict[str, Any], text: str, run_id: str | None) -> tuple[bool, str]:
+        raise NotImplementedError
+
+    def _start(self, member: dict[str, Any], profile: dict[str, Any]) -> None:
+        raise NotImplementedError
+
+    def restart(self, member: dict[str, Any], profile: dict[str, Any]) -> tuple[bool, str]:
+        raise NotImplementedError
+
+
+class BackgroundHost(_Host):
+    """`claude --bg` sessions: a human steps in with `claude attach`. A research preview, so kept this thin."""
+
+    kind = "bg"
+
+    def _entry(self, member: dict[str, Any]) -> dict[str, Any] | None:
+        out = _cli([self.claude, "agents", "--json", "--all"])
+        if out.returncode != 0:
+            raise CrewError(f"claude agents --json failed: {out.stderr.strip()[:200]}")
+        try:
+            entries = json.loads(out.stdout)
+        except ValueError:
+            raise CrewError("claude agents --json did not print JSON") from None
+        name = session_name(member)
+        mine = [
+            entry for entry in entries if isinstance(entry, dict) and entry.get("kind") == "background" and entry.get("name") == name
+        ] if isinstance(entries, list) else []
+        return max(mine, key=lambda entry: entry.get("startedAt") or 0) if mine else None
+
+    def _observe(self, member: dict[str, Any]) -> tuple[State, str | None, dict[str, Any]]:
+        entry = self._entry(member)
+        if entry is None:
+            return "absent", "no background session", {}
+        raw = str(entry.get("state"))
+        state: State = BG_STATES.get(raw, "working")  # type: ignore[assignment]
+        ids = {"session_id": entry.get("sessionId"), "handle": entry.get("id")}
+        hook = self._hook_state(ids["session_id"])
+        if state != "absent" and hook and hook[0] == "limit":
+            return "limit", hook[1], ids
+        detail = entry.get("waitingFor") if raw == "blocked" else None
+        return state, f"{raw}: {detail}" if detail else raw, ids
+
+    def _inject(self, member: dict[str, Any], text: str, run_id: str | None) -> tuple[bool, str]:
+        session_id = self._row(member).get("session_id")
+        if not session_id:
+            return False, f"no session id recorded for {member['name']}"
+        out = _cli(
+            [self.claude, "--resume", session_id, "--bg", text], env=member_env(member, member["profile"]), cwd=member["cwd"]
+        )
+        if out.returncode != 0:
+            return False, f"claude --resume --bg refused: {(out.stderr or out.stdout).strip()[:200]}"
+        return True, "resumed in the background"
+
+    def _start(self, member: dict[str, Any], profile: dict[str, Any]) -> None:
+        argv = [self.claude, member["prompt"], "--bg", "--name", session_name(member), *_model(profile)]
+        out = _cli(argv, env=member_env(member, member["profile"]), cwd=member["cwd"])
+        if out.returncode != 0:
+            raise CrewError(f"claude --bg failed for {member['name']}: {(out.stderr or out.stdout).strip()[:200]}")
+        self._started(member, None, None)
+
+    def restart(self, member: dict[str, Any], profile: dict[str, Any]) -> tuple[bool, str]:
+        handle = self._row(member).get("handle")
+        if not handle:
+            return False, f"no background id recorded for {member['name']}"
+        out = _cli([self.claude, "respawn", handle])
+        if out.returncode != 0:
+            return False, f"claude respawn failed: {(out.stderr or out.stdout).strip()[:200]}"
+        return True, "respawned"
+
+
+class TmuxHost(_Host):
+    """An interactive claude in a tmux window, for hosts without the background supervisor or for users who want panes."""
+
+    kind = "tmux"
+
+    def _observe(self, member: dict[str, Any]) -> tuple[State, str | None, dict[str, Any]]:
+        row = self._row(member)
+        pane, session_id = row.get("handle"), row.get("session_id")
+        if not pane:
+            return "absent", "no window", {}
+        panes = _cli(["tmux", "list-panes", "-a", "-F", "#{pane_id}"])
+        if panes.returncode != 0 or pane not in panes.stdout.split():
+            return "absent", "window gone", {}
+        seen = screen_match(_cli(["tmux", "capture-pane", "-p", "-t", pane]).stdout)
+        if seen:
+            return "at_prompt", seen, {}
+        hook = self._hook_state(session_id)
+        if hook is None:
+            return "working", "no hook event yet", {}
+        return HOOK_STATES.get(hook[0], "working"), hook[1] or hook[0], {}  # type: ignore[return-value]
+
+    def _inject(self, member: dict[str, Any], text: str, run_id: str | None) -> tuple[bool, str]:
+        pane = self._row(member)["handle"]
+        # A newline would submit early, so the text goes in as one line; tmux confirms nothing.
+        typed = _cli(["tmux", "send-keys", "-t", pane, "-l", " ".join(text.split("\n"))])
+        if typed.returncode != 0:
+            return False, f"tmux send-keys failed: {typed.stderr.strip()[:200]}"
+        entered = _cli(["tmux", "send-keys", "-t", pane, "Enter"])
+        if entered.returncode != 0:
+            return False, f"tmux send-keys failed: {entered.stderr.strip()[:200]}"
+        return True, "typed into the window; tmux gives no delivery confirmation"
+
+    def _command(self, member: dict[str, Any], profile: dict[str, Any], argv: list[str]) -> str:
+        """One shell-quoted command, so every tmux version runs it the same way, with the member's identity set."""
+        identity = {**_identity(member, member["profile"]), **{key: os.environ[key] for key in KEPT_ENV if key in os.environ}}
+        unset = [part for key in DROPPED_ENV for part in ("-u", key)]
+        capped = cues._memory_capped(argv, profile, self.st)
+        return shlex.join(["env", *unset, *(f"{key}={value}" for key, value in identity.items()), *capped])
+
+    def _start(self, member: dict[str, Any], profile: dict[str, Any]) -> None:
+        session_id = str(uuid.uuid4())
+        argv = [self.claude, member["prompt"], "--session-id", session_id, "--name", session_name(member), *_model(profile)]
+        command = self._command(member, profile, argv)
+        where = member["tmux_session"]
+        if _cli(["tmux", "has-session", "-t", where]).returncode == 0:
+            opened = ["tmux", "new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"{where}:", "-n", member["name"]]
+        else:
+            opened = ["tmux", "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", where, "-n", member["name"]]
+        out = _cli([*opened, "-c", member["cwd"], command])
+        pane = out.stdout.strip()
+        if out.returncode != 0 or not pane.startswith("%"):
+            raise CrewError(f"tmux could not open a window for {member['name']}: {out.stderr.strip()[:200]}")
+        self._started(member, session_id, pane)
+
+    def restart(self, member: dict[str, Any], profile: dict[str, Any]) -> tuple[bool, str]:
+        """Resume the same session in the same window; only while idle, so no turn is cut off."""
+        if self.state(member) != "idle":
+            return False, f"{member['name']} is not idle"
+        row = self._row(member)
+        argv = [self.claude, "--resume", row["session_id"], "--name", session_name(member), *_model(profile)]
+        out = _cli(["tmux", "respawn-pane", "-k", "-t", row["handle"], self._command(member, profile, argv)])
+        if out.returncode != 0:
+            return False, f"tmux respawn-pane failed: {out.stderr.strip()[:200]}"
+        return True, "resumed in the same window"
+
+
+def screen_match(screen: str) -> str | None:
+    """The name of the first fixed pattern a captured screen shows; the screen itself goes no further."""
+    return next((name for name, pattern in SCREEN_PATTERNS.items() if pattern.search(screen or "")), None)
+
+
+def _model(profile: dict[str, Any]) -> list[str]:
+    return ["--model", profile["model"]] if profile.get("model") else []
+
+
+def sink(config: WorkbenchConfig, member: dict[str, Any], st: dict[str, Any] | None = None) -> _Host:
+    st = st or cues.require_server(config, "crew hosts")
+    return (BackgroundHost if member["host"] == "bg" else TmuxHost)(config, st)
+
+
+def _member(config: WorkbenchConfig, name: str) -> dict[str, Any]:
+    declared, errors = members(config)
+    if name not in declared:
+        raise CrewError(f"no crew member {name!r} in members.json" + (f" ({'; '.join(errors)})" if errors else ""))
+    return declared[name]
+
+
+def _profile(config: WorkbenchConfig, member: dict[str, Any]) -> dict[str, Any]:
+    guard = cues._unattended()
+    if guard is None:
+        raise CrewError(cues.GUARD_MISSING)
+    try:
+        return guard.load_profile(member["profile"], config)
+    except ValueError as exc:
+        raise CrewError(str(exc)) from None
+
+
+# The lead's calls -------------------------------------------------------------------
+
+
+def ensure(config: WorkbenchConfig | None, name: str) -> dict[str, Any]:
+    """Start a member if it is absent; ok is false when it did not come up within start_timeout_s."""
+    config = config or default_config()
+    st = cues.require_server(config, "crew ensure")
+    member = _member(config, name)
+    host = sink(config, member, st)
+    ok = host.ensure(member, _profile(config, member))
+    return {"member": name, "ok": ok, "state": host._row(member).get("state")}
+
+
+def wake(
+    config: WorkbenchConfig | None, name: str, text: str, *, started_by: str | None = None, env: dict[str, str] | None = None
+) -> dict[str, Any]:
+    """Give a member text now if it is idle, else hold it in its inbox: {status: running|deferred|refused, reason}."""
+    config = config or default_config()
+    st = cues.require_server(config, "crew wake")
+    member = _member(config, name)
+    refused = refused_text(text)
+    if refused:
+        return {"member": name, "status": "refused", "reason": f"the text {refused}"}
+    env = dict(os.environ) if env is None else env
+    run_id = env.get(cues.RUN_ENV["run_id"]) or None
+    caller_profile = _caller_profile(config, env)
+    if caller_profile and caller_profile != member["profile"]:
+        return {"member": name, "status": "refused", "reason": f"a run on profile {caller_profile!r} may not wake a member on {member['profile']!r}"}
+    host = sink(config, member, st)
+    state = host.state(member)
+    if state == "idle":
+        ok, why = host.inject(member, text, run_id=run_id)
+        if ok:
+            return {"member": name, "status": "running", "reason": why}
+    else:
+        why = {
+            "at_prompt": f"{name} is waiting on a question or dialog, so nothing is typed into it",
+            "absent": f"{name} is not running; crew ensure starts it",
+        }.get(state, f"{name} is {state}")
+    inbox_id = _hold(config, name, text, run_id, started_by)
+    return {"member": name, "status": "deferred", "reason": f"{why}; the text waits in its inbox", "inbox_id": inbox_id}
+
+
+def _caller_profile(config: WorkbenchConfig, env: dict[str, str]) -> str | None:
+    from .selfcue import caller
+
+    conn = cues._read(config)
+    try:
+        return caller(conn, env)["profile"]
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _hold(config: WorkbenchConfig, name: str, text: str, run_id: str | None, started_by: str | None) -> int:
+    conn = _open(config)
+    try:
+        with conn:
+            return conn.execute(
+                "insert into inbox(member, text, from_run, started_by, created_at) values(?,?,?,?,?)",
+                (name, text, run_id, started_by, int(time.time())),
+            ).lastrowid
+    finally:
+        conn.close()
+
+
+def start(config: WorkbenchConfig, spec: dict[str, Any], prompt: str, env: dict[str, str] | None = None) -> dict[str, Any]:
+    """The start primitive for host bg or tmux: the RunSpec's member gets the prompt, started first if absent."""
+    refused = {"run_id": None, "status": "refused"}
+    try:
+        st = cues.require_server(config, f"host {spec['host']}")
+        member = _member(config, spec.get("member") or "")
+    except CrewError as exc:
+        return {**refused, "reason": str(exc)}
+    if member["host"] != spec["host"]:
+        return {**refused, "reason": f"member {member['name']} is hosted on {member['host']}, not {spec['host']}"}
+    if spec.get("cwd") and os.path.realpath(Path(spec["cwd"]).expanduser()) != member["cwd"]:
+        return {**refused, "reason": f"member {member['name']} works in {member['cwd']}"}
+    caller_profile = _caller_profile(config, dict(os.environ) if env is None else env)
+    if caller_profile and caller_profile != member["profile"]:
+        return {**refused, "reason": f"a run on profile {caller_profile!r} may not wake a member on {member['profile']!r}"}
+    try:
+        host = sink(config, member, st)
+        if host.state(member) == "absent" and not host.ensure(member, _profile(config, member)):
+            return {**refused, "reason": f"member {member['name']} did not come up and is recorded stuck"}
+        return {"run_id": None, **wake(config, member["name"], prompt, started_by=spec.get("started_by"), env=env)}
+    except (CrewError, OSError, subprocess.SubprocessError) as exc:
+        return {"run_id": None, "status": "deferred", "reason": f"{exc}; nothing was sent"}
+
+
+def deliver(config: WorkbenchConfig | None, session_id: str | None, env: dict[str, str] | None = None, via: str = "hook") -> str:
+    """For the Stop and UserPromptSubmit hooks: the caller's pending inbox as text, marked delivered."""
+    config = config or default_config()
+    name = member_of(config, env, session_id)
+    if name is None and session_id:
+        known = _rows(config, "select name from crew_members where session_id=?", (session_id,))
+        name = known[0]["name"] if known else None
+    if name is None or not cues.crew_path(config).exists():
+        return ""
+    return _take(config, name, via)
+
+
+def _take(config: WorkbenchConfig, name: str, via: str, pending: list[Any] | None = None) -> str:
+    conn = _open(config)
+    try:
+        with conn:
+            conn.execute("begin immediate")
+            rows = pending if pending is not None else conn.execute(
+                "select * from inbox where member=? and delivered_at is null order by id", (name,)
+            ).fetchall()
+            if not rows:
+                return ""
+            conn.executemany(
+                "update inbox set delivered_at=?, delivered_via=? where id=? and delivered_at is null",
+                [(int(time.time()), via, row["id"]) for row in rows],
+            )
+    finally:
+        conn.close()
+    return inbox_text(name, rows)
+
+
+def inbox_text(name: str, rows: list[Any]) -> str:
+    lines = [f"[agent-workbench crew] {len(rows)} message(s) for {name} from the inbox:"]
+    for row in rows:
+        source = row["started_by"] or (f"run {row['from_run']}" if row["from_run"] else "the crew")
+        lines.append(f"- from {source}: {row['text']}")
+    return "\n".join(lines)
+
+
+# The server pass -----------------------------------------------------------------------
+
+
+def tick(config: WorkbenchConfig | None = None) -> dict[str, Any]:
+    """One crew pass from the server loop: observe each member, hand an idle one its inbox, restart guard_stale ones."""
+    config = config or default_config()
+    st = cues.settings(config)
+    report: dict[str, Any] = {"observed": {}, "delivered": [], "restarted": [], "errors": []}
+    if st["mode"] != "server":
+        return report
+    declared, report["errors"] = members(config)
+    stale = {row["session_id"] for row in ledger.session_states(config) if row.get("guard_stale")}
+    for name, member in declared.items():
+        try:
+            host = sink(config, member, st)
+            state = host.state(member)
+            report["observed"][name] = state
+            if state != "idle":
+                continue
+            row = host._row(member)
+            if row.get("session_id") in stale:
+                ok, why = host.restart(member, _profile(config, member))
+                if ok:
+                    _bump_restarts(config, name)
+                    report["restarted"].append(name)
+                else:
+                    report["errors"].append(f"{name}: restart for guard_stale: {why}")
+                continue
+            _hand_inbox(config, host, member, report)
+        except (CrewError, OSError, subprocess.SubprocessError) as exc:
+            report["errors"].append(f"{name}: {exc}")
+    return report
+
+
+def _hand_inbox(config: WorkbenchConfig, host: _Host, member: dict[str, Any], report: dict[str, Any]) -> None:
+    conn = _open(config)
+    try:
+        pending = conn.execute(
+            "select * from inbox where member=? and delivered_at is null order by id", (member["name"],)
+        ).fetchall()
+    finally:
+        conn.close()
+    if not pending:
+        return
+    ok, why = host.inject(member, inbox_text(member["name"], pending), run_id=None)
+    if ok:
+        _take(config, member["name"], f"inject:{host.kind}", pending)
+        report["delivered"].append(member["name"])
+    else:
+        report["errors"].append(f"{member['name']}: inbox not delivered: {why}")
+
+
+def _bump_restarts(config: WorkbenchConfig, name: str) -> None:
+    conn = _open(config)
+    try:
+        with conn:
+            conn.execute("update crew_members set restarts=restarts+1 where name=?", (name,))
+    finally:
+        conn.close()
+
+
+# Stopping runs ------------------------------------------------------------------------
+
+
+def stop(config: WorkbenchConfig | None, run_id: str | int, grace_s: float = STOP_GRACE_S) -> dict[str, Any]:
+    """SIGTERM a running cue run's process group, SIGKILL it after grace_s, and record it interrupted."""
+    from .selfcue import _run_column
+
+    config = config or default_config()
+    conn = cues._open(config)
+    try:
+        rows = conn.execute(
+            f"select r.* from runs r where {_run_column(conn)}=? and r.status='running'", (str(run_id),)
+        ).fetchall()
+        if not rows:
+            raise CrewError(f"no running run {run_id}")
+        return _interrupt(conn, config, cues.settings(config), dict(rows[0]), grace_s)
+    finally:
+        conn.close()
+
+
+def _interrupt(conn: Any, config: WorkbenchConfig, st: dict[str, Any], run: dict[str, Any], grace_s: float) -> dict[str, Any]:
+    base = cues.runs_dir(config) / (run.get("run_key") or str(run["id"]))
+    signalled = bool(run["pid"]) and cues._kill_group(run["pid"], cues._marker(base), grace_s)
+    status = cues._finish(conn, config, st, run["id"], int(time.time()), status="interrupted", detail=f"stopped with {grace_s:g}s grace")
+    return {"run_id": run.get("run_key") or run["id"], "signalled": signalled, "status": status}
+
+
+def shutdown(config: WorkbenchConfig | None = None, grace_s: float = SHUTDOWN_GRACE_S) -> dict[str, Any]:
+    """After SIGTERM: start nothing, let running runs finish for grace_s, then stop the rest as interrupted."""
+    config = config or default_config()
+    st = cues.settings(config)
+    deadline = time.monotonic() + grace_s
+    conn = cues._open(config)
+    try:
+        while True:
+            report: dict[str, Any] = {"reaped": [], "errors": []}
+            cues._reap(conn, config, st, int(time.time()), report)
+            running = [dict(row) for row in conn.execute("select * from runs where status='running' and mode != 'upkeep'").fetchall()]
+            if not running or time.monotonic() >= deadline:
+                break
+            time.sleep(POLL_S)
+        interrupted = [_interrupt(conn, config, st, run, cues.KILL_GRACE_S)["run_id"] for run in running]
+    finally:
+        conn.close()
+    return {"interrupted": interrupted}
+
+
+# Read-only views and doctor -----------------------------------------------------------------
+
+
+def crew_view(config: WorkbenchConfig | None = None, now: int | None = None) -> dict[str, Any]:
+    """Members as the last pass saw them, with pending inbox, guard_stale and staleness, and the dispatcher heartbeat.
+
+    Read-only: it reads crew.sqlite and the registry and runs nothing, so the bench may poll it.
+    """
+    config = config or default_config()
+    now = int(time.time()) if now is None else now
+    declared, errors = members(config)
+    seen = {row["name"]: dict(row) for row in _rows(config, "select * from crew_members")}
+    pending = dict(_rows(config, "select member, count(*) from inbox where delivered_at is null group by member"))
+    guard_stale = {row["session_id"]: row["guard_stale"] for row in ledger.session_states(config) if row.get("guard_stale")}
+    rows = []
+    for name, member in declared.items():
+        row = seen.get(name, {})
+        observed = row.get("observed_at")
+        rows.append({
+            "name": name, "role": member["role"], "host": member["host"], "state": row.get("state"),
+            "state_detail": row.get("state_detail"), "observed_at": observed,
+            "stale": observed is None or now - observed > STALE_S, "inbox": pending.get(name, 0),
+            "guard_stale": guard_stale.get(row.get("session_id")), "restarts": row.get("restarts", 0),
+        })
+    return {"members": rows, "dispatcher": _heartbeat(config, now), "errors": errors}
+
+
+def _heartbeat(config: WorkbenchConfig, now: int) -> dict[str, Any] | None:
+    conn = cues._read(config)
+    if conn is None:
+        return None
+    try:
+        if not conn.execute("select 1 from sqlite_master where name='heartbeat'").fetchall():
+            return None
+        beat = conn.execute("select pid, at, mode from heartbeat where id=1").fetchall()
+    finally:
+        conn.close()
+    if not beat:
+        return None
+    age = now - beat[0]["at"]
+    return {"pid": beat[0]["pid"], "at": beat[0]["at"], "mode": beat[0]["mode"], "age_s": age, "stale": age > STALE_S}
+
+
+def doctor(config: WorkbenchConfig | None = None, system: str | None = None) -> list[str]:
+    """Server-mode problems for doctor: a claude too old for the wake path, and on Linux no linger."""
+    config = config or default_config()
+    st = cues.settings(config)
+    if st["mode"] != "server":
+        return []
+    problems = []
+    try:
+        out = _cli([_claude(st), "--version"])
+        found = re.search(r"(\d+)\.(\d+)\.(\d+)", out.stdout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        out, found = None, None
+        problems.append(f"cannot run claude --version: {exc}")
+    wanted = ".".join(map(str, MIN_CLAUDE))
+    if out is not None and not found:
+        problems.append(f"claude --version printed no version; crew hosts need {wanted} or later")
+    elif found and tuple(map(int, found.groups())) < MIN_CLAUDE:
+        problems.append(f"claude {found.group(0)} is older than {wanted}, which the background wake path needs")
+    if (system or sys.platform) in ("Linux", "linux"):
+        user = os.environ.get("USER") or str(os.getuid())
+        try:
+            linger = _cli(["loginctl", "show-user", user, "-p", "Linger"]).stdout.strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            linger = f"unknown ({exc})"
+        if linger != "Linger=yes":
+            problems.append(f"linger is off ({linger or 'no answer'}), so the crew's user units stop at logout")
+    return problems

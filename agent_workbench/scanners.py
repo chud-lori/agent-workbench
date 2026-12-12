@@ -45,6 +45,7 @@ def scan_all(config: WorkbenchConfig | None = None) -> list[Finding]:
     findings.extend(scan_large_state(config))
     findings.extend(scan_stale_doc_paths(config))
     findings.extend(scan_cue_timer(config))
+    findings.extend(scan_crew_host(config))
     return sorted(findings, key=_finding_sort_key)
 
 
@@ -231,6 +232,20 @@ def scan_cue_timer(config: WorkbenchConfig) -> list[Finding]:
             problem,
             "Run `run_cli.py cue os-diff` to see what changed in the OS scheduler, then `cue os-diff --apply` or ./setup.sh --cues.",
         )
+    ]
+
+
+def scan_crew_host(config: WorkbenchConfig) -> list[Finding]:
+    """Server mode: a claude too old for the background wake path, or no linger for the crew's user units."""
+    from .crewhost import doctor
+    from .cues import crew_dir
+
+    return [
+        Finding(
+            "medium", "crew", str(crew_dir(config) / "dispatcher.json"), None, "Crew host not ready", problem,
+            "Update Claude Code, or run `loginctl enable-linger` once on Linux.",
+        )
+        for problem in doctor(config)
     ]
 
 

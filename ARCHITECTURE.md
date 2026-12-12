@@ -434,3 +434,31 @@ An agent schedules its own work with the `cue_set`, `queue_add` and `run_start` 
 Runs get `AGENT_WORKBENCH_CUE_DEPTH` and `AGENT_WORKBENCH_CHAIN_ID` in their environment and a `[agent-workbench cue N]` header on the prompt. Hook points for the asks and watch features: `release_cue(cue_id, ask_id, approve)` arms or cancels a held cue, `fire_when(cue_id, caused_by_run=...)` queues a `when` cue with the causing run's chain and depth, and `run_lineage(run_key)` reads them.
 
 **Proof.** A cue with `require_proof` (the default for agent cues) gets a footer asking for a `json` fence in the `harness/agents/cue-run.md` returns schema. `validate_return.py` checks the shape; then `proof.verify` re-checks each `done` record without a model: `file` (sha256 inside the run's folder), `cite` (`path:line` resolves), `command` (an argv prefix declared in `.state/crew/proof-commands.json`, re-run with list argv, exit code compared) and `gh` (state re-read). The verdict is `proof_ok` (item `done`), `proof_warning` or `no_report` (item `done_unproven`, which never satisfies `depends_on`). A `failed` or `blocked` record fails the item.
+
+## 9. Crew hosts (`crewhost.py` → `.state/crew.sqlite`, `.state/crew/members.json`)
+
+Server mode only: in local mode every entry point, and `run_start` with `host` `bg` or `tmux`, answers "not available in local mode (server mode only)". A long-lived lead and its members are declared in `.state/crew/members.json` (yours, mode 0600):
+
+```json
+{"crew": "main", "members": [
+  {"name": "lead", "role": "lead", "host": "bg", "cwd": "/srv/work", "profile": "default"},
+  {"name": "dev", "host": "tmux", "cwd": "/srv/work/app", "prompt": "You are the app member. Wait for your inbox."}
+]}
+```
+
+The dispatcher and the lead reach a member only through a `CrewSink`: `state(member)` is one of `working`, `idle`, `at_prompt`, `limit` or `absent`; `inject(member, text, run_id=...)` sends text only while the state is `idle`; `ensure(member, profile)` starts an absent member and waits `start_timeout_s` (from `dispatcher.json`) for `idle` or `working`. A member that does not get there is recorded `stuck` in `crew_members` and in the ledger, an alert fires, and nothing is injected into it.
+
+| Host | Start | Wake | State from outside |
+|---|---|---|---|
+| `bg` | `claude "<prompt>" --bg --name aw-<crew>-<member>` | `claude --resume <sessionId> --bg "<text>"`, only when `claude agents` says `done` | `claude agents --json --all`, matched on `name`: `working`, `blocked` → `at_prompt`, `done` → `idle`, `failed`/`stopped`/missing → `absent`; a `limit` from the registry hooks wins |
+| `tmux` | `tmux new-window` (or `new-session -s aw-<crew>`) running `env -u CLAUDE_CODE_SAFE_MODE ... AGENT_WORKBENCH_MEMBER=<m> claude "<prompt>" --session-id <uuid>`, under `systemd-run --scope -p MemoryMax=` where available | `tmux send-keys -l` of one line, then `Enter`, only when idle; tmux confirms nothing | the registry hooks for the chosen session id, plus `capture-pane` matched against the fixed `SCREEN_PATTERNS` (trust dialog, not logged in, update prompt). The screen text is matched and dropped, never stored, logged or passed to a model |
+
+`crewhost.wake(member, text)` (CLI `crew wake`, and `run_start` with `host` and `member`) returns `running` when the text was injected and `deferred` otherwise, including on a `blocked` session, with the text held in the member's `inbox`. Text that starts with `/`, `!` or `-`, or holds control characters, is refused, since a session would run it as a command. The inbox is delivered three ways: the Stop hook puts it on its block reason (even on a second stop), the UserPromptSubmit hook prints it, and each server pass injects it into a member that is idle. A run on a profile may wake only a member on the same profile.
+
+**Server pass.** `cue run` calls `crewhost.tick` after each dispatcher pass: it observes every member (`crew_members.observed_at` is the member heartbeat), hands an idle member its inbox, and restarts a member whose session is `guard_stale` once it is idle (`claude respawn <id>` for `bg`, `tmux respawn-pane -k` with `claude --resume` in the same window for `tmux`). `crew status` and the bench's `/api/crew` (read-only; it runs no command) show each member's state, pending inbox, `guard_stale` and `STALE` when it was last observed over 2 minutes ago, and a dispatcher heartbeat over 2 minutes old as `STALE`.
+
+**Stopping.** `crewhost.stop(run_id, grace_s=30)` (CLI `crew stop`) SIGTERMs a cue run's process group, SIGKILLs it after the grace and records the run `interrupted`; its item goes back to `waiting` while attempts remain. On SIGTERM, `cue run` starts nothing more, lets running runs finish for 15 seconds, then stops the rest the same way. The run is found by its `run_key` where the store has one.
+
+**Member identity.** A member's environment carries `AGENT_WORKBENCH_MEMBER`, `AGENT_WORKBENCH_CREW`, `AGENT_WORKBENCH_ROLE`, `AGENT_WORKBENCH_HOST_KIND` and `AGENT_WORKBENCH_STARTED_BY=crew`, and never the launcher's run id or unattended flag. A feature that needs to know which member is calling, such as an ask's `by`, calls `crewhost.member_of(config, env, session_id)`: it returns the name only when the session id matches the one the crew recorded for that member.
+
+**Doctor.** In server mode `doctor_report` flags a `claude --version` below 2.1.285 (the background wake path) and, on Linux, `Linger` not `yes`. The supervised units, linger and restart policy are the dispatcher's (`setup.sh --crew`, section 3); nothing is installed without `--crew`.

@@ -417,15 +417,15 @@ TOOLS.update({
     "run_start": {
         "description": (
             "Start a headless run now, through the cue dispatcher and its guard checks. RunSpec: cwd, prompt or "
-            "prompt_path, profile, started_by, priority. Model, tools and limits come from the profile; host is "
-            "headless only. Returns run_id and status running, deferred (with the wait reason) or refused."
+            "prompt_path, profile, started_by, priority. Model, tools and limits come from the profile. host is "
+            "headless, or on a server bg or tmux with the crew member to wake. Returns run_id and status running, deferred (with the wait reason) or refused."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "cwd": _TARGET, "prompt": _PROMPT, "prompt_path": {"type": "string"},
                 "profile": {"type": "string"}, "started_by": {"type": "string"}, "priority": {"type": "integer"},
-                "host": {"type": "string"}, "permission_mode": {"type": "string"}, "bare": {"type": "boolean"},
+                "host": {"type": "string"}, "member": {"type": "string"}, "permission_mode": {"type": "string"}, "bare": {"type": "boolean"},
             },
             "additionalProperties": False,
         },

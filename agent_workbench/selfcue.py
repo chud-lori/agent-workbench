@@ -27,7 +27,7 @@ MIN_INTERVAL_S = 900
 TRUSTS = ("internal", "allowlisted", "external")
 WHEN = ("after", "ask", "watch", "before_event")
 EXTERNAL_PROFILE = "external"
-RUNSPEC = ("cwd", "prompt", "prompt_path", "profile", "started_by", "priority", "host", "permission_mode", "bare")
+RUNSPEC = ("cwd", "prompt", "prompt_path", "profile", "started_by", "priority", "host", "member", "permission_mode", "bare")
 RUN_ENV = cues.RUN_ENV["run_id"]
 CHAIN_ENV = cues.RUN_ENV["chain_id"]
 DEPTH_ENV = cues.RUN_ENV["depth"]
@@ -529,7 +529,7 @@ def _check_owner(config: WorkbenchConfig, query: str, row_id: int, label: str, e
 
 
 def start(config: WorkbenchConfig | None, spec: dict[str, Any], env: dict[str, str] | None = None) -> dict[str, Any]:
-    """Start a headless run now through the dispatcher: {run_id, status: running|deferred|refused, reason}."""
+    """Start a headless run now through the dispatcher, or wake a crew member on a server: {run_id, status, reason}."""
     config = config or default_config()
     refused = _refused_spec(spec)
     if refused:
@@ -540,6 +540,10 @@ def start(config: WorkbenchConfig | None, spec: dict[str, Any], env: dict[str, s
             prompt = Path(spec["prompt_path"]).expanduser().read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             return {"run_id": None, "status": "refused", "reason": f"cannot read prompt_path: {exc}"}
+    if spec.get("host", "headless") != "headless":
+        from . import crewhost
+
+        return crewhost.start(config, spec, prompt or "", env)
     try:
         added = queue_add(
             config, spec.get("cwd") or "", prompt or "", profile=spec.get("profile"), priority=spec.get("priority", 0),
@@ -580,8 +584,10 @@ def _refused_spec(spec: Any) -> str | None:
         return "--bare skips every guard hook, so it is never used"
     if spec.get("permission_mode", "dontAsk") != "dontAsk":
         return f"permission_mode must be dontAsk, not {spec['permission_mode']!r}"
-    if spec.get("host", "headless") != "headless":
-        return f"host {spec['host']!r} is not available; cue runs are headless"
+    if spec.get("host", "headless") not in ("headless", "bg", "tmux"):
+        return f"host {spec['host']!r} is not available; it is headless, or bg or tmux on a server"
+    if bool(spec.get("member")) != (spec.get("host", "headless") != "headless"):
+        return "a member is named exactly when the host is bg or tmux"
     if not spec.get("prompt") and not spec.get("prompt_path"):
         return "a RunSpec needs prompt or prompt_path"
     return None

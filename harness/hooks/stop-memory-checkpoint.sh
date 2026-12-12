@@ -20,6 +20,13 @@ WORKBENCH="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)" || exit 0
 . "$WORKBENCH/harness/hooks/lib/hook-input.sh" || exit 0
 read_hook_input
 
+# A crew member's held messages (server mode) ride on the block reason, even on a second stop.
+HOOK_INBOX=""
+if [ -n "${AGENT_WORKBENCH_MEMBER:-}" ] || [ -f "${AGENT_WORKBENCH_STATE_DIR:-$WORKBENCH/.state}/crew/members.json" ]; then
+    HOOK_INBOX="$(python3 "$WORKBENCH/run_cli.py" crew deliver --session "$HOOK_SESSION_ID" --via Stop 2>>"$HOOK_ERROR_LOG")" || HOOK_INBOX=""
+fi
+export HOOK_INBOX
+
 # The heredoc is python's stdin (the program), so the hook payload travels
 # via an environment variable rather than a pipe.
 python3 - <<'EOF' 2>/dev/null || true
@@ -32,19 +39,21 @@ try:
 except Exception:
     payload = {}
 
-if isinstance(payload, dict) and payload.get("stop_hook_active"):
+inbox = os.environ.get("HOOK_INBOX", "").strip()
+active = isinstance(payload, dict) and payload.get("stop_hook_active")
+if active and not inbox:
     sys.exit(0)
 
-print(json.dumps({
-    "decision": "block",
-    "reason": (
+reasons = [inbox] if inbox else []
+if not active:
+    reasons.append(
         "Routine memory checkpoint - NOT an error, the harness renders any "
         "blocking Stop hook this way. Store any durable knowledge from this "
         "turn (decisions, gotchas, run results, new scripts/conventions) with "
         "brain_remember on the agent-workbench MCP, with a source reference. "
         "If nothing durable was learned, end immediately without commentary."
-    ),
-}))
+    )
+print(json.dumps({"decision": "block", "reason": "\n\n".join(reasons)}))
 EOF
 
 exit 0

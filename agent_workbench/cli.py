@@ -176,6 +176,16 @@ def main(argv: list[str] | None = None) -> int:
     crew_status_cmd = crew_sub.add_parser("status", help="List sessions with their state, and any usage limit being held")
     crew_status_cmd.add_argument("--all", action="store_true", help="Include ended sessions (kept for a week)")
     crew_status_cmd.add_argument("--json", action="store_true")
+    crew_sub.add_parser("ensure", help="Start a crew member if it is absent (server mode only)").add_argument("member")
+    crew_wake = crew_sub.add_parser("wake", help="Give a member text now if idle, else hold it in its inbox (server mode only)")
+    crew_wake.add_argument("member")
+    crew_wake.add_argument("--text", required=True)
+    crew_deliver = crew_sub.add_parser("deliver", help="Print and mark delivered a session's crew inbox (used by the Stop and prompt hooks)")
+    crew_deliver.add_argument("--session", default=None)
+    crew_deliver.add_argument("--via", default="hook")
+    crew_stop = crew_sub.add_parser("stop", help="Stop a running cue run: SIGTERM, then SIGKILL after the grace period")
+    crew_stop.add_argument("run_id")
+    crew_stop.add_argument("--grace", type=float, default=30)
     cue_cmd = sub.add_parser("cue", help="Cues: stored triggers that start headless runs, their queue, runs and kill switch")
     cue_sub = cue_cmd.add_subparsers(dest="cue_command", required=True)
     cue_sub.add_parser("tick", help="One dispatcher pass (local mode: what the OS timer runs)")
@@ -462,8 +472,11 @@ def main(argv: list[str] | None = None) -> int:
 
         record_usage(json.loads(sys.stdin.read()), config)
     elif args.command == "crew":
-        report = {"sessions": session_states(config, include_ended=args.all), "limit_until": limit_until(config)}
-        print(dump_json(report) if args.json else _format_crew(report))
+        try:
+            return _crew(args, config)
+        except cues.CueError as exc:
+            print(f"Error: {exc}")
+            return 2
     elif args.command == "cue":
         try:
             return _cue(args, config)
@@ -539,6 +552,33 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif args.command == "mcp-server":
         return serve()
+    return 0
+
+
+def _crew(args: argparse.Namespace, config: WorkbenchConfig) -> int:
+    from . import crewhost
+
+    command = args.crew_command
+    if command == "status":
+        report = {
+            "sessions": session_states(config, include_ended=args.all), "limit_until": limit_until(config),
+            **crewhost.crew_view(config),
+        }
+        print(dump_json(report) if args.json else _format_crew(report))
+    elif command == "ensure":
+        report = crewhost.ensure(config, args.member)
+        print(dump_json(report))
+        return 0 if report["ok"] else 1
+    elif command == "wake":
+        report = crewhost.wake(config, args.member, args.text, started_by="cli")
+        print(dump_json(report))
+        return 1 if report["status"] == "refused" else 0
+    elif command == "deliver":
+        text = crewhost.deliver(config, args.session, via=args.via)
+        if text:
+            print(text)
+    elif command == "stop":
+        print(dump_json(crewhost.stop(config, args.run_id, args.grace)))
     return 0
 
 
@@ -865,6 +905,17 @@ def _format_activity(report: dict) -> str:
 
 def _format_crew(report: dict) -> str:
     lines = [f"Usage limit held until {report['limit_until']}"] if report["limit_until"] else []
+    beat = report.get("dispatcher")
+    if beat and beat["mode"] == "server":
+        lines.append(f"Dispatcher heartbeat {beat['age_s']}s ago" + ("  STALE" if beat["stale"] else ""))
+    for row in report.get("members", []):
+        flags = [flag for flag, on in (("STALE", row["stale"]), ("guard_stale", row["guard_stale"])) if on]
+        lines.append(
+            f"{row['role']} {row['name']} ({row['host']})  {row['state'] or 'never seen'}"
+            + (f" ({row['state_detail']})" if row["state_detail"] else "")
+            + (f"  inbox {row['inbox']}" if row["inbox"] else "") + "".join(f"  {flag}" for flag in flags)
+        )
+    lines.extend(f"Error: {error}" for error in report.get("errors", []))
     for row in report["sessions"]:
         state = row["state"] or "unknown"
         if row.get("state_detail"):

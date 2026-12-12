@@ -856,15 +856,15 @@ def _ours(pid: int, marker: str) -> bool:
     return marker in args
 
 
-def _kill_group(pid: int, marker: str) -> bool:
-    """SIGTERM the run's process group, then SIGKILL whatever is left after KILL_GRACE_S."""
+def _kill_group(pid: int, marker: str, grace_s: float = KILL_GRACE_S) -> bool:
+    """SIGTERM the run's process group, then SIGKILL whatever is left after grace_s."""
     if not _ours(pid, marker):
         return False
     try:
         os.killpg(pid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError):
         return True
-    deadline = time.monotonic() + KILL_GRACE_S
+    deadline = time.monotonic() + grace_s
     while time.monotonic() < deadline:
         if pid in _children:
             _children[pid].poll()
@@ -946,7 +946,7 @@ def _finish(
         state = "done" if proof in ("n/a", "proof_ok") else "done_unproven"
     elif status == "no_report":
         state = "done_unproven"
-    elif status == "lost" and run["attempts"] < run["max_attempts"]:
+    elif status in ("lost", "interrupted") and run["attempts"] < run["max_attempts"]:
         state = "waiting"
     elif status == "failed" and detail.startswith("killed"):
         state = "cancelled"
@@ -1209,7 +1209,7 @@ def _pass(config: WorkbenchConfig, now: int | None = None) -> dict[str, Any]:
 
 
 def run_loop(config: WorkbenchConfig | None = None, max_passes: int | None = None) -> int:
-    """Server mode: hold the lock and pass at least every TICK_MAX_S until SIGTERM."""
+    """Server mode: hold the lock and pass at least every TICK_MAX_S until SIGTERM, then let runs wind down."""
     config = config or default_config()
     require_server(config, "cue run")
     lock = _Lock(config)
@@ -1221,13 +1221,22 @@ def run_loop(config: WorkbenchConfig | None = None, max_passes: int | None = Non
             report = _pass(config)
             if any(report[key] for key in ("errors", "fired", "missed", "started", "reaped")):
                 print(json.dumps(report, sort_keys=True), flush=True)
+            crew = _crewhost().tick(config)
+            if any(crew[key] for key in ("delivered", "restarted", "errors")):
+                print(json.dumps({"crew": crew}, sort_keys=True), flush=True)
             passes += 1
             if max_passes is not None and passes >= max_passes:
                 break
             stop.wait(_sleep_for(config))
+        if stop.is_set():
+            print(json.dumps({"shutdown": _crewhost().shutdown(config)}, sort_keys=True), flush=True)
     finally:
         lock.release()
     return 0
+
+
+def _crewhost() -> Any:
+    return importlib.import_module("agent_workbench.crewhost")
 
 
 def _sleep_for(config: WorkbenchConfig) -> float:

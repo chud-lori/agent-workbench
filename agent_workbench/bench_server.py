@@ -497,12 +497,21 @@ def _health_list(config: WorkbenchConfig, query: dict[str, str], which: str) -> 
     return 200, _envelope(config, kept, counts, total=len(kept), **extra)
 
 
+def crew(config: WorkbenchConfig, query: dict[str, str]) -> tuple[int, Any]:
+    """Crew members as the server's last pass saw them, guard_stale included, and the dispatcher heartbeat."""
+    from .crewhost import crew_view
+
+    view = crew_view(config)
+    return 200, _envelope(config, view["members"], {}, dispatcher=view["dispatcher"], errors=view["errors"])
+
+
 ROUTES: dict[str, Callable[[WorkbenchConfig, dict[str, str]], tuple[int, Any]]] = {
     "/api/notes": notes,
     "/api/rules": rules,
     "/api/graph": graph_view,
     "/api/health/stores": lambda config, query: _health_list(config, query, "stores"),
     "/api/health/checks": lambda config, query: _health_list(config, query, "checks"),
+    "/api/crew": crew,
 }
 
 

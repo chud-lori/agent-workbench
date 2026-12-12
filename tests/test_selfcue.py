@@ -277,7 +277,7 @@ class StartTests(SelfCueCase):
     def test_unsafe_run_specs_are_refused_before_anything_is_queued(self) -> None:
         for spec, why in (
             ({"bare": True}, "--bare"), ({"permission_mode": "bypassPermissions"}, "dontAsk"),
-            ({"host": "tmux"}, "headless"), ({"max_budget_usd": 50}, "unknown RunSpec"),
+            ({"host": "tmux"}, "member is named"), ({"host": "screen"}, "headless"), ({"max_budget_usd": 50}, "unknown RunSpec"),
         ):
             result = selfcue.start(self.config, {"cwd": str(self.target), "prompt": "do it", **spec}, env={})
             self.assertEqual(result["status"], "refused")
