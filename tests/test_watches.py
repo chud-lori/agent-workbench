@@ -222,13 +222,14 @@ class LoopTests(WatchTestCase):
             self.assertEqual(watches.depth_cap(), 1)
         self.assertEqual(watches.depth_cap(), watches.MAX_CHAIN_DEPTH)
 
-    def test_a_run_unknown_to_the_store_falls_back_to_the_depth_in_its_env(self) -> None:
+    def test_an_emit_naming_a_run_unknown_to_the_store_takes_nothing_from_its_env(self) -> None:
         watch = self.watch("push", {"source": "tracker", "item_key": "T-1"})
         env = {"AGENT_WORKBENCH_RUN_ID": "999", "AGENT_WORKBENCH_CUE_DEPTH": "2", "AGENT_WORKBENCH_CHAIN_ID": "remote-chain"}
         watches.change_emit(self.config, "tracker", "T-1", "v2", "h2", "status moved", run_key="999", env=env)
         self.tick(300)
         item = self.wake_items(watch["cue_id"])[0]
-        self.assertEqual((item["depth"], item["chain_id"]), (3, "remote-chain"))
+        # The emitter's env is its own word: a fresh chain there would reset every chain cap.
+        self.assertEqual((item["depth"], item["chain_id"]), (0, None))
 
     def test_the_store_beats_the_env_for_a_known_run(self) -> None:
         watch = self.watch("push", {"source": "tracker", "item_key": "T-1"})

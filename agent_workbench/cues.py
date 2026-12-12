@@ -651,7 +651,7 @@ def _dispatch(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: 
     limit = ledger.limit_until(config, account=ledger._account())
     guard: tuple[Any, str | None] | None = None
     running = conn.execute("select count(*) from runs where status='running' and mode != 'upkeep'").fetchall()[0][0]
-    busy = {row[0] for row in conn.execute("select target from target_locks")}
+    busy = {key for row in conn.execute("select target from target_locks") for key in row[0].split("\n")}
     day_start = now - now % 86400
     spent = conn.execute("select coalesce(sum(cost_usd), 0) from runs where started_at >= ?", (day_start,)).fetchall()[0][0]
     items = conn.execute(
@@ -788,10 +788,11 @@ def _start(
             "values(?,?,?,?,'running',?,'n/a',?)",
             (item["id"], "command" if command else "headless", session_id, now, timeout, run_key),
         ).lastrowid
-        for key in _lock_keys(item["target"]) if item["target"] else []:
+        if item["target"]:
+            # One row per run, holding every key of the folder, one per line.
             conn.execute(
                 "insert into target_locks(target, queue_id, run_id, held_at) values(?,?,?,?)",
-                (key, item["id"], run_id, now),
+                ("\n".join(_lock_keys(item["target"])), item["id"], run_id, now),
             )
         conn.execute("update queue set state='running', attempts=attempts+1 where id=?", (item["id"],))
     identity = {
@@ -803,11 +804,10 @@ def _start(
             env = dict(os.environ)
         else:
             model = profile.get("model")
-            prompt = item["prompt"]
+            prompt = proofs.run_prompt(item["prompt"], f"cue {item['cue_id']}", bool(item["cue_proof"]))
             ask_id = _ask_of(item)
             if ask_id is not None:
                 prompt = f"{asks.wake(conn, ask_id, item['id'])}\n\n{prompt}"
-            prompt = proofs.run_prompt(prompt, f"cue {item['cue_id']}", bool(item["cue_proof"]))
             argv = guard.launch_argv(profile, prompt, model=model, session_id=session_id, claude=st["claude"])
             if "stream-json" not in argv:
                 raise CueError("launch_argv did not ask for stream-json output, so a stuck start could not be seen")
