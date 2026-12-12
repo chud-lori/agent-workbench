@@ -131,8 +131,11 @@ class CueTestCase(unittest.TestCase):
         self.sql("update cues set next_fire_at=? where id=?", (now - late_s, cue_id))
         return now
 
+    def base(self, run_id: int) -> Path:
+        return cues.run_base(self.config, self.sql("select * from runs where id=?", (run_id,))[0])
+
     def wait_exit(self, run_id: int) -> None:
-        exit_file = cues.runs_dir(self.config) / f"{run_id}.exit"
+        exit_file = Path(f"{self.base(run_id)}.exit")
         deadline = time.time() + 20
         while not exit_file.exists() and time.time() < deadline:
             time.sleep(0.05)
@@ -161,7 +164,8 @@ class DispatchTests(CueTestCase):
         self.assertEqual(self.sql("select state from queue where id=?", (run["queue_id"],))[0][0], "done")
         self.assertEqual(self.sql("select count(*) from target_locks")[0][0], 0)
         env = json.loads((self.target / "env.json").read_text())
-        self.assertEqual(env["AGENT_WORKBENCH_RUN_ID"], str(run_id))
+        run_key = self.sql("select run_key from runs where id=?", (run_id,))[0][0]
+        self.assertEqual((len(run_key), env["AGENT_WORKBENCH_RUN_ID"]), (32, run_key))
         self.assertEqual(env["AGENT_WORKBENCH_CUE_ID"], str(cue["id"]))
         self.assertEqual(env["AGENT_WORKBENCH_UNATTENDED"], "1")
         self.assertEqual(env["AGENT_WORKBENCH_STARTED_BY"], "cue")
@@ -194,7 +198,10 @@ class DispatchTests(CueTestCase):
             env={**os.environ, "AGENT_WORKBENCH_STATE_DIR": str(self.state)},
         )
         self.assertEqual(proc.returncode, 1, proc.stderr)
-        self.assertIn("unattended guard not installed (#61)", proc.stdout)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["started"], [])
+        # Without #61 the module is missing; with it, its hooks are not installed in this temp state.
+        self.assertTrue(any(e.startswith(("unattended guard not installed", "unattended guard not ready")) for e in report["errors"]), report["errors"])
 
     def test_a_usage_limit_holds_items_until_it_resets(self) -> None:
         cue = self.add()
@@ -308,8 +315,9 @@ class DispatchTests(CueTestCase):
         run_id = cues.tick(self.config, now)["started"][0]
         self.assertGreater(run_id, 9)
         pid = self.sql("select pid from runs where id=?", (run_id,))[0][0]
-        self.assertTrue(cues._ours(pid, cues._marker(cues.runs_dir(self.config) / str(run_id))))
-        self.assertFalse(cues._ours(pid, cues._marker(cues.runs_dir(self.config) / str(run_id)[0])))
+        base = str(self.base(run_id))
+        self.assertTrue(cues._ours(pid, cues._marker(Path(base))))
+        self.assertFalse(cues._ours(pid, cues._marker(Path(base[:-1]))))
 
     def test_a_run_is_ended_at_the_guard_denial_limit(self) -> None:
         self.profiles["default"] = {"stub": "silent", "timeout_s": 600}
@@ -318,10 +326,11 @@ class DispatchTests(CueTestCase):
         run_id = cues.tick(self.config, now)["started"][0]
         pid = self.sql("select pid from runs where id=?", (run_id,))[0][0]
         self.wait_for(self.target / "env.json")
-        self.denials[str(run_id)] = 2
+        run_key = self.sql("select run_key from runs where id=?", (run_id,))[0][0]
+        self.denials[run_key] = 2
         cues.tick(self.config, now + 1)
         self.assertEqual(self.sql("select status from runs where id=?", (run_id,))[0][0], "running")
-        self.denials[str(run_id)] = 3
+        self.denials[run_key] = 3
         cues.tick(self.config, now + 2)
         run = self.sql("select status, output_tail from runs where id=?", (run_id,))[0]
         self.assertEqual(run["status"], "failed")
@@ -347,7 +356,7 @@ class DispatchTests(CueTestCase):
         cues.tick(self.config, now + 1)
         self.guard.record_limit.assert_called_once()
         self.assertEqual(self.guard.record_limit.call_args.args, ("turns",))
-        self.assertEqual(self.guard.record_limit.call_args.kwargs["run_id"], str(run_id))
+        self.assertEqual(self.guard.record_limit.call_args.kwargs["run_id"], self.sql("select run_key from runs where id=?", (run_id,))[0][0])
 
     def test_launch_argv_without_stream_json_is_refused(self) -> None:
         self.guard.launch_argv = lambda profile, prompt, **kwargs: [sys.executable, "-c", "pass"]
@@ -668,7 +677,7 @@ class UpkeepTests(CueTestCase):
         for round_ in range(7):
             log.write_bytes(b"x" * (cues.LOG_MAX_BYTES + 1))
             cues._upkeep_logs(None, self.config, {}, 0)
-        self.assertFalse(log.exists())
+        self.assertEqual(log.stat().st_size, 0)
         self.assertEqual(sorted(p.name for p in self.state.glob("hook-errors.log.*")), [f"hook-errors.log.{n}" for n in range(1, 6)])
 
     def test_temp_cleanup_stays_inside_tmp_and_spares_new_files(self) -> None:
@@ -683,6 +692,140 @@ class UpkeepTests(CueTestCase):
         os.utime(outside, (week_ago, week_ago))
         cues._upkeep_tmp(None, self.config, {}, int(time.time()))
         self.assertEqual((old.exists(), new.exists(), outside.exists()), (False, True, True))
+
+
+class ReviewFixTests(CueTestCase):
+    COMMAND = {"id": "backup", "schedule": {"every": 3600}, "argv": ["true"]}
+
+    def commands(self, entries: list) -> None:
+        self.write("commands.json", {"commands": entries})
+        path = cues.crew_dir(self.config) / "commands.json"
+        # Some filesystems keep mtime for a rewrite within the same tick of the clock.
+        os.utime(path, ns=(time.time_ns(), time.time_ns() + len(entries) + 1))
+
+    def active_commands(self) -> list[tuple]:
+        return [tuple(row) for row in self.sql("select source_ref, enabled, cancelled_at is null from cues where kind='command'")]
+
+    def test_a_command_removed_and_added_back_comes_back_without_breaking_the_tick(self) -> None:
+        entry = {**self.COMMAND, "cwd": str(self.target)}
+        self.commands([entry])
+        cues.tick(self.config)
+        self.commands([])
+        cues.tick(self.config)
+        self.assertEqual(self.active_commands(), [("commands.json:backup", 0, 0)])
+        self.commands([entry])
+        cues.tick(self.config)
+        cues.tick(self.config)
+        self.assertEqual(self.active_commands(), [("commands.json:backup", 1, 1)])
+
+    def test_a_refused_commands_file_fixed_by_chmod_alone_is_picked_up(self) -> None:
+        self.commands([{**self.COMMAND, "cwd": str(self.target)}])
+        cues.tick(self.config)
+        path = cues.crew_dir(self.config) / "commands.json"
+        os.chmod(path, 0o644)
+        self.assertTrue(any("refusing commands.json" in e for e in cues.tick(self.config)["errors"]))
+        self.assertEqual(self.active_commands(), [("commands.json:backup", 0, 0)])
+        os.chmod(path, 0o600)
+        self.assertEqual(cues.tick(self.config)["errors"], [])
+        self.assertEqual(self.active_commands(), [("commands.json:backup", 1, 1)])
+
+    def test_an_accepted_commands_file_opened_up_by_chmod_alone_is_refused(self) -> None:
+        self.commands([{**self.COMMAND, "cwd": str(self.target)}])
+        cues.tick(self.config)
+        self.assertEqual(self.active_commands(), [("commands.json:backup", 1, 1)])
+        os.chmod(cues.crew_dir(self.config) / "commands.json", 0o666)
+        self.assertTrue(any("refusing commands.json" in e for e in cues.tick(self.config)["errors"]))
+        self.assertEqual(self.active_commands(), [("commands.json:backup", 0, 0)])
+
+    def test_a_scoped_pause_keeps_a_shell_touched_pause_file(self) -> None:
+        cue = self.add()
+        cues.crew_dir(self.config).mkdir(parents=True, exist_ok=True)
+        cues._paused_file(self.config).touch()
+        cues.pause(self.config, chain="other")
+        self.assertEqual(json.loads(cues._paused_file(self.config).read_text())["scopes"], ["all", "chain:other"])
+        self.assertEqual(cues.tick(self.config, self.due_now(cue["id"]))["started"], [])
+
+    def test_stale_run_files_and_old_denials_never_reach_a_new_run(self) -> None:
+        self.profiles["default"] = {"stub": "silent", "timeout_s": 600}
+        cue = self.add()
+        runs = cues.runs_dir(self.config)
+        runs.mkdir(parents=True)
+        for number in range(1, 30):
+            (runs / f"{number}.exit").write_text("0")
+            self.denials[str(number)] = 9
+        now = self.due_now(cue["id"])
+        run_id = cues.tick(self.config, now)["started"][0]
+        self.wait_for(self.target / "env.json")
+        cues.tick(self.config, now + 1)
+        self.assertEqual(self.sql("select status from runs where id=?", (run_id,))[0][0], "running")
+        self.assertEqual(self.sql("select count(*) from target_locks")[0][0], 1)
+
+    def test_a_reused_run_file_name_is_cleared_before_launch(self) -> None:
+        self.profiles["default"] = {"stub": "silent", "timeout_s": 600}
+        cue = self.add()
+        runs = cues.runs_dir(self.config)
+        runs.mkdir(parents=True)
+        fixed = "0" * 32
+        (runs / f"{fixed}.exit").write_text("0")
+        now = self.due_now(cue["id"])
+        with mock.patch.object(cues.uuid, "uuid4", return_value=mock.Mock(hex=fixed)):
+            run_id = cues.tick(self.config, now)["started"][0]
+        self.wait_for(self.target / "env.json")
+        cues.tick(self.config, now + 1)
+        self.assertEqual(self.sql("select status from runs where id=?", (run_id,))[0][0], "running")
+
+    def test_a_killed_wrapper_takes_its_process_group_with_it_before_the_retry(self) -> None:
+        self.profiles["default"] = {"stub": "spawn", "timeout_s": 600}
+        cue = self.add()
+        now = self.due_now(cue["id"])
+        run_id = cues.tick(self.config, now)["started"][0]
+        self.wait_for(self.target / "child.pid")
+        grandchild = int((self.target / "child.pid").read_text())
+        pid = self.sql("select pid from runs where id=?", (run_id,))[0][0]
+        os.kill(pid, signal.SIGKILL)
+        cues._children.pop(pid).wait(timeout=10)
+        cues.tick(self.config, now + 1)
+        self.assertEqual(self.sql("select status from runs where id=?", (run_id,))[0][0], "lost")
+        self.assertFalse(_alive(grandchild), "the old run's group outlived its wrapper into the retry")
+
+    def test_the_guard_is_asked_about_the_claude_the_runs_launch(self) -> None:
+        self.write("dispatcher.json", {"claude": "/opt/tools/claude"})
+        seen = {}
+        self.guard.guard_ready = lambda config, claude=None: (seen.setdefault("claude", claude), (True, ""))[1]
+        cue = self.add()
+        cues.tick(self.config, self.due_now(cue["id"]))
+        self.assertEqual(seen["claude"], "/opt/tools/claude")
+
+    def test_a_guard_without_a_claude_parameter_gets_it_through_the_env(self) -> None:
+        self.write("dispatcher.json", {"claude": "/opt/tools/claude"})
+        self.guard.guard_ready = lambda config: (os.environ.get(cues.CLAUDE_BIN_ENV) == "/opt/tools/claude", "wrong claude probed")
+        cue = self.add()
+        report = cues.tick(self.config, self.due_now(cue["id"]))
+        self.assertEqual(len(report["started"]), 1, report["errors"])
+
+    def test_the_installed_claude_path_is_the_default(self) -> None:
+        with mock.patch.dict(os.environ, {cues.CLAUDE_BIN_ENV: "/opt/tools/claude"}):
+            self.assertEqual(cues.settings(self.config)["claude"], "/opt/tools/claude")
+
+    def test_deadman_restart_never_matches_cue_runs(self) -> None:
+        procs = []
+        for tail in ("run_cli.py cue runs", "run_cli.py cue run"):
+            proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", *tail.split()])
+            self.addCleanup(proc.wait)
+            self.addCleanup(proc.kill)
+            procs.append(proc)
+        time.sleep(0.2)
+        self.assertEqual([cues._is_loop(proc.pid) for proc in procs], [False, True])
+
+    def test_rotation_keeps_an_open_log_writing_to_the_live_file(self) -> None:
+        self.state.mkdir(parents=True)
+        log = self.state / "cue-run.log"
+        with open(log, "ab", buffering=0) as held:
+            held.write(b"x" * (cues.LOG_MAX_BYTES + 1))
+            cues._upkeep_logs(None, self.config, {}, 0)
+            held.write(b"after rotation\n")
+        self.assertEqual(log.read_bytes(), b"after rotation\n")
+        self.assertEqual(Path(f"{log}.1").stat().st_size, cues.LOG_MAX_BYTES + 1)
 
 
 class ReadTests(CueTestCase):
