@@ -68,7 +68,7 @@ def decide():
         if isinstance(path, str) and path:
             target = os.path.realpath(os.path.join(payload.get("cwd") or os.getcwd(), path))
             for root in unattended.guarded_roots():
-                if target == str(root) or target.startswith(str(root) + os.sep):
+                if unattended.within(target, root):
                     return deny(unattended, "guard:self-edit", (
                         "agent-workbench guard: an unattended run may not edit the workbench or its state."
                     )), "guard:self-edit", "deny", path

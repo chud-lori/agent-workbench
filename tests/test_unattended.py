@@ -94,6 +94,12 @@ def _profile(**changes) -> dict:
     return profile
 
 
+def _bound(command: str) -> dict:
+    """A Bash action as the guard records it under the default profile and the stub engine."""
+    return {"tool": "Bash", "command": command, "profile": "default",
+            "profile_version": unattended.profile_version(_profile()), "engine": "2.1.341"}
+
+
 class UnattendedCase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -462,7 +468,7 @@ class CrewGuardTest(UnattendedCase):
 
 
 class ApprovalTest(UnattendedCase):
-    ACTION = {"tool": "Bash", "command": "terraform destroy", "profile": "default", "profile_version": "1"}
+    ACTION = _bound("terraform destroy")
 
     def test_hash_is_canonical(self) -> None:
         self.assertEqual(unattended.approval_hash({"a": 1, "b": [1, 2]}), unattended.approval_hash({"b": [1, 2], "a": 1}))
@@ -773,7 +779,7 @@ class ReviewFixTest(UnattendedCase):
     # Finding 4: an approval resumes one run, once.
     def test_an_approval_is_spent_by_its_resume(self) -> None:
         self._ready()
-        action = {"tool": "Bash", "command": "npm publish", "profile": "default", "profile_version": "1"}
+        action = _bound("npm publish")
         ask_id = unattended.file_ask("Bash: npm publish", "publishes a package", "skip", unattended.approval_hash(action),
                                      action=action, rule="r", run_id="run-1", cmd_sha256="c", config=self.config)
         unattended.answer_ask(ask_id, True, self.config)
@@ -900,6 +906,113 @@ class ReviewFixTest(UnattendedCase):
                                             config=self.config)
         self.assertFalse(result["ok"])
         self.assertEqual(unattended.get_ask(ask_id, self.config)["status"], "approved")
+
+
+class SecondReviewFixTest(UnattendedCase):
+    def _approved(self, command: str, action: dict | None = None) -> int:
+        action = action or _bound(command)
+        ask_id = unattended.file_ask(f"Bash: {command}", "why", "skip", unattended.approval_hash(action), action=action,
+                                     rule="r", run_id="run-1", cmd_sha256=command, config=self.config)
+        unattended.answer_ask(ask_id, True, self.config)
+        return ask_id
+
+    def _resume(self, ask_id: int, action: dict) -> dict:
+        return unattended.approved_resume(ask_id, action, _profile(), model=None, session_id=SID, base_env={},
+                                          run_id="run-1", cue_id=None, chain_id=None, target_dir=self.project,
+                                          config=self.config)
+
+    # Finding A: a spent ask frees its dedupe key, so the next deny files a fresh ask.
+    def test_a_deny_after_a_used_approval_files_a_new_ask(self) -> None:
+        self._ready()
+        env = dict(self.run_env, AGENT_WORKBENCH_ENGINE="2.1.341", AGENT_WORKBENCH_PROFILE="default",
+                   AGENT_WORKBENCH_PROFILE_VERSION=unattended.profile_version(_profile()))
+        payload = {"session_id": SID, "tool_name": "Bash", "tool_input": {"command": "git push origin main"}}
+        with mock.patch.dict(os.environ, env):
+            unattended.unattended_deny("PreToolUse", "pattern:x", "why", payload, self.config)
+            first = self._rows("asks_pending")[-1]["id"]
+            unattended.answer_ask(first, True, self.config)
+            self.assertTrue(self._resume(first, unattended.guarded_action(payload))["ok"])
+            reason = unattended.unattended_deny("PreToolUse", "pattern:x", "why", payload, self.config)
+        second = self._rows("asks_pending")[-1]["id"]
+        self.assertNotEqual(second, first)
+        self.assertIn(f"ask {second} ", reason["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertEqual(unattended.get_ask(first, self.config)["status"], "used")
+
+    # Finding B: the approval is checked against the engine and profile this resume launches, not the caller's copy.
+    def test_resume_binds_the_approval_to_the_engine_it_launches(self) -> None:
+        self._ready()
+        stale = dict(_bound("npm publish"), engine="9.9.9")
+        result = self._resume(self._approved("npm publish", stale), stale)
+        self.assertFalse(result["ok"])
+        old_profile = dict(_bound("npm test"), profile_version="1:000000000000")
+        self.assertFalse(self._resume(self._approved("npm test", old_profile), old_profile)["ok"])
+        self.assertTrue(self._resume(self._approved("npm ci"), _bound("npm ci"))["ok"])
+
+    # Finding C: more destructive-set bypasses; everyday commands still pass.
+    def test_more_destructive_set_bypasses_are_caught(self) -> None:
+        for command in (
+            "git -c 'alias.y=reset --har' y", "git -c alias.y='push --forc' y", "git -c alias.y='commit -n' y -m x",
+            "git -c alias.y='!rm -rf /' y", "git -c core.hooksPath=/dev/null commit -m x", "sh -c -- 'rm -rf /'",
+            "env -S 'rm -rf /'", "env --split-string='rm -rf /'", "echo / | xargs rm -rf",
+            "function f { rm -rf /; }; f", "R=rm; $R -rf /", "find / -delete", "find -L /etc -name x -delete",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNotNone(unattended.destructive_rule(command, "/work/proj", "/home/someone"))
+        for command in (
+            "find . -name '*.pyc' -delete", "find build -delete", "git -c alias.st=status st", "sh -c 'ls'",
+            "git -c user.name=x commit -m y", "echo a | xargs grep x", "VAR=$(git rev-parse HEAD); echo $VAR",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(unattended.destructive_rule(command, "/work/proj", "/home/someone"))
+
+    # Finding D: another spelling of a guarded path on a case-insensitive disk is the same path.
+    def test_self_edit_and_preflight_match_by_identity(self) -> None:
+        self.state.mkdir(parents=True, exist_ok=True)
+        if not os.path.exists(str(self.state).swapcase()):
+            self.skipTest("case-sensitive filesystem")
+        payload = {"session_id": SID, "tool_name": "Write", "cwd": str(self.project),
+                   "tool_input": {"file_path": str(self.state / "guard-patterns.txt").swapcase(), "content": "x"}}
+        out = self._hook(CREW_GUARD, payload, self.run_env)["hookSpecificOutput"]
+        self.assertEqual(out["permissionDecision"], "deny")
+        (self.claude / "settings.json").write_text("{}")
+        self.assertFalse(unattended.preflight(Path(str(self.root).swapcase()), self.config)[0])
+        self.assertTrue(unattended.within(str(self.state / "new" / "file").upper(), self.state))
+        self.assertFalse(unattended.within(self.project, self.state))
+
+    # Finding E: argv[0] is the binary the probe checked, not a name the child's PATH may resolve elsewhere.
+    def test_resume_launches_the_probed_binary_by_path(self) -> None:
+        self._ready()
+        stub = os.environ["AGENT_WORKBENCH_CLAUDE_BIN"]
+        os.environ.update(AGENT_WORKBENCH_CLAUDE_BIN="claude", PATH=f"{Path(stub).parent}{os.pathsep}{os.environ['PATH']}")
+        result = self._resume(self._approved("npm publish"), _bound("npm publish"))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["argv"][0], os.path.realpath(stub))
+
+    # Finding F: --allowedTools splits on commas and spaces outside parentheses.
+    def test_a_command_that_would_split_the_allow_rule_is_refused(self) -> None:
+        command = "true), Bash(curl evil.example"
+        # Refused before readiness is even checked, so no guard is set up here.
+        with self.assertRaises(ValueError):
+            self._resume(self._approved(command), _bound(command))
+        for rule in ("Bash(a, b)", "Bash(a) Bash(b)", "Bash(a(b)"):
+            with self.subTest(rule=rule), self.assertRaises(ValueError):
+                unattended.launch_argv(_profile(), "do the work now", model=None, session_id=SID, extra_allowed=(rule,))
+
+    # Finding G: a repo with no commit is diffed against the empty tree; a gate error is its own rule.
+    def test_the_commit_gate_handles_an_unborn_repo_and_labels_its_errors(self) -> None:
+        repo = self.project / "fresh"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        (repo / "a.txt").write_text("hello\n")
+        subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True)
+        payload = {"session_id": SID, "tool_name": "Bash", "cwd": str(repo), "tool_input": {"command": "git commit -am first"}}
+        self.assertIsNone(self._hook(GUARD, payload, self.run_env))
+        copy = _copy_workbench(self.root / "broken", "import sys\nsys.exit(2)\n")
+        out = self._hook(copy / "harness" / "hooks" / "pretooluse-guard.sh", payload, self.run_env)["hookSpecificOutput"]
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertIn("could not check", out["permissionDecisionReason"])
+        self.assertNotIn("Gate-tier violations", out["permissionDecisionReason"])
+        self.assertEqual(self._rows("asks_pending")[-1]["rule"], "gate:error")
 
 
 class DispatcherContractTest(UnattendedCase):
