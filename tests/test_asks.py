@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -661,6 +662,96 @@ class QueueWaitTests(CueTestCase):
         item = self.queue_on(999)
         cues.tick(self.config)
         self.assertEqual(tuple(self.sql("select state, wait_reason from queue where id=?", (item,))[0]), ("failed", "ask 999 not found"))
+
+
+class ApprovedResumeTests(CueTestCase):
+    COMMAND = "npm publish"
+
+    def setUp(self) -> None:
+        super().setUp()
+        terminal = mock.patch.object(asks, "_at_terminal")
+        terminal.start()
+        self.addCleanup(terminal.stop)
+        self.resumes: list[dict] = []
+        self.guard.approved_resume = self.approved_resume
+
+    def approved_resume(self, ask_id, action, profile, *, model, session_id, base_env, run_id, cue_id, chain_id,
+                        target_dir, claude=None, config=None) -> dict:
+        """unattended.approved_resume's contract: spend the approval, then argv and env with the command's sha."""
+        self.resumes.append({"ask_id": ask_id, "session_id": session_id, "run_id": run_id})
+        if asks.approval(ask_id, unattended.approval_hash(action), config) != "ok":
+            return {"ok": False, "ask_id": ask_id, "reason": "not approved for this action"}
+        argv = self.guard.launch_argv(profile, f"Yes, run {action['command']} once.", model=model, session_id=session_id,
+                                      resume=True)
+        env = self.guard.launch_env(base_env, run_id=run_id, cue_id=cue_id, chain_id=chain_id, profile=profile)
+        return {"ok": True, "ask_id": ask_id, "argv": argv,
+                "env": {**env, unattended.APPROVED_ENV: hashlib.sha256(action["command"].encode()).hexdigest()}}
+
+    def denied_run(self) -> tuple[int, str]:
+        """A finished cue run whose guard filed an ask for one Bash command; (ask id, run session)."""
+        cue = self.add()
+        report = cues.tick(self.config, self.due_now(cue["id"]))
+        run_id = report["started"][0]
+        self.wait_exit(run_id)
+        cues.tick(self.config)
+        run = self.sql("select run_key, session_id from runs where id=?", (run_id,))[0]
+        action = {"tool": "Bash", "command": self.COMMAND, "profile": "default", "profile_version": "", "engine": ""}
+        ask_id = asks.file_guard(f"Bash: {self.COMMAND}", "publishes a package", "do_not_run",
+                                 unattended.approval_hash(action), action=action, rule="pattern:x",
+                                 cmd_sha256=hashlib.sha256(self.COMMAND.encode()).hexdigest(), run_id=run["run_key"],
+                                 config=self.config)
+        (self.target / "env.json").unlink()
+        return ask_id, run["session_id"]
+
+    def test_an_approval_resumes_its_run_once_with_the_approved_sha(self) -> None:
+        ask_id, session = self.denied_run()
+        asks.answer(ask_id, None, by="op", via="cli", approve=True, config=self.config)
+        report = cues.tick(self.config)
+        self.assertEqual(len(report["started"]), 1)
+        run = self.sql("select * from runs where id=?", (report["started"][0],))[0]
+        self.assertEqual(run["session_id"], session)
+        self.wait_exit(run["id"])
+        env = json.loads((self.target / "env.json").read_text())
+        self.assertEqual(env[unattended.APPROVED_ENV], hashlib.sha256(self.COMMAND.encode()).hexdigest())
+        self.assertEqual(env["AGENT_WORKBENCH_RUN_ID"], run["run_key"])
+        self.assertEqual(self.resumes, [{"ask_id": ask_id, "session_id": session, "run_id": run["run_key"]}])
+        self.assertIsNotNone(asks.get(ask_id, self.config)["consumed_at"])
+        cues.tick(self.config)
+        self.assertEqual(cues.tick(self.config)["started"], [])
+        self.assertEqual(len(self.resumes), 1)
+        self.assertEqual(self.sql("select count(*) from queue where origin='ask'")[0][0], 1)
+
+    def test_a_rejected_ask_resumes_nothing(self) -> None:
+        ask_id, _session = self.denied_run()
+        asks.answer(ask_id, None, by="op", via="cli", approve=False, config=self.config)
+        self.assertEqual(cues.tick(self.config)["started"], [])
+        self.assertEqual((self.resumes, self.sql("select count(*) from queue where origin='ask'")[0][0]), ([], 0))
+
+    def test_a_pause_holds_the_resume(self) -> None:
+        ask_id, _session = self.denied_run()
+        asks.answer(ask_id, None, by="op", via="cli", approve=True, config=self.config)
+        cues.pause(self.config)
+        cues.tick(self.config)
+        self.assertEqual(cues.tick(self.config)["started"], [])
+        self.assertEqual(self.resumes, [])
+        self.assertEqual([tuple(row) for row in self.sql("select state, wait_reason from queue where origin='ask'")],
+                         [("waiting", "paused")])
+        self.assertIsNone(asks.get(ask_id, self.config)["consumed_at"])
+
+    def test_an_approval_spent_before_the_resume_starts_launches_nothing(self) -> None:
+        ask_id, _session = self.denied_run()
+        asks.answer(ask_id, None, by="op", via="cli", approve=True, config=self.config)
+        cues.pause(self.config)
+        cues.tick(self.config)
+        action = {"tool": "Bash", "command": self.COMMAND, "profile": "default", "profile_version": "", "engine": ""}
+        self.assertEqual(asks.approval(ask_id, unattended.approval_hash(action), self.config), "ok")
+        cues.resume(self.config)
+        report = cues.tick(self.config)
+        self.assertEqual(report["started"], [])
+        run = self.sql("select r.status, r.output_tail from runs r join queue q on q.id=r.queue_id where q.origin='ask'")[0]
+        self.assertEqual(run["status"], "failed")
+        self.assertIn(f"approved ask {ask_id} did not resume", run["output_tail"])
+        self.assertFalse((self.target / "env.json").exists())
 
 
 if __name__ == "__main__":
