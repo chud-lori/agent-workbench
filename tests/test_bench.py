@@ -149,7 +149,7 @@ class BindTests(unittest.TestCase):
                 capture_output=True, text=True, env=env, timeout=60,
             )
         self.assertEqual(result.returncode, 2)
-        self.assertIn("server mode only (see #64)", result.stdout)
+        self.assertIn("server mode only", result.stdout)
 
 
 class _ServerCase(unittest.TestCase):

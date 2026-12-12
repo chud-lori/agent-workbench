@@ -227,7 +227,7 @@ The bench is a read-only console for the person running the agents. Its pages:
 
 Every page polls every 30 seconds while its tab is visible and shows when it last updated; that line turns amber and says why when the data is stale or the server stops answering. Times are shown in your local timezone, as a date and a relative time. Keys: `g` then a page letter (`o` `b` `h` `g`), `/` to search, `j`/`k` to move through rows, `Enter` to open, `Esc` to go back. A button switches between the system theme, light and dark.
 
-The server binds loopback only; any other `--bind` is refused. It refuses any `Host` but `127.0.0.1:<port>`, `localhost:<port>` and the names passed with `--allowed-host`, answers GET and HEAD only, and opens the brain with SQLite `mode=ro`. The token lives in `.state/bench-token`, readable only by you, so the link survives restarts. Opening `?token=` sets an `HttpOnly`, `SameSite=Strict` cookie and redirects to the same page without the token, so it never stays in the address bar or history. The cookie holds a session value that lives only as long as the server, not the token, so after a restart you open the token link again. Every text field the server returns passes through the redactor, which masks bearer headers, passwords in URLs, GitHub and `sk-` keys, JWTs, private key blocks and `.env`-style `KEY=value` secrets. Note text is rendered as text, never HTML, under a Content-Security-Policy with no inline script. The renderer is [force-graph](https://github.com/vasturiano/force-graph) 1.52.0 (MIT), vendored under `agent_workbench/web/vendor/` with its sha256 checked by a test, and it loads only on the Graph page.
+In local mode the server binds loopback only and any other `--bind` is refused; server mode can add this node's tailnet address (see [Remote access over a tailnet](#remote-access-over-a-tailnet-server-mode-only)). It refuses any `Host` but `127.0.0.1:<port>`, `localhost:<port>` and the names passed with `--allowed-host`, answers GET and HEAD only, and opens the brain with SQLite `mode=ro`. The token lives in `.state/bench-token`, readable only by you, so the link survives restarts. Opening `?token=` sets an `HttpOnly`, `SameSite=Strict` cookie and redirects to the same page without the token, so it never stays in the address bar or history. The cookie holds a session value that lives only as long as the server, not the token, so after a restart you open the token link again. Every text field the server returns passes through the redactor, which masks bearer headers, passwords in URLs, GitHub and `sk-` keys, JWTs, private key blocks and `.env`-style `KEY=value` secrets. Note text is rendered as text, never HTML, under a Content-Security-Policy with no inline script. The renderer is [force-graph](https://github.com/vasturiano/force-graph) 1.52.0 (MIT), vendored under `agent_workbench/web/vendor/` with its sha256 checked by a test, and it loads only on the Graph page.
 
 `--export` inlines the graph page, the renderer and every note into one file that opens offline. It runs the same redactor unless you pass `--no-redact`, and it prints a warning, because the file still holds the full text of the brain.
 
@@ -294,3 +294,25 @@ python3 run_cli.py ask answer 13 --approve    # a guard ask: type 13 back to app
 ## License
 
 Currently unlicensed (all rights reserved). Open an issue if you want to use it and this matters to you.
+
+## Remote access over a tailnet (server mode only)
+
+```bash
+python3 run_cli.py bench --bind "$(tailscale ip -4)" --allowed-host server.example.ts.net
+claude mcp add --transport http workbench-server http://server.example.ts.net:8765/mcp   # on the other machine
+python3 run_cli.py remote inbox           # messages from tailnet peers, held
+python3 run_cli.py remote release 3       # or: remote drop 3
+python3 run_cli.py remote audit           # one row per request
+```
+
+With `"mode": "server"` in `.state/crew/dispatcher.json`, `bench --bind` accepts exactly the address `tailscale ip -4` reports, and nothing else: `0.0.0.0` and `::` are refused in every mode, and in local mode any non-loopback bind reports "server mode only". On that bind every request passes a gate first:
+
+- The peer must be in the tailnet range (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`), must not be this node, and must resolve through `tailscale whois --json` (cached 60 s) to a user or to tags. A client that sends a `Tailscale-User-*` header is refused; identity comes from whois only.
+- Requests are rate-limited per principal (120 a minute), counted before any other check. `Host` must be an allowed host other than `localhost`, and `Origin`, when sent, must match one (403 otherwise). `/mcp` takes `Content-Type: application/json` only (415 otherwise) and bodies up to 16 KB, and a connection idle or slow for 30 s is dropped (a body that stalls gets 408).
+- Every request writes one `remote_audit` row in `crew.sqlite`: peer IP, node, login, tags, method, path without the query, tool, a sha256 of the arguments (never the text) and the decision. Rows are kept 30 days. The one exception is a rate-limited principal: its first 429 is written, the rest are counted, and its next admitted request first writes one `rate_limited: N suppressed` row.
+
+`POST /mcp` speaks MCP Streamable HTTP with single JSON responses. A peer gets the read-only `crew_status` and `crew_result` by default. `.state/remote-allow.txt`, which must be yours and mode 0600, grants more, one `principal tool[,tool] [target-glob]` per line, where the principal is a login or a tag; a grant's glob replaces the default `*`, so `tag:ci crew_result web-*` narrows what that node reads. The only other tool is `remote_send`, which stores the text in `remote_inbox` as held: nothing reaches a session until a human on the host runs `remote release`. Releasing, dropping, answering asks and resuming are host CLI commands and are never exposed on `/mcp`; a file naming a tool that is not a remote tool is refused whole.
+
+Identity rests on the source address, so server mode needs tailscaled running with its netfilter rules on, and no other network on that host using `100.64.0.0/10`; otherwise a host on that network could pose as a tailnet peer.
+
+Run the bench and the dispatcher as a different OS user from the agents on that server. Otherwise an agent's Bash can read `.state/bench-token` and `remote-allow.txt` and reach the port from the node itself.
