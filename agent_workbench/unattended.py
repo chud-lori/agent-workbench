@@ -225,7 +225,8 @@ def launch_argv(
     if disallowed:
         argv += ["--disallowedTools", *disallowed]
     for rule in extra_allowed:
-        if "*" in rule or rule.lstrip().startswith("-"):
+        # The flag splits on commas and spaces outside parentheses, so a stray bracket or comma adds a rule.
+        if not re.fullmatch(r"[A-Za-z]+\([^(),*]+\)", rule):
             raise ValueError(f"a one-shot allow rule must name one exact call, not {rule!r}")
     # Last, because the flag takes every argument up to the next option.
     argv += ["--allowedTools", *profile["allowed_tools"], *extra_allowed]
@@ -357,7 +358,7 @@ def preflight(target_dir: Path, config: WorkbenchConfig | None = None) -> tuple[
     if not target.is_dir():
         return False, f"{target} is not a directory"
     for guarded in guarded_roots(config):
-        if _within(guarded, target.resolve()) or _within(target.resolve(), guarded):
+        if within(guarded, target.resolve()) or within(target.resolve(), guarded):
             return False, f"{target} overlaps {guarded}, which an unattended run may not write"
     ok, reason = _settings_valid(config.claude_home / "settings.json", user=True)
     if not ok:
@@ -382,8 +383,21 @@ def guarded_roots(config: WorkbenchConfig | None = None) -> list[Path]:
     return [CLONE_ROOT.resolve(), config.workbench_home.expanduser().resolve()]
 
 
-def _within(path: Path, root: Path) -> bool:
-    return path == root or root in path.parents
+def within(path: Path | str, root: Path | str) -> bool:
+    """path is root or under it, by file identity, so another spelling of root on a case-insensitive disk matches."""
+    try:
+        root_stat = os.stat(root)
+    except OSError:
+        folded, base = (os.path.normpath(str(each)).casefold() for each in (path, root))
+        return folded == base or folded.startswith(base + os.sep)
+    here = Path(os.path.realpath(path))
+    for folder in (here, *here.parents):
+        try:
+            if os.path.samestat(os.stat(folder), root_stat):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def approve_project_config(target_dir: Path, config: WorkbenchConfig | None = None) -> list[str]:
@@ -728,16 +742,21 @@ def approved_resume(
         raise ValueError("only a Bash command can be resumed with a one-shot approval")
     if "*" in command:
         raise ValueError("a command holding '*' would be a wildcard allow rule; it cannot be approved one-shot")
+    if re.search(r"[(),]", command):
+        raise ValueError("a command holding '(', ')' or ',' would split into several allow rules")
     for check in (lambda: guard_ready(config, claude=claude), lambda: preflight(target_dir, config)):
         ready, reason = check()
         if not ready:
             return {"ok": False, "ask_id": ask_id, "reason": reason}
+    engine = engine_version(claude)
+    # The approval binds to what this launch runs under, whatever the caller's copy of the action says.
+    action = {**action, "profile": str(profile.get("name", "")), "profile_version": profile_version(profile),
+              "engine": engine}
     argv = launch_argv(profile, f"Yes, run {command} — approved as ask {ask_id}. Run it once, exactly as written, then carry on.",
-                       model=model, session_id=session_id, claude=claude_bin(claude), resume=True,
+                       model=model, session_id=session_id, claude=resolved_bin(claude), resume=True,
                        extra_allowed=(f"Bash({command})",))
     env = launch_env(base_env, run_id=run_id, cue_id=cue_id, chain_id=chain_id, profile=profile,
-                     approved_sha256=hashlib.sha256(command.encode()).hexdigest(), engine=engine_version(claude),
-                     config=config)
+                     approved_sha256=hashlib.sha256(command.encode()).hexdigest(), engine=engine, config=config)
     # Spent last, once every check has passed and the launch is built.
     ok, current = verify_approval(ask_id, action, config)
     if not ok:
@@ -964,33 +983,47 @@ def _commands(command: str, depth: int = 0) -> list[list[str]]:
 
 
 def _unwrap(words: list[str], depth: int) -> list[list[str]]:
+    from_stdin = False
     while words:
         if words[0] in SHELL_KEYWORDS or ASSIGNMENT.fullmatch(words[0]):
             words = words[1:]
+            continue
+        if words[0] == "function":
+            words = words[2:]
             continue
         name = os.path.basename(words[0])
         if name not in WRAPPERS:
             break
         valued = WRAPPERS[name]
+        from_stdin = from_stdin or name == "xargs"
         words = words[1:]
         while words and words[0].startswith("-") and words[0] != "-":
             option = words.pop(0)
             if option == "--":
                 break
+            split = re.fullmatch(r"-[i0v]*S(.*)", option, re.S)
+            if name == "env" and (split or _long(option, "--split-string", 3)):
+                value = split.group(1) if split else option.split("=", 1)[1] if "=" in option else ""
+                words = _split(value or (words.pop(0) if words else "")) + words
+                continue
             if option in valued and words:
                 words.pop(0)
         if name == "timeout" and words:
             words = words[1:]  # the duration
     if not words:
         return []
+    if from_stdin:
+        # xargs adds arguments read from stdin; {} stands for them, as it does under find -exec.
+        words = [*words, "{}"]
     found = [[os.path.basename(words[0]), *words[1:]]]
     if depth > 4:
         return found
     name, args = found[0][0], found[0][1:]
     if name in SHELLS:
         for i, arg in enumerate(args):
-            if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", arg) and i + 1 < len(args):
-                found.extend(_commands(args[i + 1], depth + 1))
+            if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", arg):
+                script = [word for word in args[i + 1:] if word != "--"][:1]
+                found.extend(_commands(script[0], depth + 1) if script else [])
                 break
     elif name == "eval":
         found.extend(_commands(" ".join(args), depth + 1))
@@ -1000,6 +1033,13 @@ def _unwrap(words: list[str], depth: int) -> list[list[str]]:
                 inner = [word for word in args[i + 1:] if word not in (";", "+")]
                 found.extend(_unwrap(inner, depth + 1))
     return found
+
+
+def _split(text: str) -> list[str]:
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
 
 
 def _norm(arg: str, base: str, home: str) -> str:
@@ -1025,18 +1065,38 @@ def _short(arg: str, letter: str) -> bool:
     return bool(re.fullmatch(rf"-[a-zA-Z]*{letter}[a-zA-Z]*", arg))
 
 
-def _destructive_words(words: list[str], base: str, home: str) -> str | None:
+def _destructive_words(words: list[str], base: str, home: str, depth: int = 0) -> str | None:
     name, args = words[0], words[1:]
+    if "$" in name:
+        return "destructive:unknown-command"
     if name == "rm" and _rm_outside(args, base, home):
         return "destructive:rm-outside-cwd"
+    if name == "find" and "-delete" in args and _find_outside(args, base, home):
+        return "destructive:find-delete-outside-cwd"
     if name == "git":
+        aliases = {}
         while args and args[0].startswith("-"):
             option = args.pop(0)
+            if option == "-c" and args:
+                key, _, value = args[0].partition("=")
+                if key.casefold() == "core.hookspath":
+                    return "destructive:no-verify"
+                if key.casefold().startswith("alias."):
+                    aliases[key[len("alias."):].casefold()] = value
             if option in ("-C", "-c", "--git-dir", "--work-tree", "--namespace") and args:
                 args.pop(0)
         if not args:
             return None
         sub, rest = args[0], args[1:]
+        alias = aliases.get(sub.casefold())
+        if alias is not None and depth < 4:
+            if not alias.startswith("!"):
+                return _destructive_words(["git", *_split(alias), *rest], base, home, depth + 1)
+            for inner in _commands(alias[1:]):
+                rule = _destructive_words(inner, base, home, depth + 1)
+                if rule:
+                    return rule
+            return None
         if any(_long(arg, "--no-verify", 6) for arg in rest) or (sub == "commit" and any(_short(a, "n") for a in rest)):
             return "destructive:no-verify"
         if sub == "push" and any(
@@ -1069,13 +1129,27 @@ def _rm_outside(args: list[str], base: str, home: str) -> bool:
     force = any(_short(o, "f") or _long(o, "--force", 4) for o in options)
     if not (recursive and force):
         return False
-    for target in targets:
-        if "`" in target or "{}" in target or "$" in target.replace("${HOME}", "").replace("$HOME", ""):
-            return True
-        path = _norm(target, base, home)
-        if path == base or not path.startswith(base.rstrip("/") + "/"):
-            return True
-    return False
+    return any(_outside(target, base, home) for target in targets)
+
+
+def _find_outside(args: list[str], base: str, home: str) -> bool:
+    """A starting point of find, which come after its -H/-L/-P/-D/-O options, lies outside base."""
+    while args and re.fullmatch(r"-[HLP]|-D|-O\d*", args[0]):
+        args = args[2:] if args[0] == "-D" else args[1:]
+    starts = []
+    for arg in args:
+        if arg[:1] in ("-", "(", "!"):
+            break
+        starts.append(arg)
+    return any(_outside(start, base, home) and _norm(start, base, home) != base for start in starts)
+
+
+def _outside(target: str, base: str, home: str) -> bool:
+    """target is not strictly inside base, or cannot be known before it runs."""
+    if "`" in target or "{}" in target or "$" in target.replace("${HOME}", "").replace("$HOME", ""):
+        return True
+    path = _norm(target, base, home)
+    return path == base or not path.startswith(base.rstrip("/") + "/")
 
 
 def broad_scan(command: str, home: str | None = None) -> bool:
