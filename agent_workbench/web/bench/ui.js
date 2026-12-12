@@ -134,3 +134,138 @@ export function hashFor(base, params) {
   const text = query.toString();
   return base + (text ? '?' + text : '');
 }
+
+function meta(name) {
+  const node = document.querySelector('meta[name="' + name + '"]');
+  return node ? node.content : '';
+}
+
+export const writesAllowed = () => meta('bench-writes') === 'on';
+
+// POST a JSON body with the page's CSRF token; resolves to the reply, or throws with the server's reason.
+export async function postJSON(url, body) {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Bench-CSRF': meta('bench-csrf') },
+    body: JSON.stringify(body || {}),
+    cache: 'no-store',
+  });
+  let data = {};
+  try {
+    data = await response.json();
+  } catch (error) {
+    data = { error: 'HTTP ' + response.status };
+  }
+  if (!response.ok) throw new Error(data.error || 'HTTP ' + response.status);
+  if (data.audited === false) data.warning = 'done, but the audit log could not record it';
+  return data;
+}
+
+// A state label in words, with a tone class for colour; the words carry the meaning on their own.
+export function badge(text, tone) {
+  return el('span', text, 'badge' + (tone ? ' badge-' + tone : ''));
+}
+
+// A form-less action button: runs `act`, then shows what happened beside it.
+export function actionButton(text, act, options = {}) {
+  const box = el('span', undefined, 'action');
+  const button = el('button', text);
+  button.type = 'button';
+  const note = el('span', undefined, 'action-note');
+  note.setAttribute('role', 'status');
+  if (options.needsWrites && !writesAllowed()) {
+    button.disabled = true;
+    note.textContent = 'Read-only bench: restart with --allow-writes to use this.';
+  }
+  button.addEventListener('click', async () => {
+    if (options.confirm && !window.confirm(options.confirm)) return;
+    button.disabled = true;
+    note.textContent = 'Working…';
+    try {
+      const data = await act();
+      note.textContent = data.warning ? 'Done, with a warning: ' + data.warning + '.' : 'Done.';
+      if (options.done) options.done(data);
+    } catch (error) {
+      note.textContent = 'Refused: ' + error.message + '.';
+    } finally {
+      button.disabled = false;
+    }
+  });
+  box.append(button, ' ', note);
+  return box;
+}
+
+// A list page with route-driven tabs. spec: {name, title, loading, tabs:[[key, text, href]], view(target) -> {tab, url, render(data)}}.
+export function listPage(spec) {
+  let view = null;
+
+  function paint(section, data, error) {
+    const heading = el('h1', spec.title);
+    heading.id = 'b-' + spec.name + '-title';
+    const parts = [heading];
+    let panel = el('div');
+    if (spec.tabs) {
+      const [list, tabPanel] = tabs(spec.title + ' views', spec.tabs, view.tab);
+      parts.push(list);
+      panel = tabPanel;
+    }
+    if (error) panel.append(empty('Could not load this view: ' + error.message + '. It will retry on the next update.'));
+    else if (data.available === false) panel.append(empty('Nothing to show: ' + data.reason + '.'));
+    else panel.append(view.render(data));
+    parts.push(panel);
+    const hadTabFocus = document.activeElement && document.activeElement.getAttribute('role') === 'tab';
+    section.replaceChildren(...parts);
+    if (hadTabFocus && spec.tabs) section.querySelector('[aria-selected="true"]').focus();
+  }
+
+  async function load(status, quiet) {
+    const mine = view;
+    try {
+      const { data, changed } = await getJSON(view.url);
+      if (mine !== view) return;
+      status.ok(data.stale_after_s);
+      const busy = quiet && view.section.contains(document.activeElement) && document.activeElement.matches('input, select, textarea');
+      if ((changed || !quiet) && !busy) paint(view.section, data, null);
+    } catch (error) {
+      if (mine !== view) return;
+      status.fail(error);
+      if (!quiet) paint(view.section, null, error);
+    }
+  }
+
+  return {
+    pollMs: spec.pollMs,
+    show(section, target, status) {
+      view = spec.view(target);
+      view.section = section;
+      view.status = status;
+      section.replaceChildren(el('p', spec.loading, 'empty'));
+      load(status, false);
+    },
+    refresh(status) {
+      if (view) load(status, true);
+    },
+    reload() {
+      if (view) load(view.status, false);
+    },
+  };
+}
+
+export function pick(params, names) {
+  return Object.fromEntries(names.filter((name) => params.has(name)).map((name) => [name, params.get(name)]));
+}
+
+// "Filter: value (n)" links, one per count, so every number leads to its rows.
+export function countLinks(label, base, params, name, counts, labels) {
+  const box = el('p', label + ': ', 'facet-links');
+  const entries = Object.entries(counts || {});
+  if (!entries.length) box.append(el('span', 'none', 'muted'));
+  entries.forEach(([key, n], i) => {
+    if (i) box.append(' · ');
+    const text = ((labels && labels[key]) || key) + ' (' + n.toLocaleString() + ')';
+    if (params[name] === key) box.append(el('strong', text));
+    else box.append(link(hashFor(base, { ...params, [name]: key }), text));
+  });
+  if (params[name] !== undefined) box.append(' · ', link(hashFor(base, { ...params, [name]: undefined }), 'clear'));
+  return box;
+}

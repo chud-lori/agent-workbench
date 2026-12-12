@@ -149,6 +149,12 @@ def connect(state: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(state / "ledger.sqlite", timeout=1)
     for statement in SCHEMA:
         conn.execute(statement)
+    # Owner-only: events keep redacted commands, and the asks beside them keep whole ones.
+    for name in ("ledger.sqlite", "ledger.sqlite-wal", "ledger.sqlite-shm"):
+        try:
+            os.chmod(state / name, 0o600)
+        except FileNotFoundError:
+            continue
     return conn
 
 

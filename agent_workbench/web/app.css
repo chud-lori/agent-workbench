@@ -312,6 +312,30 @@ mark { background: var(--mark); color: var(--ink); padding: 0 0.1em; }
 .keys { margin: 0; padding: 0.3rem 1rem; font-size: 0.75rem; color: var(--ink-2); border-top: 1px solid var(--line); background: var(--surface); }
 kbd { font-family: var(--mono); font-size: 0.75rem; padding: 0 0.3em; border: 1px solid var(--control); border-radius: 3px; }
 
+.stop { border-color: var(--warn); color: var(--warn); font-weight: 600; }
+.block { display: block; }
+.badge { display: inline-block; padding: 0 0.4em; border: 1px solid var(--line); border-radius: 3px; white-space: nowrap; }
+.badge-warn { border-color: var(--warn); color: var(--warn); font-weight: 600; }
+.badge-ok, .badge-info, .badge-muted { color: var(--ink-2); }
+.facet-links { margin: 0.35rem 0; font-size: 0.85rem; color: var(--ink-2); }
+.stopbox { padding: 0.6rem 0.8rem; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); max-width: 60rem; }
+.stopbox p { margin: 0 0 0.4rem; }
+.stopbox.engaged { border: 2px solid var(--warn); }
+.cards { display: flex; flex-wrap: wrap; gap: 0.6rem; margin: 0; padding: 0; list-style: none; }
+.cards a { display: flex; flex-direction: column; min-width: 9rem; padding: 0.5rem 0.75rem; border: 1px solid var(--line); border-radius: 4px; text-decoration: none; }
+.card-value { font-size: 1.4rem; font-weight: 600; }
+.card-label { font-size: 0.8rem; color: var(--ink-2); }
+.strip { margin: 0; padding: 0; list-style: none; font-size: 0.85rem; }
+.strip li { padding: 0.15rem 0; }
+.question { margin: 0 0 0.25rem; font-weight: 600; }
+.fallback { margin-top: 0.4rem; padding: 0.4rem 0.6rem; border-left: 4px solid var(--warn); background: var(--surface); }
+.answer textarea { display: block; width: 100%; min-width: 14rem; margin: 0.25rem 0; font: inherit; }
+.action { display: inline-flex; align-items: center; gap: 0.3rem; margin: 0.1rem 0.3rem 0.1rem 0; }
+.action-note { font-size: 0.8rem; color: var(--ink-2); }
+pre.tail { max-height: 20rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: 0.5rem; background: var(--surface); border: 1px solid var(--line); }
+.metrics { display: grid; grid-template-columns: max-content auto; gap: 0.2rem 1rem; font-size: 0.85rem; }
+.metrics dd { margin: 0; font-weight: 600; }
+
 @media (max-width: 760px) {
   #b-main { overflow: visible; }
   .graph-page:not([hidden]) { height: auto; }

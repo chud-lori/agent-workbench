@@ -114,6 +114,8 @@ class InstallHooksTests(unittest.TestCase):
                 ("PermissionRequest", None, "permission-request.sh"),
                 ("PreToolUse", "Agent", "subagent-recall.sh"),
                 ("PostToolUse", "Edit|Write|MultiEdit|NotebookEdit", "claim-edit.sh"),
+                ("PreToolUse", "Bash", "run-writes.sh"),
+                ("PostToolUse", "Edit|Write|MultiEdit|NotebookEdit|Bash", "run-writes.sh"),
                 ("SubagentStart", None, "subagent-recall.sh"),
                 ("PostModelSwitch", None, "model-switch.sh"),
                 ("ConfigChange", None, "config-change.sh"),

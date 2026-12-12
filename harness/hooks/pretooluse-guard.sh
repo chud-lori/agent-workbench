@@ -55,10 +55,15 @@ import sys
 UNATTENDED = os.environ.get("AGENT_WORKBENCH_UNATTENDED") == "1"
 SERVER = UNATTENDED or bool(os.environ.get("AGENT_WORKBENCH_CREW"))
 EVENT = "PreToolUse"
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
+class GuardTimeout(BaseException):
+    """Not an OSError, unlike TimeoutError, so no handler for a missing file can swallow it."""
 
 
 def timed_out(signum, frame):
-    raise TimeoutError("guard ran past its budget")
+    raise GuardTimeout("guard ran past its budget")
 
 
 if UNATTENDED:
@@ -105,8 +110,8 @@ def deny(rule, reason):
 
 
 def gate_findings(command, cwd):
-    """Findings for each `git commit` in the command, against what it will commit."""
-    findings = []
+    """(findings, errors) for each `git commit` in the command, against what it will commit."""
+    findings, errors = [], []
     for segment in re.split(r"&&|\|\||;|\n", command):
         try:
             words = shlex.split(segment)
@@ -127,17 +132,35 @@ def gate_findings(command, cwd):
             continue
         opts = rest[1:]
         commit_all = any(o == "--all" or re.fullmatch(r"-[a-zA-Z]*a[a-zA-Z]*", o) for o in opts)
-        target = ["HEAD"] if commit_all else []
+        # With no commit yet there is no HEAD; the empty tree stands in for it.
+        target = [head_or_empty(repo)] if commit_all else []
         try:
             out = subprocess.run(
                 [sys.executable, os.environ["GATES"], "-C", repo, *target],
-                capture_output=True, text=True, timeout=8,
+                # Unattended, inside the 7 s alarm, so a hung gate is refused below rather than by the alarm.
+                capture_output=True, text=True, timeout=5 if UNATTENDED else 8,
             )
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            # Unattended, a gate that cannot answer refuses the commit instead of waving it through.
+            if UNATTENDED:
+                errors.append(f"{repo}: the commit gate did not run ({type(exc).__name__})")
             continue
         if out.returncode == 1:
             findings.extend(out.stdout.splitlines())
-    return findings
+        elif out.returncode != 0 and UNATTENDED:
+            errors.append(f"{repo}: the commit gate failed (exit {out.returncode}): {out.stderr.strip()[:200]}")
+    return findings, errors
+
+
+def head_or_empty(repo):
+    if not UNATTENDED:
+        return "HEAD"
+    try:
+        has_head = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "-q", "HEAD"],
+                                  capture_output=True, timeout=2).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return "HEAD"
+    return "HEAD" if has_head else EMPTY_TREE
 
 
 def rule_of(finding):
@@ -164,11 +187,13 @@ def decide():
 
     approved = os.environ.get("AGENT_WORKBENCH_APPROVED_SHA256")
     if UNATTENDED and approved and approved == hashlib.sha256(command.encode()).hexdigest():
-        # One approved command, once; any reuse falls through to the checks below.
+        # One approved command, once; the allow rule outlives that use, so a repeat is denied here.
         if unattended().consume_approval(scope, approved):
             return None, "approved", "allow"
+        return deny("approved:reused", "agent-workbench guard: that approval was for one run of this command."), \
+            "approved:reused", "deny"
 
-    findings = gate_findings(command, cwd)
+    findings, errors = gate_findings(command, cwd)
     if findings:
         rule = min(rule_of(f) for f in findings)
         return deny(rule, (
@@ -177,6 +202,11 @@ def decide():
             + "\nFix them, or mark a known false positive with `gate-allow: CR-NN` "
             "in a comment on that line."
         )), rule, "deny"
+    if errors:
+        return deny("gate:error", (
+            "agent-workbench gate: the commit gate could not check this commit, so it is not run unattended:\n"
+            + "\n".join(errors[:10])
+        )), "gate:error", "deny"
 
     if UNATTENDED:
         rule = unattended().destructive_rule(command, cwd)
@@ -221,7 +251,7 @@ def decide():
 
 try:
     output, rule, decision = decide()
-except Exception as exc:
+except (Exception, GuardTimeout) as exc:
     if not UNATTENDED:
         raise
     signal.alarm(0)
