@@ -364,14 +364,16 @@ _PROMPT = {"type": "string", "description": "What the run is asked to do"}
 _REFS = {"type": "array", "items": {"type": "string"}, "description": "References such as cal:<id> or brain#<id>"}
 _CUE_COMMON = {
     "profile": {"type": "string", "description": "Profile to run under; a cue run may only use its own"},
-    "priority": {"type": "integer"},
-    "require_proof": {"type": "boolean", "description": "Default true: the run must end with re-checkable proof"},
+    "priority": {"type": "integer", "description": "0 or lower; an agent cannot jump ahead of human cues"},
     "refs": _REFS,
     "reason": {"type": "string", "description": "Why this cue exists, shown to the human"},
     "source_ref": {"type": "string", "description": "What caused it: an event id, a watch id, brain#<id>, a queue item"},
     "source_trust": {
         "type": "string", "enum": ["internal", "allowlisted", "external"],
-        "description": "external (content from someone not on an allowlist) holds the cue for a human yes",
+        "description": (
+            "external (content from someone not on an allowlist) holds the cue for a human yes. Default internal "
+            "from an interactive session, external from a cue run, and never more trusted than the run that sets it"
+        ),
     },
 }
 TOOLS.update({
@@ -379,7 +381,8 @@ TOOLS.update({
         "description": (
             "Schedule your own future work: a headless run of your agent CLI at a time, on a schedule, or when a "
             "condition holds. Exactly one of at (ISO time, local unless it has an offset), cron, every (seconds), or "
-            'when ({"after": queue_item_id}, {"ask": id}, {"watch": id}, {"before_event": "cal:<id>", "minutes": 5}). '
+            'when ({"after": queue_item_id}, {"ask": id}, {"watch": id}). For a meeting, at= the start minus the lead, '
+            'with refs=["cal:<id>"]. '
             "Returns cue_id and next_fire_local: repeat that resolved time back to the user. Capped per agent "
             "(20 an hour, 50 open), chain depth 3, repeats under 15 minutes refused."
         ),
@@ -423,7 +426,7 @@ TOOLS.update({
         "inputSchema": {
             "type": "object",
             "properties": {
-                "cwd": _TARGET, "prompt": _PROMPT, "prompt_path": {"type": "string"},
+                "cwd": _TARGET, "prompt": _PROMPT, "prompt_path": {"type": "string", "description": "A file inside cwd"},
                 "profile": {"type": "string"}, "started_by": {"type": "string"}, "priority": {"type": "integer"},
                 "host": {"type": "string"}, "permission_mode": {"type": "string"}, "bare": {"type": "boolean"},
             },

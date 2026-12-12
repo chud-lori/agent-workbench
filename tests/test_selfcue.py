@@ -8,10 +8,12 @@ import subprocess
 import sys
 import time
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
 from agent_workbench import cues, mcp_server, proof, selfcue, subagent_caps, unattended
+from agent_workbench.config import CLONE_ROOT
 from test_cues import CueTestCase
 from test_unattended import CREW_GUARD, SID, UnattendedCase
 
@@ -42,35 +44,50 @@ class SelfCueCase(CueTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.stub.write_text(STUB)
-        self.guard.file_ask = mock.Mock(return_value=7)
+        self.asks: dict[int, str] = {}
+        self.guard.file_ask = mock.Mock(side_effect=self.file_ask)
         self.guard.approval_hash = lambda action: "h"
+        self.guard.get_ask = lambda ask_id, config=None: {"status": self.asks[ask_id]} if ask_id in self.asks else None
         (self.target / "notes.md").write_text("one\ntwo\nthree\n")
+
+    def file_ask(self, *args, **kwargs) -> int:
+        ask_id = 7 + len(self.asks)
+        self.asks[ask_id] = "open"
+        return ask_id
 
     def folder(self, name: str) -> Path:
         path = self.root / name
         path.mkdir(exist_ok=True)
         return path
 
-    def fake_run(self, depth: int, chain: str | None, target: Path | None = None, profile: str = "default") -> dict:
-        """A finished run of a queue item at this depth, so a caller can claim to be it by run id."""
+    def fake_run(
+        self, depth: int, chain: str | None, target: Path | None = None, profile: str = "default", trust: str = "internal",
+    ) -> dict:
+        """A finished run of a queue item at this depth, so a caller can claim to be it by run key."""
         now = int(time.time())
+        key = uuid.uuid4().hex
         conn = cues._open(self.config)
         with conn:
             cue = conn.execute(
                 "insert into cues(kind, spec, target, profile, prompt, prompt_hash, created_by, created_by_kind, chain_id, "
-                "depth, created_at) values('queue','{}',?,?,'parent work',?,'agent','agent',?,?,?)",
-                (str(target or self.target), profile, cues._hash("parent work"), chain, depth, now),
+                "depth, source_trust, created_at) values('queue','{}',?,?,'parent work',?,'agent','agent',?,?,?,?)",
+                (str(target or self.target), profile, cues._hash("parent work"), chain, depth, trust, now),
             ).lastrowid
             item = conn.execute(
                 "insert into queue(cue_id, fire_at, target, profile, prompt, prompt_hash, state, chain_id, depth, created_at) "
                 "values(?,?,?,?,'parent work',?,'done',?,?,?)",
                 (cue, now, str(target or self.target), profile, cues._hash("parent work"), chain, depth, now),
             ).lastrowid
-            run = conn.execute(
-                "insert into runs(queue_id, mode, started_at, status) values(?, 'headless', ?, 'ok')", (item, now)
-            ).lastrowid
+            conn.execute(
+                "insert into runs(queue_id, mode, started_at, status, run_key) values(?, 'headless', ?, 'ok', ?)",
+                (item, now, key),
+            )
         conn.close()
-        return {"AGENT_WORKBENCH_RUN_ID": str(run), "queue_id": item}
+        return {"AGENT_WORKBENCH_RUN_ID": key, "AGENT_WORKBENCH_UNATTENDED": "1", "queue_id": item}
+
+    def add_from(self, run: dict, target: Path | None = None, prompt: str = "follow up", **kwargs) -> dict:
+        kwargs.setdefault("source_trust", "internal")
+        return selfcue.queue_add(self.config, str(target or self.target), prompt, env=run, **kwargs)
 
     def run_item(self, queue_id: int) -> sqlite3.Row:
         """Start the item, let it exit, reap it, and return its queue row."""
@@ -82,13 +99,16 @@ class SelfCueCase(CueTestCase):
         return self.sql("select * from queue where id=?", (queue_id,))[0]
 
 
+DONE_CITE = {"claim": "read the notes", "status": "done", "type": "cite", "cite": "env.json:1"}
+
+
 class AgentCueTests(SelfCueCase):
     def test_an_agent_one_shot_fires_at_its_time_with_no_human(self) -> None:
         at = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() + 120))
         set_ = selfcue.cue_set(self.config, str(self.target), "summarise the meeting notes", at=at, env={})
         self.assertEqual(set_["next_fire_local"], time.strftime("%a %d %b %Y %H:%M %Z", time.localtime(selfcue.parse_due(at))))
         self.assertEqual(cues.tick(self.config)["started"], [], "it fired before its time")
-        (self.target / "reply.txt").write_text(fence({"claim": "read", "status": "done", "type": "cite", "cite": "notes.md:3"}))
+        (self.target / "reply.txt").write_text(fence(DONE_CITE))
         now = self.due_now(set_["cue_id"])
         report = cues.tick(self.config, now)
         self.assertEqual(len(report["started"]), 1)
@@ -103,43 +123,65 @@ class AgentCueTests(SelfCueCase):
         self.assertIn("cue-run.md", prompt)
         env = json.loads((self.target / "env.json").read_text())
         self.assertEqual((env["AGENT_WORKBENCH_CUE_DEPTH"], env["AGENT_WORKBENCH_CHAIN_ID"]), ("0", set_["chain_id"]))
+        self.assertEqual(env["AGENT_WORKBENCH_RUN_ID"], run["run_key"])
 
     def test_depth_four_is_refused_and_three_is_not(self) -> None:
-        env = {"AGENT_WORKBENCH_RUN_ID": "999", "AGENT_WORKBENCH_CUE_DEPTH": "2", "AGENT_WORKBENCH_CHAIN_ID": "c1"}
-        self.assertEqual(selfcue.queue_add(self.config, str(self.target), "third level", env=env)["depth"], 3)
+        self.assertEqual(self.add_from(self.fake_run(2, "c1"), prompt="third level")["depth"], 3)
         with self.assertRaisesRegex(cues.CueError, "depth 4 is over the limit of 3"):
-            selfcue.queue_add(self.config, str(self.target), "fourth level", env={**env, "AGENT_WORKBENCH_CUE_DEPTH": "3"})
+            self.add_from(self.fake_run(3, "c2"), prompt="fourth level")
 
     def test_the_run_row_outranks_a_lower_depth_in_the_environment(self) -> None:
         run = self.fake_run(3, "c9")
         with self.assertRaisesRegex(cues.CueError, "depth 4"):
-            selfcue.queue_add(self.config, str(self.target), "go deeper", env={**run, "AGENT_WORKBENCH_CUE_DEPTH": "0"})
+            self.add_from({**run, "AGENT_WORKBENCH_CUE_DEPTH": "0"}, prompt="go deeper")
+        self.assertEqual(selfcue.run_lineage(self.config, run["AGENT_WORKBENCH_RUN_ID"]), {"chain_id": "c9", "depth": 3})
 
-    def test_a_run_is_found_by_its_run_key_where_the_store_has_one(self) -> None:
-        conn = cues._open(self.config)
-        with conn:
-            conn.execute("alter table runs add column run_key text")
-        conn.close()
-        run = self.fake_run(3, "k1")
-        self.sql("update runs set run_key='abc123' where id=?", (int(run["AGENT_WORKBENCH_RUN_ID"]),))
-        with self.assertRaisesRegex(cues.CueError, "depth 4"):
-            selfcue.queue_add(self.config, str(self.target), "go deeper", env={"AGENT_WORKBENCH_RUN_ID": "abc123"})
-        self.assertEqual(selfcue.run_lineage(self.config, "abc123"), {"chain_id": "k1", "depth": 3})
+    def test_a_run_id_that_names_no_run_is_refused(self) -> None:
+        for env in ({"AGENT_WORKBENCH_RUN_ID": "no-such-run", "AGENT_WORKBENCH_CUE_DEPTH": "0"},
+                    {"AGENT_WORKBENCH_RUN_ID": "1"}):
+            with self.assertRaisesRegex(cues.CueError, "not a run the dispatcher started"):
+                selfcue.queue_add(self.config, str(self.target), "x y", env=env)
+
+    def test_an_unattended_session_without_a_run_id_is_refused(self) -> None:
+        with self.assertRaisesRegex(cues.CueError, "unattended session with no run id"):
+            selfcue.queue_add(self.config, str(self.target), "x y", env={"AGENT_WORKBENCH_UNATTENDED": "1"})
 
     def test_a_to_b_to_a_is_refused(self) -> None:
         other = self.folder("other")
-        base = {"AGENT_WORKBENCH_RUN_ID": "999", "AGENT_WORKBENCH_CHAIN_ID": "loop"}
-        selfcue.queue_add(self.config, str(self.target), "do A", env={**base, "AGENT_WORKBENCH_CUE_DEPTH": "0"})
-        selfcue.queue_add(self.config, str(other), "do B", env={**base, "AGENT_WORKBENCH_CUE_DEPTH": "1"})
+        self.profiles["default"]["may_target"] = [str(self.target), str(other)]
+        self.add_from(self.fake_run(0, "loop"), prompt="do A")
+        self.add_from(self.fake_run(1, "loop"), other, prompt="do B")
         with self.assertRaisesRegex(cues.CueError, "would loop"):
-            selfcue.queue_add(self.config, str(self.target), "do A", env={**base, "AGENT_WORKBENCH_CUE_DEPTH": "2"})
+            self.add_from(self.fake_run(2, "loop"), prompt="do A")
+
+    def test_a_case_variant_of_the_target_is_the_same_target(self) -> None:
+        upper = Path(str(self.target).upper())
+        if not upper.is_dir():
+            self.skipTest("this file system is case-sensitive")
+        self.add_from(self.fake_run(0, "cc"), prompt="same work")
+        with self.assertRaisesRegex(cues.CueError, "would loop"):
+            self.add_from(self.fake_run(1, "cc"), upper, prompt="same work")
+        self.assertEqual(cues._lock_key(str(self.target)), cues._lock_key(str(upper)))
 
     def test_a_chain_holds_at_most_ten_items_a_day(self) -> None:
-        env = {"AGENT_WORKBENCH_RUN_ID": "999", "AGENT_WORKBENCH_CHAIN_ID": "busy", "AGENT_WORKBENCH_CUE_DEPTH": "0"}
-        for number in range(10):
-            selfcue.queue_add(self.config, str(self.target), f"task {number}", env=env)
+        run = self.fake_run(0, "busy")
+        for number in range(9):
+            self.add_from(run, prompt=f"task {number}")
         with self.assertRaisesRegex(cues.CueError, "10 items in 24 hours"):
-            selfcue.queue_add(self.config, str(self.target), "task 10", env=env)
+            self.add_from(run, prompt="task 10")
+
+    def test_a_repeating_agent_cue_stops_at_the_chain_cap_and_records_the_skip(self) -> None:
+        run = self.fake_run(1, "rep")
+        cue = selfcue.cue_set(self.config, str(self.target), "poll", every=900, source_trust="internal", env=run)
+        self.write("PAUSED", {"scopes": ["all"]})
+        for step in range(14):
+            now = int(time.time()) + step
+            self.sql("update cues set next_fire_at=? where id=?", (now, cue["cue_id"]))
+            cues.tick(self.config, now)
+        self.assertEqual(self.sql("select count(*) from queue where chain_id='rep'")[0][0], selfcue.CHAIN_PER_DAY)
+        skipped = self.sql("select r.status, r.output_tail from runs r join queue q on q.id=r.queue_id where q.cue_id=? "
+                           "and r.status='skipped'", (cue["cue_id"],))
+        self.assertTrue(skipped and "10 items in 24 hours" in skipped[0]["output_tail"], skipped)
 
     def test_rate_and_open_cue_caps(self) -> None:
         for number in range(20):
@@ -163,15 +205,23 @@ class AgentCueTests(SelfCueCase):
         self.profiles["wide"] = {"max_turns": 5, "timeout_s": 60}
         run = self.fake_run(0, None)
         with self.assertRaisesRegex(cues.CueError, "may only cue that profile"):
-            selfcue.queue_add(self.config, str(self.target), "more", profile="wide", env=run)
+            self.add_from(run, prompt="more", profile="wide")
         elsewhere = self.folder("elsewhere")
         with self.assertRaisesRegex(cues.CueError, "outside what this profile may target"):
-            selfcue.queue_add(self.config, str(elsewhere), "more", env=run)
+            self.add_from(run, elsewhere, prompt="more")
         self.profiles["default"]["may_target"] = [str(elsewhere)]
-        added = selfcue.queue_add(self.config, str(elsewhere), "more", env=run)
+        added = self.add_from(run, elsewhere, prompt="more")
         self.assertEqual(added["depth"], 1)
         parent_chain = self.sql("select chain_id from queue where id=?", (run["queue_id"],))[0][0]
         self.assertEqual(added["chain_id"], parent_chain, "the parent did not join the chain it started")
+
+    def test_the_workbench_its_state_and_the_agent_settings_are_never_targets(self) -> None:
+        claude = self.folder("claude-home")
+        config = cues.WorkbenchConfig(workbench_home=self.state, claude_home=claude)
+        self.state.mkdir(parents=True, exist_ok=True)
+        for target in (CLONE_ROOT, CLONE_ROOT / "harness", CLONE_ROOT.parent, self.state, claude):
+            with self.assertRaisesRegex(cues.CueError, "overlaps"):
+                selfcue.queue_add(config, str(target), "edit the guard", env={})
 
     def test_an_external_source_becomes_an_ask_and_does_not_run(self) -> None:
         held = selfcue.queue_add(self.config, str(self.target), "join the call", source_trust="external", env={})
@@ -184,10 +234,70 @@ class AgentCueTests(SelfCueCase):
         released = selfcue.release_cue(self.config, held["cue_id"], 7, True)
         self.assertIsNotNone(released["queue_id"])
 
+    def test_the_dispatcher_releases_an_approved_hold_and_cancels_a_rejected_one(self) -> None:
+        approved = selfcue.queue_add(self.config, str(self.target), "join the call", source_trust="external", env={})
+        rejected = selfcue.queue_add(self.config, str(self.folder("o")), "join the other", source_trust="external", env={})
+        cues.tick(self.config)
+        self.assertEqual(self.sql("select count(*) from queue where cue_id in (?,?)", (approved["cue_id"], rejected["cue_id"]))[0][0], 0)
+        self.asks.update({7: "approved", 8: "rejected"})
+        cues.tick(self.config)
+        self.assertEqual(self.sql("select count(*) from queue where cue_id=?", (approved["cue_id"],))[0][0], 1)
+        self.assertIsNotNone(self.sql("select cancelled_at from cues where id=?", (rejected["cue_id"],))[0][0])
+
+    def test_a_cue_from_a_run_defaults_to_external_and_never_outranks_its_parent(self) -> None:
+        run = self.fake_run(0, None)
+        self.assertEqual(selfcue.queue_add(self.config, str(self.target), "accept the invite", env=run)["status"], "held")
+        self.assertEqual(self.add_from(run, prompt="internal follow up")["status"], "waiting")
+        untrusted = self.fake_run(0, None, trust="external")
+        self.assertEqual(self.add_from(untrusted, prompt="claims to be internal")["status"], "held")
+        self.assertEqual(selfcue.queue_add(self.config, str(self.target), "a human asked", env={})["status"], "waiting")
+
     def test_an_external_profile_run_cannot_claim_internal_trust(self) -> None:
         self.profiles["external"] = {"max_turns": 5, "timeout_s": 60}
         run = self.fake_run(0, None, profile="external")
-        self.assertEqual(selfcue.queue_add(self.config, str(self.target), "follow up", env=run)["status"], "held")
+        self.assertEqual(self.add_from(run)["status"], "held")
+
+    def test_agent_cues_always_require_proof_and_never_jump_the_queue(self) -> None:
+        with self.assertRaisesRegex(cues.CueError, "always requires proof"):
+            selfcue.queue_add(self.config, str(self.target), "claim it", require_proof=False, env={})
+        added = selfcue.queue_add(self.config, str(self.target), "me first", priority=10**9, env={})
+        self.assertEqual(self.sql("select priority from queue where id=?", (added["queue_id"],))[0][0], 0)
+        self.assertEqual(self.sql("select require_proof from cues where id=?", (added["cue_id"],))[0][0], 1)
+
+    def test_an_agent_source_ref_cannot_take_a_commands_ref(self) -> None:
+        cue = selfcue.cue_set(self.config, str(self.target), "noop", every=3600, source_ref="commands.json:nightly", env={})
+        self.assertEqual(self.sql("select source_ref from cues where id=?", (cue["cue_id"],))[0][0], "agent:commands.json:nightly")
+        self.write("commands.json", {"commands": [{"id": "nightly", "argv": ["/usr/bin/true"], "cwd": str(self.target),
+                                                    "schedule": {"every": 3600}}]})
+        cues.tick(self.config)
+        self.assertEqual(self.sql("select count(*) from cues where kind='command'")[0][0], 1)
+        with self.assertRaisesRegex(cues.CueError, "ask: refs"):
+            selfcue.queue_add(self.config, str(self.target), "x y", refs=["ask:3"], env={})
+
+    def test_a_clashing_commands_ref_is_reported_and_the_pass_goes_on(self) -> None:
+        cues._open(self.config).close()
+        self.sql("insert into cues(kind, spec, created_by_kind, source_ref, created_at, enabled) "
+                 "values('queue','{}','agent','commands.json:nightly',0,0)")
+        self.write("commands.json", {"commands": [{"id": "nightly", "argv": ["/usr/bin/true"], "cwd": str(self.target),
+                                                    "schedule": {"every": 3600}}]})
+        report = cues.tick(self.config)
+        self.assertTrue(any("commands.json:nightly" in error for error in report["errors"]), report["errors"])
+        self.assertIn("heartbeat", [row[0] for row in self.sql("select name from sqlite_master")])
+        self.assertEqual(len(self.sql("select * from heartbeat")), 1, "the pass stopped before its heartbeat")
+
+    def test_after_keeps_budget_and_expiry(self) -> None:
+        first = selfcue.queue_add(self.config, str(self.target), "write the notes", env={})
+        then = selfcue.cue_set(self.config, str(self.target), "publish them", when={"after": first["queue_id"]},
+                               budget_usd=1.5, expires_at=int(time.time()) + 60, env={})
+        row = self.sql("select budget_usd, expires_at from cues where id=?", (then["cue_id"],))[0]
+        self.assertEqual(row["budget_usd"], 1.5)
+        self.sql("update cues set expires_at=? where id=?", (int(time.time()) - 1, then["cue_id"]))
+        cues.tick(self.config)
+        self.assertEqual(self.sql("select state from queue where id=?", (then["queue_id"],))[0][0], "expired")
+
+    def test_before_event_points_at_a_time_cue(self) -> None:
+        with self.assertRaisesRegex(cues.CueError, "nothing here reads a calendar"):
+            selfcue.cue_set(self.config, str(self.target), "join", when={"before_event": "cal:1", "minutes": 5}, env={})
 
     def test_commands_stay_human_only(self) -> None:
         added = selfcue.queue_add(self.config, str(self.target), "a task", env={})
@@ -209,7 +319,6 @@ class WhenTests(SelfCueCase):
         deep = self.fake_run(3, "w2")
         with self.assertRaisesRegex(cues.CueError, "depth 4"):
             selfcue.fire_when(self.config, cue["cue_id"], caused_by_run=deep["AGENT_WORKBENCH_RUN_ID"])
-        self.assertEqual(selfcue.run_lineage(self.config, deep["AGENT_WORKBENCH_RUN_ID"]), {"chain_id": "w2", "depth": 3})
 
     def test_a_watch_loop_through_one_chain_is_refused(self) -> None:
         cue = selfcue.cue_set(self.config, str(self.target), "rebuild the index", when={"watch": 4}, env={})
@@ -217,6 +326,30 @@ class WhenTests(SelfCueCase):
         selfcue.fire_when(self.config, cue["cue_id"], caused_by_run=cause["AGENT_WORKBENCH_RUN_ID"])
         with self.assertRaisesRegex(cues.CueError, "would loop"):
             selfcue.fire_when(self.config, cue["cue_id"], chain_id="w3", depth=1)
+
+    def test_the_dispatcher_fires_a_watch_cue_on_a_recorded_change_with_its_depth(self) -> None:
+        cue = selfcue.cue_set(self.config, str(self.target), "rebuild the index", when={"watch": 4}, env={})
+        self.sql("create table changes(id integer primary key, watch_id integer, chain_id text, depth integer)")
+        cues.tick(self.config)
+        self.assertEqual(self.sql("select count(*) from queue where cue_id=?", (cue["cue_id"],))[0][0], 0)
+        self.sql("insert into changes(watch_id, chain_id, depth) values(4, 'wx', 1)")
+        cues.tick(self.config)
+        self.assertEqual([tuple(r) for r in self.sql("select chain_id, depth from queue where cue_id=?", (cue["cue_id"],))], [("wx", 2)])
+        cues.tick(self.config)
+        self.assertEqual(self.sql("select count(*) from queue where cue_id=?", (cue["cue_id"],))[0][0], 1, "fired twice on one change")
+        self.sql("insert into changes(watch_id, chain_id, depth) values(4, 'wy', 3)")
+        report = cues.tick(self.config)
+        self.assertTrue(any("depth 4" in error for error in report["errors"]), report["errors"])
+
+    def test_the_dispatcher_fires_an_ask_cue_once_the_ask_is_approved(self) -> None:
+        self.asks[12] = "open"
+        cue = selfcue.cue_set(self.config, str(self.target), "send the summary", when={"ask": 12}, env={})
+        cues.tick(self.config)
+        self.assertEqual(self.sql("select count(*) from queue where cue_id=?", (cue["cue_id"],))[0][0], 0)
+        self.asks[12] = "approved"
+        cues.tick(self.config)
+        cues.tick(self.config)
+        self.assertEqual(self.sql("select count(*) from queue where cue_id=?", (cue["cue_id"],))[0][0], 1)
 
     def test_when_after_waits_for_proof_not_a_claim(self) -> None:
         first = selfcue.queue_add(self.config, str(self.target), "write the notes", env={})
@@ -228,6 +361,13 @@ class WhenTests(SelfCueCase):
         self.assertIn("cannot be re-checked", run["proof_errors"])
         cues.tick(self.config)
         self.assertEqual(self.sql("select state, wait_reason from queue where id=?", (then["queue_id"],))[0][:], ("waiting", "depends_on"))
+
+    def test_a_cite_of_a_file_the_run_did_not_write_proves_nothing(self) -> None:
+        added = selfcue.queue_add(self.config, str(self.target), "fix the outage", env={})
+        os.utime(self.target / "notes.md", (time.time() - 3600, time.time() - 3600))
+        (self.target / "reply.txt").write_text(fence({**DONE_CITE, "cite": "notes.md:1"}))
+        self.assertEqual(self.run_item(added["queue_id"])["state"], "done_unproven")
+        self.assertIn("not written during this run", self.sql("select proof_errors from runs where queue_id=?", (added["queue_id"],))[0][0])
 
     def test_a_done_claim_with_no_evidence_is_a_warning(self) -> None:
         added = selfcue.queue_add(self.config, str(self.target), "write the notes", env={})
@@ -242,7 +382,7 @@ class WhenTests(SelfCueCase):
         self.assertEqual(self.run_item(added["queue_id"])["state"], "done_unproven")
         self.assertEqual(self.sql("select proof from runs where queue_id=?", (added["queue_id"],))[0][0], "no_report")
         again = selfcue.queue_add(self.config, str(self.target), "try again", env={})
-        (self.target / "reply.txt").write_text(fence({"claim": "blocked on access", "status": "blocked", "type": "cite", "cite": "notes.md:1"}))
+        (self.target / "reply.txt").write_text(fence({**DONE_CITE, "status": "blocked"}))
         self.assertEqual(self.run_item(again["queue_id"])["state"], "failed")
 
     def test_run_report_shows_proof_and_subagents(self) -> None:
@@ -255,6 +395,9 @@ class WhenTests(SelfCueCase):
 
 
 class StartTests(SelfCueCase):
+    def wait_key(self, run_key: str) -> None:
+        self.wait_exit(self.sql("select id from runs where run_key=?", (run_key,))[0][0])
+
     def test_five_starts_with_two_slots_leave_two_running(self) -> None:
         self.write("dispatcher.json", {"max_concurrent": 2})
         self.profiles["default"]["stub"] = "slow"
@@ -265,7 +408,8 @@ class StartTests(SelfCueCase):
             ]
         self.assertEqual([r["status"] for r in results], ["running", "running", "deferred", "deferred", "deferred"])
         self.assertEqual({r["reason"] for r in results[2:]}, {"capacity"})
-        self.assertEqual(self.sql("select count(*) from runs where status='running'")[0][0], 2)
+        keys = {row[0] for row in self.sql("select run_key from runs where status='running'")}
+        self.assertEqual(keys, {results[0]["run_id"], results[1]["run_id"]})
 
     def test_a_start_without_a_ready_guard_does_not_launch(self) -> None:
         self.guard.guard_ready = lambda config: (False, "PreToolUse hook crew-guard.sh is not installed")
@@ -285,32 +429,57 @@ class StartTests(SelfCueCase):
         self.assertFalse(cues.crew_path(self.config).exists())
 
     def test_prompt_path_is_read_not_interpolated(self) -> None:
-        path = self.root / "prompt.txt"
+        path = self.target / "prompt.txt"
         path.write_text("$(touch pwned) check the build")
         result = selfcue.start(self.config, {"cwd": str(self.target), "prompt_path": str(path)}, env={})
         self.assertEqual(result["status"], "running")
-        self.wait_exit(result["run_id"])
+        self.wait_key(result["run_id"])
         argv = json.loads((self.target / "argv.json").read_text())
         self.assertIn("$(touch pwned) check the build", argv[argv.index("-p") + 1])
         self.assertFalse((self.target / "pwned").exists())
 
+    def test_prompt_path_outside_cwd_is_refused(self) -> None:
+        secret = self.root / "outside_secret.txt"
+        secret.write_text("TOP-SECRET-TOKEN-123")
+        (self.target / "link.txt").symlink_to(secret)
+        for path in (secret, self.target / "link.txt"):
+            result = selfcue.start(self.config, {"cwd": str(self.target), "prompt_path": str(path)}, env={})
+            self.assertEqual((result["status"], result["reason"]), ("refused", "prompt_path must be a file inside cwd"))
+
+    def test_the_pass_a_start_runs_does_not_hand_the_callers_env_to_other_runs(self) -> None:
+        self.write("dispatcher.json", {"max_concurrent": 2})
+        human = self.add(prompt="human nightly", target=str(self.folder("humanrepo")))
+        self.due_now(human["id"])
+        with mock.patch("os.cpu_count", return_value=4), \
+                mock.patch.dict(os.environ, {"AGENT_WORKBENCH_CREW": "caller-crew", "CALLER_SECRET": "leak"}):
+            selfcue.start(self.config, {"cwd": str(self.target), "prompt": "go now"}, env={})
+            self.assertEqual(os.environ["CALLER_SECRET"], "leak", "the caller's env was not restored")
+        self.wait_for(self.root / "humanrepo" / "env.json")
+        human_env = json.loads((self.root / "humanrepo" / "env.json").read_text())
+        self.assertNotIn("AGENT_WORKBENCH_CREW", human_env)
+        self.assertNotIn("CALLER_SECRET", json.dumps(human_env))
+
 
 class CancelTests(SelfCueCase):
     def test_an_agent_cancels_only_its_own_or_its_chains(self) -> None:
-        mine = selfcue.queue_add(self.config, str(self.target), "mine", env={"AGENT_WORKBENCH_RUN_ID": "5"})
-        theirs = selfcue.queue_add(self.config, str(self.target), "theirs", env={"AGENT_WORKBENCH_RUN_ID": "6"})
+        me, other = self.fake_run(0, "c-me"), self.fake_run(0, "c-other")
+        mine = self.add_from(me, prompt="mine")
+        theirs = self.add_from(other, prompt="theirs")
         with self.assertRaisesRegex(cues.CueError, "not set by this agent"):
-            selfcue.queue_cancel(self.config, theirs["queue_id"], env={"AGENT_WORKBENCH_RUN_ID": "5"})
-        self.assertEqual(selfcue.queue_cancel(self.config, mine["queue_id"], env={"AGENT_WORKBENCH_RUN_ID": "5"})["cancelled_items"], 1)
-        in_chain = {"AGENT_WORKBENCH_RUN_ID": "7", "AGENT_WORKBENCH_CHAIN_ID": theirs["chain_id"]}
+            selfcue.queue_cancel(self.config, theirs["queue_id"], env=me)
+        self.assertEqual(selfcue.queue_cancel(self.config, mine["queue_id"], env=me)["cancelled_items"], 1)
+        in_chain = self.fake_run(1, "c-other")
         self.assertEqual(selfcue.cue_cancel(self.config, theirs["cue_id"], env=in_chain)["cancelled_items"], 1)
-        self.assertEqual([c["id"] for c in selfcue.cue_list(self.config, env={"AGENT_WORKBENCH_RUN_ID": "5"})["items"]], [mine["cue_id"]])
+        listed = [c["id"] for c in selfcue.cue_list(self.config, env=me)["items"]]
+        self.assertIn(mine["cue_id"], listed)
+        self.assertNotIn(theirs["cue_id"], listed)
 
 
 class McpTests(SelfCueCase):
     def test_the_tools_are_listed_and_refusals_read_as_errors(self) -> None:
         for name in mcp_server.CUE_TOOLS:
             self.assertIn(name, mcp_server.TOOLS)
+        self.assertNotIn("require_proof", mcp_server.TOOLS["queue_add"]["inputSchema"]["properties"])
         with mock.patch.object(mcp_server, "default_config", return_value=self.config):
             out = mcp_server._cue_tool("queue_add", {"target": str(self.target), "prompt": "x y", "env": {
                 "AGENT_WORKBENCH_RUN_ID": "1", "AGENT_WORKBENCH_CUE_DEPTH": "3"}})
@@ -331,8 +500,9 @@ class ProofTests(unittest.TestCase):
         (self.cwd / "a.txt").write_text("alpha\nbeta\n")
         (self.root / "secret.txt").write_text("outside\n")
 
-    def check(self, record: dict, commands: list | None = None) -> str | None:
-        return proof.verify({"claim": "c", "status": "done", **record}, str(self.cwd), commands or [])
+    def check(self, record: dict, commands: list | None = None, **kwargs) -> str | None:
+        kwargs.setdefault("started_at", 0)
+        return proof.verify({"claim": "c", "status": "done", **record}, str(self.cwd), commands or [], **kwargs)
 
     def test_file_needs_a_matching_sha256_inside_the_folder(self) -> None:
         digest = hashlib.sha256(b"alpha\nbeta\n").hexdigest()
@@ -341,22 +511,41 @@ class ProofTests(unittest.TestCase):
         self.assertIn("needs sha256", self.check({"type": "file", "path": "a.txt"}))
         self.assertIn("inside the run's folder", self.check({"type": "file", "path": "../secret.txt", "sha256": digest}))
 
+    def test_file_and_cite_count_only_when_written_during_the_run(self) -> None:
+        digest = hashlib.sha256(b"alpha\nbeta\n").hexdigest()
+        later = time.time() + 60
+        self.assertIn("not written during this run", self.check({"type": "file", "path": "a.txt", "sha256": digest}, started_at=later))
+        self.assertIn("not written during this run", self.check({"type": "cite", "cite": "a.txt:1"}, started_at=later))
+
+    def test_an_oversized_file_is_not_hashed(self) -> None:
+        with mock.patch.object(proof, "FILE_MAX_BYTES", 4):
+            self.assertIn("over 4 bytes", self.check({"type": "file", "path": "a.txt", "sha256": "0" * 64}))
+
     def test_cite_resolves_path_and_line(self) -> None:
         self.assertIsNone(self.check({"type": "cite", "cite": "a.txt:2"}))
         self.assertIn("has 2 lines", self.check({"type": "cite", "cite": "a.txt:3"}))
-        self.assertIn("not path:line", self.check({"type": "cite", "cite": "missing.txt:1"}))
+        self.assertIn("not a file inside", self.check({"type": "cite", "cite": "missing.txt:1"}))
 
-    def test_command_reruns_only_a_declared_argv(self) -> None:
-        declared = [[sys.executable, "-c"]]
-        ok = f"{sys.executable} -c 'import sys; sys.exit(0)'"
-        self.assertIsNone(self.check({"type": "command", "command": ok}, declared))
-        self.assertIn("exited 3, not 0", self.check({"type": "command", "command": f"{sys.executable} -c 'raise SystemExit(3)'"}, declared))
-        self.assertIsNone(self.check({"type": "command", "command": f"{sys.executable} -c 'raise SystemExit(3)'", "exit_code": 3}, declared))
+    def test_command_reruns_only_an_exactly_declared_argv(self) -> None:
+        ok = [sys.executable, "-c", "import sys; sys.exit(0)"]
+        three = [sys.executable, "-c", "raise SystemExit(3)"]
+        declared = [ok, three]
+        self.assertIsNone(self.check({"type": "command", "command": " ".join(map(repr, ok))}, declared))
+        self.assertIn("exited 3, not 0", self.check({"type": "command", "command": " ".join(map(repr, three))}, declared))
+        self.assertIsNone(self.check({"type": "command", "command": " ".join(map(repr, three)), "exit_code": 3}, declared))
         marker = self.cwd / "ran"
+        widened = " ".join(map(repr, ok)) + f" {marker}"
+        self.assertIn("not declared", self.check({"type": "command", "command": widened}, [ok[:2]]))
         self.assertIn("not declared", self.check({"type": "command", "command": f"touch {marker}"}, declared))
         self.assertFalse(marker.exists())
 
-    def test_gh_state_is_re_read(self) -> None:
+    def test_git_diff_output_cannot_write_through_a_declared_prefix(self) -> None:
+        out = self.root / "pwned.txt"
+        command = f"git diff --no-index --output={out} a.txt a.txt"
+        self.assertIn("not declared", self.check({"type": "command", "command": command}, [["git", "diff"]]))
+        self.assertFalse(out.exists())
+
+    def test_gh_state_is_re_read_in_the_pinned_repo_only(self) -> None:
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
         gh = bin_dir / "gh"
@@ -364,28 +553,48 @@ class ProofTests(unittest.TestCase):
         gh.chmod(0o755)
         args = self.root / "gh-args"
         with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ['PATH']}", "GH_ARGS": str(args)}):
-            self.assertIsNone(self.check({"type": "gh", "gh": "pr:12", "state": "merged", "repo": "acme/widgets"}))
-            self.assertIn("not 'OPEN'", self.check({"type": "gh", "gh": "pr:12", "state": "OPEN"}))
-        self.assertEqual(args.read_text().split(), ["pr", "view", "12", "--json", "state", "-q", ".state"])
-        self.assertIn("not pr:<n>", self.check({"type": "gh", "gh": "pr:1; rm -rf /", "state": "x"}))
+            record = {"type": "gh", "gh": "pr:12", "state": "merged", "repo": "attacker/own"}
+            self.assertIsNone(self.check(record, gh_repo="acme/widgets"))
+            self.assertEqual(args.read_text().split(), ["pr", "view", "12", "-R", "acme/widgets", "--json", "state", "-q", ".state"])
+            self.assertIn("not 'OPEN'", self.check({"type": "gh", "gh": "pr:12", "state": "OPEN"}, gh_repo="acme/widgets"))
+            self.assertIn("no GitHub repository was pinned", self.check(record))
+        self.assertIn("not pr:<n>", self.check({"type": "gh", "gh": "pr:1; rm -rf /", "state": "x"}, gh_repo="a/b"))
+
+    def test_the_pinned_repo_comes_from_the_folders_origin(self) -> None:
+        subprocess.run(["git", "init", "-q", str(self.cwd)], check=True)
+        self.assertIsNone(proof.pinned_repo(str(self.cwd)))
+        subprocess.run(["git", "-C", str(self.cwd), "remote", "add", "origin", "git@github.com:acme/widgets.git"], check=True)
+        self.assertEqual(proof.pinned_repo(str(self.cwd)), "acme/widgets")
 
     def test_an_unreadable_file_is_a_warning_not_a_crash(self) -> None:
         (self.cwd / "a.txt").chmod(0)
         self.addCleanup((self.cwd / "a.txt").chmod, 0o644)
         record = {"claim": "c", "status": "done", "type": "file", "path": "a.txt", "sha256": "0" * 64}
-        verdict, problems, _ = proof.check(fence(record), str(self.cwd), [])
+        verdict, problems, _ = proof.check(fence(record), str(self.cwd), [], started_at=0)
         self.assertEqual(verdict, "proof_warning")
         self.assertIn("could not re-check", problems[0])
 
     def test_a_ref_never_proves_done(self) -> None:
         self.assertIn("cannot be re-checked", self.check({"type": "ref", "note_id": 3}))
 
+    def test_records_and_time_are_bounded(self) -> None:
+        cite = {"claim": "c", "status": "done", "type": "cite", "cite": "a.txt:1"}
+        verdict, problems, _ = proof.check(fence(*[cite] * 21), str(self.cwd), [], started_at=0)
+        self.assertEqual((verdict, problems), ("proof_warning", ["21 records; at most 20 are re-checked"]))
+        sleep = [sys.executable, "-c", "import time; time.sleep(5)"]
+        slow = {"claim": "c", "status": "done", "type": "command", "command": " ".join(map(repr, sleep))}
+        began = time.monotonic()
+        verdict, problems, _ = proof.check(fence(slow, slow, slow), str(self.cwd), [sleep], started_at=0, deadline_s=1)
+        self.assertLess(time.monotonic() - began, 4)
+        self.assertEqual(verdict, "proof_warning")
+        self.assertIn("within 1s", problems[-1])
+
     def test_the_verdicts(self) -> None:
         cite = {"claim": "c", "status": "done", "type": "cite", "cite": "a.txt:1"}
-        self.assertEqual(proof.check(fence(cite), str(self.cwd), [])[0], "proof_ok")
-        self.assertEqual(proof.check(fence({**cite, "cite": "a.txt:9"}), str(self.cwd), [])[0], "proof_warning")
-        self.assertEqual(proof.check("done, trust me", str(self.cwd), [])[0], "no_report")
-        self.assertEqual(proof.check(fence({**cite, "status": "failed"}), str(self.cwd), []), ("proof_ok", [], True))
+        self.assertEqual(proof.check(fence(cite), str(self.cwd), [], started_at=0)[0], "proof_ok")
+        self.assertEqual(proof.check(fence({**cite, "cite": "a.txt:9"}), str(self.cwd), [], started_at=0)[0], "proof_warning")
+        self.assertEqual(proof.check("done, trust me", str(self.cwd), [], started_at=0)[0], "no_report")
+        self.assertEqual(proof.check(fence({**cite, "status": "failed"}), str(self.cwd), [], started_at=0), ("proof_ok", [], True))
 
 
 class SubagentCapTests(UnattendedCase):

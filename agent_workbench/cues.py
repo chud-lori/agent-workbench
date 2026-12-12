@@ -140,6 +140,8 @@ def _open(config: WorkbenchConfig) -> sqlite3.Connection:
     conn.executescript(SCHEMA)
     if "run_key" not in {row[1] for row in conn.execute("pragma table_info(runs)")}:
         conn.execute("alter table runs add column run_key text")
+    if "gh_repo" not in {row[1] for row in conn.execute("pragma table_info(cues)")}:
+        conn.execute("alter table cues add column gh_repo text")
     return conn
 
 
@@ -426,11 +428,15 @@ def _sync_commands(conn: sqlite3.Connection, config: WorkbenchConfig, now: int, 
                     (text, spec.get("tz"), spec["cwd"], spec["catchup"], spec["max_late_s"], first, row["id"]),
                 )
             else:
-                conn.execute(
-                    "insert into cues(kind, spec, tz, target, next_fire_at, catchup, max_late_s, created_by, created_by_kind, "
-                    "source_ref, source_trust, created_at) values('command',?,?,?,?,?,?,'commands.json','file',?,'internal',?)",
-                    (text, spec.get("tz"), spec["cwd"], first, spec["catchup"], spec["max_late_s"], ref, now),
-                )
+                try:
+                    conn.execute(
+                        "insert into cues(kind, spec, tz, target, next_fire_at, catchup, max_late_s, created_by, "
+                        "created_by_kind, source_ref, source_trust, created_at) "
+                        "values('command',?,?,?,?,?,?,'commands.json','file',?,'internal',?)",
+                        (text, spec.get("tz"), spec["cwd"], first, spec["catchup"], spec["max_late_s"], ref, now),
+                    )
+                except sqlite3.IntegrityError:
+                    errors.append(f"commands.json: {ref} is already the source_ref of a cue that is not a command; skipped")
         if error:
             # Not remembered, so the file is read again each pass until it is fixed.
             conn.execute("delete from control where key='mtime:commands.json'")
@@ -500,8 +506,12 @@ def _fire_due(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: 
             fires.append(following)
         latest = fires[-1]
         limit = cue["max_late_s"] if cue["max_late_s"] is not None else (None if cue["catchup"] == "run_once" else DEFAULT_MAX_LATE_S)
+        capped = _agent_cap(conn, cue, now) if cue["created_by_kind"] == "agent" else None
         with conn:
-            if limit is None or now - latest <= limit:
+            if capped and (limit is None or now - latest <= limit):
+                _skipped_fire(conn, cue, latest, now, capped)
+                report["missed"].append(cue["id"])
+            elif limit is None or now - latest <= limit:
                 _enqueue(conn, cue, latest, now, coalesced=len(fires) - 1 if cue["catchup"] == "run_once" else 0)
                 if cue["kind"] != "upkeep":
                     report["fired"].append(cue["id"])
@@ -539,6 +549,26 @@ def _missed(conn: sqlite3.Connection, cue: sqlite3.Row, fire_at: int, now: int, 
         conn.execute(
             "insert into runs(queue_id, mode, started_at, ended_at, status, output_tail, proof) values(?,?,?,?,'missed',?,'n/a')",
             (inserted.lastrowid, _mode_of(cue["kind"]), now, now, f"{count} fire(s) up to {_label(fire_at)} missed; max_late_s {limit}"),
+        )
+
+
+def _agent_cap(conn: sqlite3.Connection, cue: sqlite3.Row, now: int) -> str | None:
+    """Why an agent's repeating cue may not fire again in its chain, or None."""
+    from . import selfcue
+
+    return selfcue.chain_cap(conn, cue["chain_id"], cue["depth"], now)
+
+
+def _skipped_fire(conn: sqlite3.Connection, cue: sqlite3.Row, fire_at: int, now: int, why: str) -> None:
+    inserted = conn.execute(
+        "insert into queue(cue_id, fire_at, target, profile, prompt, prompt_hash, state, wait_reason, origin, created_at, "
+        "finished_at) values(?,?,?,?,?,?,'expired',?,?,?,?) on conflict(cue_id, fire_at) do nothing",
+        (cue["id"], fire_at, cue["target"], cue["profile"], cue["prompt"], cue["prompt_hash"], why, cue["created_by_kind"], now, now),
+    )
+    if inserted.rowcount:
+        conn.execute(
+            "insert into runs(queue_id, mode, started_at, ended_at, status, output_tail, proof) values(?,?,?,?,'skipped',?,'n/a')",
+            (inserted.lastrowid, _mode_of(cue["kind"]), now, now, f"fire skipped: {why}"),
         )
 
 
@@ -624,12 +654,19 @@ def _dispatch(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: 
     day_start = now - now % 86400
     spent = conn.execute("select coalesce(sum(cost_usd), 0) from runs where started_at >= ?", (day_start,)).fetchall()[0][0]
     items = conn.execute(
-        "select q.*, c.kind as cue_kind, c.spec as cue_spec, c.budget_usd as cue_budget, c.require_proof as cue_proof from queue q "
+        "select q.*, c.kind as cue_kind, c.spec as cue_spec, c.budget_usd as cue_budget, c.require_proof as cue_proof, "
+        "c.expires_at as cue_expires from queue q "
         "left join cues c on c.id=q.cue_id where q.state in ('waiting', 'ready') and coalesce(c.kind, '') != 'upkeep' "
         "order by q.priority desc, coalesce(q.ready_at, q.not_before, q.created_at), q.id"
     ).fetchall()
     for item in items:
         agent = item["cue_kind"] != "command"
+        if item["cue_expires"] is not None and item["cue_expires"] <= now:
+            with conn:
+                conn.execute(
+                    "update queue set state='expired', wait_reason='expired', finished_at=? where id=?", (now, item["id"])
+                )
+            continue
         reason = _paused_reason(item, scopes)
         if not reason and (item["not_before"] or 0) > now:
             reason = "not_before"
@@ -685,7 +722,15 @@ def _over_budget(conn: sqlite3.Connection, item: sqlite3.Row, st: dict, spent: f
 
 
 def _lock_key(target: str) -> str:
-    return os.path.realpath(Path(target).expanduser()) if os.sep in target or target.startswith("~") else target
+    """One key per folder: its device and inode, so a case variant on a case-insensitive disk is the same lock."""
+    if not (os.sep in target or target.startswith("~")):
+        return target
+    path = os.path.realpath(Path(target).expanduser())
+    try:
+        info = os.stat(path)
+    except OSError:
+        return path
+    return f"inode:{info.st_dev}:{info.st_ino}"
 
 
 def _start(
@@ -980,7 +1025,8 @@ def _finish(
 ) -> str:
     """Record how a run ended, release its target, settle its queue item, and alert on what needs a human."""
     run = conn.execute(
-        "select r.*, q.cue_id, q.chain_id, q.target, q.attempts, q.max_attempts, c.require_proof, c.kind as cue_kind, c.spec as cue_spec "
+        "select r.*, q.cue_id, q.chain_id, q.target, q.attempts, q.max_attempts, c.require_proof, c.kind as cue_kind, c.spec as cue_spec, "
+        "c.gh_repo "
         "from runs r join queue q on q.id=r.queue_id left join cues c on c.id=q.cue_id where r.id=?",
         (run_id,),
     ).fetchone()
@@ -1060,7 +1106,9 @@ def _proof(config: WorkbenchConfig, run: sqlite3.Row, result: dict[str, Any]) ->
         entry for entry in entries if isinstance(entry, list) and entry and all(isinstance(arg, str) for arg in entry)
     ] if isinstance(entries, list) else []
     text = result.get("result") if isinstance(result.get("result"), str) else ""
-    verdict, problems, failed = proofs.check(text, run["target"] or "", commands)
+    verdict, problems, failed = proofs.check(
+        text, run["target"] or "", commands, started_at=run["started_at"], gh_repo=run["gh_repo"]
+    )
     if error and verdict != "proof_ok":
         problems.append(error)
     return verdict, "; ".join(problems)[:OUTPUT_TAIL_CHARS] or None, failed
@@ -1257,6 +1305,7 @@ def _pass(config: WorkbenchConfig, now: int | None = None) -> dict[str, Any]:
         _seed_upkeep(conn, now)
         _sync_commands(conn, config, now, report["errors"])
         _reap(conn, config, st, now, report)
+        _wake_agent_cues(conn, config, now, report)
         _fire_due(conn, config, st, now, report)
         _dispatch(conn, config, st, now, report)
         with conn:
@@ -1268,6 +1317,13 @@ def _pass(config: WorkbenchConfig, now: int | None = None) -> dict[str, Any]:
     finally:
         conn.close()
     return report
+
+
+def _wake_agent_cues(conn: sqlite3.Connection, config: WorkbenchConfig, now: int, report: dict) -> None:
+    """Release agent cues whose ask was answered and fire when cues whose condition holds."""
+    from . import selfcue
+
+    selfcue.wake(conn, config, now, report)
 
 
 def run_loop(config: WorkbenchConfig | None = None, max_passes: int | None = None) -> int:
