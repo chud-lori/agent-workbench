@@ -34,7 +34,6 @@ EXTERNAL_PROFILE = "external"
 RESERVED_REFS = ("ask:",)
 RUNSPEC = ("cwd", "prompt", "prompt_path", "profile", "started_by", "priority", "host", "permission_mode", "bare")
 RUN_ENV = cues.RUN_ENV["run_id"]
-CHAIN_ENV = cues.RUN_ENV["chain_id"]
 DEPTH_ENV = cues.RUN_ENV["depth"]
 SUBAGENT_TOOLS = ("Agent", "Task")
 UNATTENDED_ENV = "AGENT_WORKBENCH_UNATTENDED"
@@ -81,7 +80,8 @@ def caller(conn: sqlite3.Connection | None, env: dict[str, str] | None = None) -
     depth = env.get(DEPTH_ENV) or ""
     return {
         "created_by": f"run:{run_key}", "queue_id": row["id"], "target": row["target"], "profile": row["profile"],
-        "chain_id": row["chain_id"] or env.get(CHAIN_ENV) or None,
+        # The queue row only: a chain from the env would let a run pick a fresh one per call or join another's.
+        "chain_id": row["chain_id"],
         "depth": max(row["depth"], int(depth) if depth.isdigit() else 0), "trust": row["source_trust"] or "internal",
     }
 
@@ -361,6 +361,10 @@ def _create(
         if kind == "when" and "watch" in json.loads(spec)["when"]:
             _check_watch(conn, json.loads(spec)["when"]["watch"], folder, name, who)
         held = trust == "external"
+        # A run inherits its own item's pinned repo; it controls its folder's origin, so that is read for a human only.
+        inherited = conn.execute(
+            "select c.gh_repo from queue q join cues c on c.id=q.cue_id where q.id=?", (who["queue_id"],)
+        ).fetchall() if who["queue_id"] is not None else []
         try:
             cue_id = conn.execute(
                 "insert into cues(kind, spec, tz, target, profile, prompt, prompt_hash, next_fire_at, catchup, max_late_s, "
@@ -389,7 +393,8 @@ def _create(
         if held:
             result.update(status="held", ask_id=_hold(config, conn, cue_id, prompt, reason, chain, who))
         with conn:
-            conn.execute("update cues set gh_repo=? where id=?", (proof.pinned_repo(folder), cue_id))
+            repo = (inherited[0][0] if inherited else None) if who["queue_id"] is not None else proof.pinned_repo(folder)
+            conn.execute("update cues set gh_repo=? where id=?", (repo, cue_id))
     finally:
         conn.close()
     return result
@@ -497,6 +502,9 @@ def _release(conn: sqlite3.Connection, cue_id: int, ask_id: int, approve: bool, 
     if not rows or f"ask:{ask_id}" not in json.loads(rows[0]["refs"] or "[]"):
         raise CueError(f"cue {cue_id} is not held on ask {ask_id}")
     queue_id = None
+    # The hold ref is marked settled, so the same answer never releases the cue twice.
+    refs = [f"ask-settled:{ask_id}" if ref == f"ask:{ask_id}" else ref for ref in json.loads(rows[0]["refs"] or "[]")]
+    conn.execute("update cues set refs=? where id=?", (json.dumps(refs), cue_id))
     if not approve:
         conn.execute("update cues set cancelled_at=? where id=?", (now, cue_id))
     else:
