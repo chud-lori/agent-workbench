@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import asks, ledger, reminders
+from . import asks, ledger, proof as proofs, reminders
 from .brain import parse_due
 from .config import CLONE_ROOT, WorkbenchConfig, default_config
 from .graph import connect_readonly
@@ -44,6 +44,8 @@ DEFAULT_MAX_LATE_S = 300
 DEFAULT_TIMEOUT_S = 1800
 DEFAULT_MAX_ATTEMPTS = 2
 FAILURE_STREAK = 3
+# Deepest a chain of agent-set and watch-fired items may go; each hop adds one.
+MAX_CHAIN_DEPTH = 3
 MAX_COALESCE = 10_000
 LOG_MAX_BYTES = 5_000_000
 LOG_KEEP = 5
@@ -72,6 +74,7 @@ RUN_ENV = {
     "run_id": "AGENT_WORKBENCH_RUN_ID",
     "cue_id": "AGENT_WORKBENCH_CUE_ID",
     "chain_id": "AGENT_WORKBENCH_CHAIN_ID",
+    "depth": "AGENT_WORKBENCH_CUE_DEPTH",
 }
 
 SCHEMA = """
@@ -138,6 +141,8 @@ def _open(config: WorkbenchConfig) -> sqlite3.Connection:
     asks.private(crew_path(config))
     if "run_key" not in {row[1] for row in conn.execute("pragma table_info(runs)")}:
         conn.execute("alter table runs add column run_key text")
+    if "gh_repo" not in {row[1] for row in conn.execute("pragma table_info(cues)")}:
+        conn.execute("alter table cues add column gh_repo text")
     return conn
 
 
@@ -424,11 +429,15 @@ def _sync_commands(conn: sqlite3.Connection, config: WorkbenchConfig, now: int, 
                     (text, spec.get("tz"), spec["cwd"], spec["catchup"], spec["max_late_s"], first, row["id"]),
                 )
             else:
-                conn.execute(
-                    "insert into cues(kind, spec, tz, target, next_fire_at, catchup, max_late_s, created_by, created_by_kind, "
-                    "source_ref, source_trust, created_at) values('command',?,?,?,?,?,?,'commands.json','file',?,'internal',?)",
-                    (text, spec.get("tz"), spec["cwd"], first, spec["catchup"], spec["max_late_s"], ref, now),
-                )
+                try:
+                    conn.execute(
+                        "insert into cues(kind, spec, tz, target, next_fire_at, catchup, max_late_s, created_by, "
+                        "created_by_kind, source_ref, source_trust, created_at) "
+                        "values('command',?,?,?,?,?,?,'commands.json','file',?,'internal',?)",
+                        (text, spec.get("tz"), spec["cwd"], first, spec["catchup"], spec["max_late_s"], ref, now),
+                    )
+                except sqlite3.IntegrityError:
+                    errors.append(f"commands.json: {ref} is already the source_ref of a cue that is not a command; skipped")
         if error:
             # Not remembered, so the file is read again each pass until it is fixed.
             conn.execute("delete from control where key='mtime:commands.json'")
@@ -484,8 +493,9 @@ def _schedule_of(cue: sqlite3.Row) -> dict[str, Any]:
 def _fire_due(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: int, report: dict) -> None:
     """Turn every due fire into a queue item, coalescing a backlog into one; a fire past max_late is recorded missed."""
     due = conn.execute(
-        "select * from cues where enabled=1 and cancelled_at is null and next_fire_at is not null and next_fire_at <= ?",
-        (now,),
+        "select * from cues where enabled=1 and cancelled_at is null and next_fire_at is not null and next_fire_at <= ? "
+        "and (expires_at is null or expires_at > ?)",
+        (now, now),
     ).fetchall()
     for cue in due:
         schedule, tz = _schedule_of(cue), cue["tz"]
@@ -497,8 +507,12 @@ def _fire_due(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: 
             fires.append(following)
         latest = fires[-1]
         limit = cue["max_late_s"] if cue["max_late_s"] is not None else (None if cue["catchup"] == "run_once" else DEFAULT_MAX_LATE_S)
+        capped = _agent_cap(conn, cue, now) if cue["created_by_kind"] == "agent" else None
         with conn:
-            if limit is None or now - latest <= limit:
+            if capped and (limit is None or now - latest <= limit):
+                _skipped_fire(conn, cue, latest, now, capped)
+                report["missed"].append(cue["id"])
+            elif limit is None or now - latest <= limit:
                 _enqueue(conn, cue, latest, now, coalesced=len(fires) - 1 if cue["catchup"] == "run_once" else 0)
                 if cue["kind"] != "upkeep":
                     report["fired"].append(cue["id"])
@@ -536,6 +550,26 @@ def _missed(conn: sqlite3.Connection, cue: sqlite3.Row, fire_at: int, now: int, 
         conn.execute(
             "insert into runs(queue_id, mode, started_at, ended_at, status, output_tail, proof) values(?,?,?,?,'missed',?,'n/a')",
             (inserted.lastrowid, _mode_of(cue["kind"]), now, now, f"{count} fire(s) up to {_label(fire_at)} missed; max_late_s {limit}"),
+        )
+
+
+def _agent_cap(conn: sqlite3.Connection, cue: sqlite3.Row, now: int) -> str | None:
+    """Why an agent's repeating cue may not fire again in its chain, or None."""
+    from . import selfcue
+
+    return selfcue.chain_cap(conn, cue["chain_id"], cue["depth"], now)
+
+
+def _skipped_fire(conn: sqlite3.Connection, cue: sqlite3.Row, fire_at: int, now: int, why: str) -> None:
+    inserted = conn.execute(
+        "insert into queue(cue_id, fire_at, target, profile, prompt, prompt_hash, state, wait_reason, origin, created_at, "
+        "finished_at) values(?,?,?,?,?,?,'expired',?,?,?,?) on conflict(cue_id, fire_at) do nothing",
+        (cue["id"], fire_at, cue["target"], cue["profile"], cue["prompt"], cue["prompt_hash"], why, cue["created_by_kind"], now, now),
+    )
+    if inserted.rowcount:
+        conn.execute(
+            "insert into runs(queue_id, mode, started_at, ended_at, status, output_tail, proof) values(?,?,?,?,'skipped',?,'n/a')",
+            (inserted.lastrowid, _mode_of(cue["kind"]), now, now, f"fire skipped: {why}"),
         )
 
 
@@ -617,16 +651,23 @@ def _dispatch(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: 
     limit = ledger.limit_until(config, account=ledger._account())
     guard: tuple[Any, str | None] | None = None
     running = conn.execute("select count(*) from runs where status='running' and mode != 'upkeep'").fetchall()[0][0]
-    busy = {row[0] for row in conn.execute("select target from target_locks")}
+    busy = {key for row in conn.execute("select target from target_locks") for key in row[0].split("\n")}
     day_start = now - now % 86400
     spent = conn.execute("select coalesce(sum(cost_usd), 0) from runs where started_at >= ?", (day_start,)).fetchall()[0][0]
     items = conn.execute(
-        "select q.*, c.kind as cue_kind, c.spec as cue_spec, c.budget_usd as cue_budget from queue q "
+        "select q.*, c.kind as cue_kind, c.spec as cue_spec, c.budget_usd as cue_budget, c.require_proof as cue_proof, "
+        "c.expires_at as cue_expires from queue q "
         "left join cues c on c.id=q.cue_id where q.state in ('waiting', 'ready') and coalesce(c.kind, '') != 'upkeep' "
         "order by q.priority desc, coalesce(q.ready_at, q.not_before, q.created_at), q.id"
     ).fetchall()
     for item in items:
         agent = item["cue_kind"] != "command"
+        if item["cue_expires"] is not None and item["cue_expires"] <= now:
+            with conn:
+                conn.execute(
+                    "update queue set state='expired', wait_reason='expired', finished_at=? where id=?", (now, item["id"])
+                )
+            continue
         reason = _paused_reason(item, scopes)
         if not reason and (item["not_before"] or 0) > now:
             reason = "not_before"
@@ -648,7 +689,7 @@ def _dispatch(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: 
                 reason = "guard"
                 if guard[1] not in report["errors"]:
                     report["errors"].append(guard[1])
-        if not reason and item["target"] and _lock_key(item["target"]) in busy:
+        if not reason and item["target"] and busy.intersection(_lock_keys(item["target"])):
             reason = "target_busy"
         if not reason and running >= st["max_concurrent"]:
             reason = "capacity"
@@ -664,7 +705,7 @@ def _dispatch(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: 
         if started:
             running += 1
             if item["target"]:
-                busy.add(_lock_key(item["target"]))
+                busy.update(_lock_keys(item["target"]))
 
 
 def _deps_done(conn: sqlite3.Connection, item: sqlite3.Row) -> bool:
@@ -695,8 +736,19 @@ def _over_budget(conn: sqlite3.Connection, item: sqlite3.Row, st: dict, spent: f
     return cue_spent >= item["cue_budget"]
 
 
-def _lock_key(target: str) -> str:
-    return os.path.realpath(Path(target).expanduser()) if os.sep in target or target.startswith("~") else target
+def _lock_keys(target: str) -> list[str]:
+    """The folder's lock keys: its path, case-folded, and its device and inode; a match on either is the same folder.
+
+    The path still matches after the folder is deleted and made again; the inode matches another spelling of it.
+    """
+    if not (os.sep in target or target.startswith("~")):
+        return [target]
+    path = os.path.realpath(Path(target).expanduser())
+    try:
+        info = os.stat(path)
+    except OSError:
+        return [f"path:{path.casefold()}"]
+    return [f"path:{path.casefold()}", f"inode:{info.st_dev}:{info.st_ino}"]
 
 
 def _start(
@@ -737,18 +789,22 @@ def _start(
             (item["id"], "command" if command else "headless", session_id, now, timeout, run_key),
         ).lastrowid
         if item["target"]:
+            # One row per run, holding every key of the folder, one per line.
             conn.execute(
                 "insert into target_locks(target, queue_id, run_id, held_at) values(?,?,?,?)",
-                (_lock_key(item["target"]), item["id"], run_id, now),
+                ("\n".join(_lock_keys(item["target"])), item["id"], run_id, now),
             )
         conn.execute("update queue set state='running', attempts=attempts+1 where id=?", (item["id"],))
-    identity = {"run_id": run_key, "cue_id": str(item["cue_id"]) if item["cue_id"] else "", "chain_id": item["chain_id"] or ""}
+    identity = {
+        "run_id": run_key, "cue_id": str(item["cue_id"]) if item["cue_id"] else "", "chain_id": item["chain_id"] or "",
+        "depth": str(item["depth"]),
+    }
     try:
         if command:
             env = dict(os.environ)
         else:
             model = profile.get("model")
-            prompt = item["prompt"]
+            prompt = proofs.run_prompt(item["prompt"], f"cue {item['cue_id']}", bool(item["cue_proof"]))
             ask_id = _ask_of(item)
             if ask_id is not None:
                 prompt = f"{asks.wake(conn, ask_id, item['id'])}\n\n{prompt}"
@@ -992,7 +1048,8 @@ def _finish(
 ) -> str:
     """Record how a run ended, release its target, settle its queue item, and alert on what needs a human."""
     run = conn.execute(
-        "select r.*, q.cue_id, q.chain_id, q.attempts, q.max_attempts, c.require_proof, c.kind as cue_kind, c.spec as cue_spec "
+        "select r.*, q.cue_id, q.chain_id, q.target, q.attempts, q.max_attempts, c.require_proof, c.kind as cue_kind, c.spec as cue_spec, "
+        "c.gh_repo "
         "from runs r join queue q on q.id=r.queue_id left join cues c on c.id=q.cue_id where r.id=?",
         (run_id,),
     ).fetchone()
@@ -1006,11 +1063,13 @@ def _finish(
             status = "ok" if run["mode"] != "headless" or result else "no_report"
         else:
             status = "failed"
-    proof, proof_errors = "n/a", None
+    proof, proof_errors, reported_failure = "n/a", None, False
     if run["require_proof"] and status in ("ok", "no_report"):
-        proof, proof_errors = ("warning", "no proof check is available yet") if result else ("no_report", "no result event")
-    if status == "ok":
-        state = "done_unproven" if proof != "n/a" else "done"
+        proof, proof_errors, reported_failure = _proof(config, run, result)
+    if status == "ok" and reported_failure:
+        state = "failed"
+    elif status == "ok":
+        state = "done" if proof in ("n/a", "proof_ok") else "done_unproven"
     elif status == "no_report":
         state = "done_unproven"
     elif status == "lost" and run["attempts"] < run["max_attempts"]:
@@ -1051,13 +1110,31 @@ def _finish(
         )
     if status == "stuck_start":
         _alert(conn, st, f"stuck_start:{cue}", f"cue {cue} run {run_id} showed no sign of life and was stopped: {detail}", now)
-    if proof in ("warning", "no_report"):
+    if proof in ("proof_warning", "no_report"):
         _alert(conn, st, f"proof:{cue}", f"cue {cue} run {run_id} finished without proof ({proof_errors})", now)
     if status in ("failed", "timeout") and not detail.startswith("killed"):
         command_alert = run["cue_kind"] == "command" and json.loads(run["cue_spec"]).get("alert")
         if command_alert or _failure_streak(conn, cue):
             _alert(conn, st, f"failing:{cue}", f"cue {cue} keeps failing; last run {run_id}: {status} {tail[:200]}", now)
     return status
+
+
+def _proof(config: WorkbenchConfig, run: sqlite3.Row, result: dict[str, Any]) -> tuple[str, str | None, bool]:
+    """The proof verdict for a finished run, its problems as one string, and whether a record reported failure."""
+    if not result:
+        return "no_report", "no result event", False
+    raw, error = _declared(crew_dir(config) / "proof-commands.json")
+    entries = raw.get("commands", raw) if isinstance(raw, dict) else raw
+    commands = [
+        entry for entry in entries if isinstance(entry, list) and entry and all(isinstance(arg, str) for arg in entry)
+    ] if isinstance(entries, list) else []
+    text = result.get("result") if isinstance(result.get("result"), str) else ""
+    verdict, problems, failed = proofs.check(
+        text, run["target"] or "", commands, started_at=run["started_at"], gh_repo=run["gh_repo"]
+    )
+    if error and verdict != "proof_ok":
+        problems.append(error)
+    return verdict, "; ".join(problems)[:OUTPUT_TAIL_CHARS] or None, failed
 
 
 def _failure_streak(conn: sqlite3.Connection, cue_id: int | None) -> bool:
@@ -1263,6 +1340,12 @@ def _pass(config: WorkbenchConfig, now: int | None = None) -> dict[str, Any]:
             raise
         except Exception as exc:  # noqa: BLE001 - reported; a watch fault never stops reaping or dispatch
             report["errors"].append(f"watches: {type(exc).__name__}: {exc}")
+        try:
+            _wake_agent_cues(conn, config, now, report)
+        except TimeoutError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - reported; an agent cue fault never stops firing or dispatch
+            report["errors"].append(f"agent cues: {type(exc).__name__}: {exc}")
         _fire_due(conn, config, st, now, report)
         _dispatch(conn, config, st, now, report)
         with conn:
@@ -1274,6 +1357,13 @@ def _pass(config: WorkbenchConfig, now: int | None = None) -> dict[str, Any]:
     finally:
         conn.close()
     return report
+
+
+def _wake_agent_cues(conn: sqlite3.Connection, config: WorkbenchConfig, now: int, report: dict) -> None:
+    """Release agent cues whose ask was answered and fire when cues whose condition holds."""
+    from . import selfcue
+
+    selfcue.wake(conn, config, now, report)
 
 
 def run_loop(config: WorkbenchConfig | None = None, max_passes: int | None = None) -> int:

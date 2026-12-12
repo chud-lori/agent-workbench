@@ -9,7 +9,8 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-AGENTS = sorted((REPO / "harness" / "agents").glob("*.md"))
+# cue-run.md holds only a returns schema; an agent type starts with frontmatter.
+AGENTS = sorted(p for p in (REPO / "harness" / "agents").glob("*.md") if p.read_text().startswith("---\n"))
 LAUNCHER = "agent-workbench/bin/aw"
 
 

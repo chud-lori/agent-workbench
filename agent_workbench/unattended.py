@@ -37,7 +37,7 @@ PROFILE_REQUIRED = {
 }
 PROFILE_OPTIONAL = {
     "name": str, "version": (int, str), "description": str, "disallowed_tools": list, "allowed_domains": list,
-    "output_format": str, "mcp_config": list, "permission_mode": str, "bare": bool,
+    "output_format": str, "mcp_config": list, "permission_mode": str, "bare": bool, "may_target": list,
 }
 READ_ONLY_TOOLS = {"Read", "Grep", "Glob"}
 # Any argv element starting with one of these is refused; the two fixed flags are checked by exact position.
@@ -147,7 +147,7 @@ def validate_profile(profile: Any) -> None:
         raise ValueError("subagent caps may not be negative")
     if not MEMORY.fullmatch(profile["memory_max"]):
         raise ValueError("memory_max is a size such as 2G")
-    for key in ("allowed_tools", "disallowed_tools", "allowed_domains", "mcp_config"):
+    for key in ("allowed_tools", "disallowed_tools", "allowed_domains", "mcp_config", "may_target"):
         if not all(isinstance(item, str) and item.strip() for item in profile.get(key, [])):
             raise ValueError(f"{key} holds non-empty strings only")
         # These land in argv after the fixed flags, where an option would override them.
@@ -286,6 +286,9 @@ def launch_env(
     if config_dir and Path(config_dir).expanduser().resolve() != config.claude_home.expanduser().resolve():
         raise ValueError(f"CLAUDE_CONFIG_DIR {config_dir} is not the checked Claude home {config.claude_home}")
     env = {key: value for key, value in base.items() if key not in HOOK_KILL_ENV}
+    # claude falls back to ~/.claude; any other checked home is named, so a base without the variable still uses it.
+    if not config_dir and config.claude_home.expanduser().resolve() != (Path.home() / ".claude").resolve():
+        env["CLAUDE_CONFIG_DIR"] = str(config.claude_home)
     for key in ("AGENT_WORKBENCH_CUE_ID", "AGENT_WORKBENCH_CHAIN_ID", "AGENT_WORKBENCH_PROFILE",
                 "AGENT_WORKBENCH_PROFILE_VERSION", APPROVED_ENV, ENGINE_ENV):
         env.pop(key, None)

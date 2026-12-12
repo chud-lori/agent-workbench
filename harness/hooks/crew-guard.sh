@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# PreToolUse(Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob), for crew and unattended sessions only.
+# PreToolUse(Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob|Agent), for crew and unattended sessions only.
 # - In a crew (AGENT_WORKBENCH_CREW), denies an edit to a file another live member claimed in the last
 #   30 min. Outside a crew nothing blocks: claim-edit.sh records the claim and brief_task warns.
 # - In an unattended run (AGENT_WORKBENCH_UNATTENDED=1), denies an edit inside the workbench clone or its
 #   state dir, and counts Read, Grep and Glob calls per minute: a warning at unattended.READ_RATE_N, a deny
 #   from twice that. A deny there files an ask.
+# - In an unattended run, counts Agent spawns against the profile's per-run, per-hour and per-day caps
+#   and denies past them.
 # A failure refuses the call in an unattended run and lets it through elsewhere. Always exits 0.
 
 [ -n "${AGENT_WORKBENCH_UNATTENDED:-}${AGENT_WORKBENCH_CREW:-}" ] || exit 0
@@ -28,6 +30,7 @@ CREW = os.environ.get("AGENT_WORKBENCH_CREW") or ""
 EVENT = "PreToolUse"
 EDITS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 READS = ("Read", "Grep", "Glob")
+SPAWNS = ("Agent", "Task")
 try:
     sys.stderr = open(os.environ["HOOK_ERROR_LOG"], "a", encoding="utf-8")
 except OSError:
@@ -82,6 +85,16 @@ def decide():
                     f"agent-workbench crew guard: crew member {held['session_id'][:8]} claimed {path} at "
                     f"{held['claimed_at']}. Leave this file to them and work on something else."
                 )), "crew:claim", "deny", path
+    if tool in SPAWNS and UNATTENDED:
+        from agent_workbench import subagent_caps
+
+        refused = subagent_caps.spawn_check(
+            os.environ.get("AGENT_WORKBENCH_RUN_ID") or session, os.environ.get("AGENT_WORKBENCH_PROFILE", "")
+        )
+        if refused:
+            return deny(unattended, subagent_caps.RULE, (
+                f"agent-workbench guard: {refused}. Do the rest of the work in this session."
+            )), subagent_caps.RULE, "deny", tool
     if tool in READS and UNATTENDED:
         scope = os.environ.get("AGENT_WORKBENCH_RUN_ID") or session
         count = unattended.bump(scope, "read", unattended.READ_RATE_WINDOW_S)

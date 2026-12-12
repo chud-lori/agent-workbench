@@ -349,3 +349,7 @@ Regression tests live in `tests/test_worktree.py` and build a real worktree.
 - Shell hooks in `harness/git-hooks/` are POSIX `sh`, not bash, and are matched with `grep -E` — write alternations as `a|b`, never `a\|b` (inside `-E` that is a literal pipe, which once silently disabled the whole vendor list).
 - Index roots come from `AGENT_WORKBENCH_INDEX_ROOTS` (colon/comma-separated), else `.state/index-roots`, else `~/repo`; explicit `roots` args override all three. Doctor intentionally also scans the projects root, which defaults to the clone's parent directory.
 - Smoke test after changes: pipe `initialize` + `tools/list` JSON-RPC lines into `run_mcp.py` and check the reply.
+
+## Agent-set cues
+
+`cue_set`, `queue_add` and `run_start` let an agent schedule its own headless runs; `cue_list`, `cue_cancel`, `queue_list`, `queue_cancel` and `run_report` manage and read them (CLI: `cue set`, `cue queue-add`, `cue start`, `cue cancel`, `cue queue-cancel`, `cue report`). Repeat `next_fire_local` back to the user. Runs start only through the dispatcher, under the caps in ARCHITECTURE.md section 11. A cue set from inside a cue run defaults to `source_trust: external` and waits for a human unless the run declares otherwise, and it is never more trusted than that run. A cue run must end with a `json` fence in the `harness/agents/cue-run.md` shape; a `done` claim the dispatcher cannot re-check leaves the item `done_unproven`, and nothing that depends on it starts. `cue-run.md` holds a schema, not an agent type, so setup.sh does not link it.

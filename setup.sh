@@ -153,6 +153,8 @@ if [ "$DO_CLAUDE" = "y" ]; then
   mkdir -p "$HOME/.claude/agents"
   for agent_file in "$WORKBENCH"/harness/agents/*.md; do
     [ -f "$agent_file" ] || continue
+    # A schema file with no frontmatter (cue-run.md) is not an agent type.
+    [ "$(head -n 1 "$agent_file")" = "---" ] || continue
     agent_name="$(basename "$agent_file")"
     agent_link="$HOME/.claude/agents/$agent_name"
     if [ -L "$agent_link" ] && [ "$(readlink "$agent_link")" = "$agent_file" ]; then

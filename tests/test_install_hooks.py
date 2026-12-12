@@ -110,7 +110,7 @@ class InstallHooksTests(unittest.TestCase):
                 ("UserPromptSubmit", None, "prompt-recall.sh"),
                 ("Stop", None, "stop-memory-checkpoint.sh"),
                 ("PreToolUse", "Bash", "pretooluse-guard.sh"),
-                ("PreToolUse", "Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob", "crew-guard.sh"),
+                ("PreToolUse", "Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob|Agent", "crew-guard.sh"),
                 ("PermissionRequest", None, "permission-request.sh"),
                 ("PreToolUse", "Agent", "subagent-recall.sh"),
                 ("PostToolUse", "Edit|Write|MultiEdit|NotebookEdit", "claim-edit.sh"),
