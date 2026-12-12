@@ -127,7 +127,7 @@ class LocalModeTests(CrewCase):
 
     def test_the_server_pass_does_nothing_in_local_mode(self) -> None:
         self.write("dispatcher.json", {"mode": "local"})
-        self.assertEqual(crewhost.tick(self.config), {"observed": {}, "delivered": [], "restarted": [], "errors": []})
+        self.assertEqual(crewhost.tick(self.config), {"observed": {}, "delivered": [], "restarted": [], "paused": [], "errors": []})
 
 
 class BackgroundTests(CrewCase):
@@ -145,12 +145,14 @@ class BackgroundTests(CrewCase):
             self.assertEqual(crewhost.wake(self.config, "lead", "next task please", env={})["status"], "deferred", state)
         self.assertEqual(self.calls(), [])
         session_id = self.agent("done")
-        result = crewhost.wake(self.config, "lead", "next task please", env={"AGENT_WORKBENCH_RUN_ID": "run-key-1"})
+        with mock.patch.dict(os.environ, {"AGENT_WORKBENCH_CUE_ID": "4", "AGENT_WORKBENCH_CHAIN_ID": "c1"}):
+            result = crewhost.wake(self.config, "lead", "next task please", env={})
         self.assertEqual(result["status"], "running")
         (call,) = self.calls()
         self.assertEqual(call["argv"], ["--resume", session_id, "--bg", "next task please"])
         self.assertEqual(call["env"]["AGENT_WORKBENCH_MEMBER"], "lead")
-        self.assertNotIn("AGENT_WORKBENCH_RUN_ID", call["env"])
+        self.assertNotIn("AGENT_WORKBENCH_CUE_ID", call["env"])
+        self.assertNotIn("AGENT_WORKBENCH_CHAIN_ID", call["env"])
 
     def test_the_sink_itself_refuses_to_inject_into_a_member_that_is_not_idle(self) -> None:
         member = crewhost.members(self.config)[0]["lead"]
@@ -236,9 +238,11 @@ class BackgroundTests(CrewCase):
                 "insert into queue(cue_id, target, profile, state, created_at) values(?,?,'external','running',?)",
                 (cue, str(self.target), now),
             ).lastrowid
-            run = conn.execute("insert into runs(queue_id, mode, started_at, status) values(?,'headless',?,'running')", (item, now)).lastrowid
+            conn.execute(
+                "insert into runs(queue_id, mode, started_at, status, run_key) values(?,'headless',?,'running','rk-ext')", (item, now)
+            )
         conn.close()
-        env = {"AGENT_WORKBENCH_RUN_ID": str(run)}
+        env = {"AGENT_WORKBENCH_RUN_ID": "rk-ext"}
         result = crewhost.wake(self.config, "lead", "post the summary", env=env)
         self.assertEqual(result["status"], "refused")
         self.assertIn("may not wake a member on 'default'", result["reason"])
@@ -295,11 +299,12 @@ class TmuxTests(CrewCase):
 
 class InboxHookTests(CrewCase):
     def test_deliver_hands_a_member_its_messages_once(self) -> None:
+        session_id = self.agent("working")
         crewhost.wake(self.config, "lead", "look at the flaky test", env={})
-        self.assertEqual(crewhost.deliver(self.config, None, env={}), "")
-        text = crewhost.deliver(self.config, None, env={"AGENT_WORKBENCH_MEMBER": "lead"})
-        self.assertIn("look at the flaky test", text)
         self.assertEqual(crewhost.deliver(self.config, None, env={"AGENT_WORKBENCH_MEMBER": "lead"}), "")
+        text = crewhost.deliver(self.config, session_id, env={"AGENT_WORKBENCH_MEMBER": "lead"})
+        self.assertIn("look at the flaky test", text)
+        self.assertEqual(crewhost.deliver(self.config, session_id, env={"AGENT_WORKBENCH_MEMBER": "lead"}), "")
 
     def test_a_session_cannot_claim_another_members_name(self) -> None:
         session_id = self.agent("working")
@@ -310,11 +315,12 @@ class InboxHookTests(CrewCase):
         self.assertIn("a message for the lead", crewhost.deliver(self.config, session_id, env={}))
 
     def test_the_stop_hook_delivers_the_inbox_even_on_a_second_stop(self) -> None:
+        session_id = self.agent("working")
         crewhost.wake(self.config, "lead", "pick up the review", env={})
         env = {**os.environ, "AGENT_WORKBENCH_STATE_DIR": str(self.state), "AGENT_WORKBENCH_MEMBER": "lead"}
 
         def stop(active: bool) -> str:
-            payload = json.dumps({"session_id": "s1", "hook_event_name": "Stop", "stop_hook_active": active})
+            payload = json.dumps({"session_id": session_id, "hook_event_name": "Stop", "stop_hook_active": active})
             return subprocess.run(
                 ["bash", str(REPO / "harness/hooks/stop-memory-checkpoint.sh")], input=payload, capture_output=True, text=True,
                 env=env, timeout=30,
@@ -327,10 +333,11 @@ class InboxHookTests(CrewCase):
         self.assertIn("memory checkpoint", json.loads(stop(False))["reason"])
 
     def test_the_prompt_hook_prints_the_inbox(self) -> None:
+        session_id = self.agent("working")
         crewhost.wake(self.config, "lead", "rebase onto the new base", env={})
         env = {**os.environ, "AGENT_WORKBENCH_STATE_DIR": str(self.state), "AGENT_WORKBENCH_MEMBER": "lead"}
         out = subprocess.run(
-            ["bash", str(REPO / "harness/hooks/prompt-recall.sh")], input=json.dumps({"session_id": "s1", "prompt": "hi"}),
+            ["bash", str(REPO / "harness/hooks/prompt-recall.sh")], input=json.dumps({"session_id": session_id, "prompt": "hi"}),
             capture_output=True, text=True, env=env, timeout=60,
         ).stdout
         self.assertIn("rebase onto the new base", out)
@@ -349,7 +356,7 @@ class StatusAndStopTests(CrewCase):
         cues.tick(self.config)
         self.assertFalse(crewhost.crew_view(self.config)["dispatcher"]["stale"])
 
-    def test_stop_ends_a_running_run_as_interrupted_and_requeues_it(self) -> None:
+    def test_stop_ends_a_running_run_cancelled(self) -> None:
         self.profiles["default"]["stub"] = "spawn"
         item = selfcue.queue_add(self.config, str(self.target), "a long job to stop", env={})["queue_id"]
         (run_id,) = cues.tick(self.config)["started"]
@@ -357,21 +364,23 @@ class StatusAndStopTests(CrewCase):
         while not (self.target / "child.pid").exists() and time.time() < deadline:
             time.sleep(0.05)
         child = int((self.target / "child.pid").read_text())
-        report = crewhost.stop(self.config, str(run_id), grace_s=0.5)
-        self.assertEqual((report["status"], report["signalled"]), ("interrupted", True))
-        self.assertEqual(self.sql("select state from queue where id=?", (item,))[0][0], "waiting")
+        run_key = self.sql("select run_key from runs where id=?", (run_id,))[0][0]
+        report = crewhost.stop(self.config, run_key, grace_s=0.5, env={})
+        self.assertEqual((report["status"], report["signalled"]), ("failed", True))
+        self.assertEqual(self.sql("select state from queue where id=?", (item,))[0][0], "cancelled")
         time.sleep(0.2)
         with self.assertRaises(ProcessLookupError):
             os.kill(child, 0)
         with self.assertRaisesRegex(cues.CueError, "no running run"):
-            crewhost.stop(self.config, str(run_id))
+            crewhost.stop(self.config, run_key, env={})
 
     def test_shutdown_waits_out_the_grace_then_interrupts(self) -> None:
         self.profiles["default"]["stub"] = "silent"
         selfcue.queue_add(self.config, str(self.target), "a job still running at shutdown", env={})
         (run_id,) = cues.tick(self.config)["started"]
         began = time.monotonic()
-        self.assertEqual(crewhost.shutdown(self.config, grace_s=0.3)["interrupted"], [run_id])
+        run_key = self.sql("select run_key from runs where id=?", (run_id,))[0][0]
+        self.assertEqual(crewhost.shutdown(self.config, grace_s=0.3)["interrupted"], [run_key])
         self.assertGreaterEqual(time.monotonic() - began, 0.3)
         self.assertEqual(self.sql("select status from runs where id=?", (run_id,))[0][0], "interrupted")
 
@@ -411,3 +420,187 @@ class StatusAndStopTests(CrewCase):
         declared, errors = crewhost.members(self.config)
         self.assertEqual(list(declared), ["ok"])
         self.assertEqual(len(errors), 4, errors)
+
+
+class ReviewFixTests(CrewCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.profiles["external"] = {"max_turns": 5, "timeout_s": 60, "output_format": "json"}
+
+    def fake_run(self, run_key: str, *, chain: str | None = "c1", depth: int = 0, profile: str = "default") -> int:
+        now = int(time.time())
+        conn = cues._open(self.config)
+        with conn:
+            cue = conn.execute(
+                "insert into cues(kind, spec, target, profile, created_by, created_by_kind, chain_id, depth, created_at) "
+                "values('queue','{}',?,?,'agent','agent',?,?,?)",
+                (str(self.target), profile, chain, depth, now),
+            ).lastrowid
+            item = conn.execute(
+                "insert into queue(cue_id, target, profile, state, chain_id, depth, created_at) values(?,?,?,'running',?,?,?)",
+                (cue, str(self.target), profile, chain, depth, now),
+            ).lastrowid
+            conn.execute(
+                "insert into runs(queue_id, mode, started_at, status, run_key) values(?,'headless',?,'running',?)", (item, now, run_key)
+            )
+        conn.close()
+        return item
+
+    def test_a_wake_joins_the_callers_chain_under_the_depth_cap(self) -> None:
+        self.agent("done")
+        self.fake_run("rk-deep", depth=3)
+        result = crewhost.wake(self.config, "lead", "go one level deeper", env={"AGENT_WORKBENCH_RUN_ID": "rk-deep"})
+        self.assertEqual(result["status"], "refused")
+        self.assertIn("chain depth 4 is over the limit of 3", result["reason"])
+        started = selfcue.start(self.config, {"prompt": "go one level deeper", "host": "bg", "member": "lead"},
+                                env={"AGENT_WORKBENCH_RUN_ID": "rk-deep"})
+        self.assertEqual(started["status"], "refused")
+        self.assertEqual(self.calls(), [])
+
+    def test_members_waking_members_carry_the_chain_and_stop_at_the_cap(self) -> None:
+        self.agent("done")
+        self.fake_run("rk-two", depth=2)
+        self.assertEqual(crewhost.wake(self.config, "lead", "hand this to the dev", env={"AGENT_WORKBENCH_RUN_ID": "rk-two"})["status"], "running")
+        self.assertEqual(tuple(self.sql("select chain_id, depth from crew_members where name='lead'")[0]), ("c1", 3))
+        result = crewhost.wake(self.config, "dev", "please do the work", env={"AGENT_WORKBENCH_MEMBER": "lead"})
+        self.assertEqual(result["status"], "refused")
+        self.assertIn("chain depth 4", result["reason"])
+
+    def test_a_chain_may_not_send_the_same_text_to_a_member_twice(self) -> None:
+        self.agent("working")
+        self.fake_run("rk-one", depth=0)
+        env = {"AGENT_WORKBENCH_RUN_ID": "rk-one"}
+        self.assertEqual(crewhost.wake(self.config, "lead", "check the build again", env=env)["status"], "deferred")
+        self.assertIn("repeat would loop", crewhost.wake(self.config, "lead", "check the build again", env=env)["reason"])
+
+    def test_the_kill_switch_stops_wake_start_ensure_delivery_and_the_pass(self) -> None:
+        self.agent("working")
+        crewhost.wake(self.config, "lead", "held message here", env={})
+        for scope in ({}, {"member": "lead"}):
+            cues.pause(self.config, **scope)
+            self.agent("done")
+            report = crewhost.tick(self.config)
+            self.assertEqual(report["delivered"], [])
+            self.assertIn("lead", report["paused"])
+            self.assertEqual(crewhost.wake(self.config, "lead", "more work please", env={})["status"], "deferred")
+            self.assertEqual(selfcue.start(self.config, {"prompt": "start work now", "host": "bg", "member": "lead"}, env={})["status"], "deferred")
+            self.assertEqual(crewhost.ensure(self.config, "lead")["state"], "paused")
+            self.assertEqual(crewhost.deliver(self.config, self.sql("select session_id from crew_members where name='lead'")[0][0], env={}), "")
+            self.assertEqual(self.calls(), [])
+            cues.resume(self.config, **scope)
+        self.assertEqual(crewhost.tick(self.config)["delivered"], ["lead"])
+
+    def test_the_wake_profile_check_fails_closed(self) -> None:
+        self.write("members.json", {"crew": "crew", "members": [
+            {"name": "lead", "role": "lead", "host": "bg", "cwd": str(self.target)},
+            {"name": "scout", "host": "bg", "cwd": str(self.target), "profile": "external"},
+        ]})
+        self.agent("done")
+        for env, why in (
+            ({"AGENT_WORKBENCH_RUN_ID": "no-such-run"}, "not a run the dispatcher started"),
+            ({"AGENT_WORKBENCH_MEMBER": "scout", "AGENT_WORKBENCH_PROFILE": "default"}, "may not wake a member on 'default'"),
+            ({"AGENT_WORKBENCH_MEMBER": "ghost"}, "not a declared crew member"),
+            ({"AGENT_WORKBENCH_UNATTENDED": "1"}, "unattended session"),
+        ):
+            result = crewhost.wake(self.config, "lead", "post the summary", env=env)
+            self.assertEqual(result["status"], "refused", env)
+            self.assertIn(why, result["reason"])
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.inbox(), [])
+
+    def test_deliver_takes_the_session_only_from_the_hook_payload(self) -> None:
+        session_id = self.agent("working")
+        crewhost.wake(self.config, "lead", "a plan for the lead", env={})
+        env = {**os.environ, "AGENT_WORKBENCH_STATE_DIR": str(self.state)}
+        cli = [sys.executable, str(REPO / "run_cli.py"), "crew", "deliver"]
+        forged = subprocess.run([*cli, "--session", session_id], input="{}", capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(forged.returncode, 2)
+        self.assertEqual(self.inbox()[0]["delivered_at"], None)
+        out = subprocess.run(cli, input=json.dumps({"session_id": session_id}), capture_output=True, text=True, env=env, timeout=60)
+        self.assertIn("a plan for the lead", out.stdout)
+
+    def test_a_member_whose_session_is_not_recorded_yet_cannot_be_claimed(self) -> None:
+        crewhost._update(self.config, "insert into crew_members(name, host) values('lead', 'bg')", ())
+        self.assertIsNone(crewhost.member_of(self.config, {"AGENT_WORKBENCH_MEMBER": "lead"}, "any-session"))
+
+    def test_an_agent_may_stop_only_a_run_of_its_own_chain(self) -> None:
+        self.fake_run("rk-mine", chain="mine")
+        self.fake_run("rk-theirs", chain="theirs")
+        with self.assertRaisesRegex(cues.CueError, "not set by this agent or its chain"):
+            crewhost.stop(self.config, "rk-theirs", env={"AGENT_WORKBENCH_RUN_ID": "rk-mine"})
+        self.assertEqual(self.sql("select status from runs where run_key='rk-theirs'")[0][0], "running")
+        self.assertEqual(crewhost.stop(self.config, "rk-mine", grace_s=0, env={"AGENT_WORKBENCH_RUN_ID": "rk-mine"})["status"], "failed")
+
+    def test_shutdown_requeues_what_it_interrupts(self) -> None:
+        item = self.fake_run("rk-live")
+        self.sql("update queue set attempts=1 where id=?", (item,))
+        crewhost.shutdown(self.config, grace_s=0)
+        self.assertEqual(self.sql("select state from queue where id=?", (item,))[0][0], "waiting")
+
+    def test_a_guard_stale_restart_backs_off_alerts_and_still_hands_the_inbox(self) -> None:
+        session_id = self.agent("done")
+        ledger.session_event({"session_id": session_id, "hook_event_name": "Stop"}, self.config)
+        conn = sqlite3.connect(ledger.ledger_path(self.config))
+        with conn:
+            conn.execute("update sessions set crew='crew' where session_id=?", (session_id,))
+        conn.close()
+        ledger.set_guard_stale([session_id], self.config)
+        self.assertEqual(crewhost.tick(self.config)["restarted"], ["lead"])
+        self.agent("working")
+        crewhost.wake(self.config, "lead", "urgent work here", env={})
+        self.stub_state(agents=[{**json.loads(self.state_file.read_text())["agents"][0], "state": "done", "sessionId": session_id}])
+        report = crewhost.tick(self.config)
+        self.assertEqual((report["restarted"], report["delivered"]), ([], ["lead"]))
+        for tries, back in ((2, 600), (3, 1200)):
+            self.sql("update crew_members set restarted_at=restarted_at-? where name='lead'", (back,))
+            self.assertEqual(crewhost.tick(self.config)["restarted"], ["lead"])
+            self.assertEqual(self.sql("select restart_tries from crew_members where name='lead'")[0][0], tries)
+        self.assertTrue(any("still guard_stale after 3 restarts" in text for text in self.alerts), self.alerts)
+
+    def test_one_word_and_a_trailing_backslash_are_refused(self) -> None:
+        self.agent("done")
+        for text in ("update", "  doctor  ", "a line that continues \\", "two words\\\n"):
+            self.assertEqual(crewhost.wake(self.config, "lead", text, env={})["status"], "refused", text)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_message_is_handed_over_once_even_when_the_hook_runs_mid_inject(self) -> None:
+        self.agent("working")
+        crewhost.wake(self.config, "lead", "please rebase the branch", env={})
+        session_id = self.agent("done")
+        hooked: list[str] = []
+        real = crewhost._cli
+
+        def cli(argv, env=None, cwd=None):
+            if "--resume" in argv:
+                hooked.append(crewhost.deliver(self.config, session_id, env={}))
+            return real(argv, env, cwd)
+
+        with mock.patch.object(crewhost, "_cli", cli):
+            self.assertEqual(crewhost.tick(self.config)["delivered"], ["lead"])
+        self.assertEqual(hooked, [""])
+        self.assertEqual([row["delivered_via"] for row in self.inbox()], ["inject:bg"])
+
+    def test_a_failed_inject_releases_the_claim(self) -> None:
+        self.agent("working")
+        crewhost.wake(self.config, "lead", "please rebase the branch", env={})
+        self.agent("done")
+        with mock.patch.object(crewhost.BackgroundHost, "_inject", return_value=(False, "refused")):
+            self.assertEqual(crewhost.tick(self.config)["delivered"], [])
+        self.assertEqual((self.inbox()[0]["delivered_at"], self.inbox()[0]["delivered_via"]), (None, None))
+
+    def test_a_sqlite_error_is_reported_per_member_and_never_stops_the_loop(self) -> None:
+        with mock.patch.object(crewhost, "sink", side_effect=sqlite3.OperationalError("database is locked")):
+            self.assertIn("database is locked", crewhost.tick(self.config)["errors"][0])
+        with mock.patch.object(crewhost, "sink", side_effect=TimeoutError()), self.assertRaises(TimeoutError):
+            crewhost.tick(self.config)
+        with mock.patch.object(crewhost, "tick", side_effect=sqlite3.OperationalError("disk I/O error")), \
+                mock.patch.object(cues.signal, "signal"):
+            self.assertEqual(cues.run_loop(self.config, max_passes=2), 0)
+
+    def test_the_crew_store_is_owner_only(self) -> None:
+        cues._open(self.config).close()
+        conn = cues._open(self.config)
+        for suffix in ("", "-wal"):
+            path = Path(f"{cues.crew_path(self.config)}{suffix}")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600, path)
+        conn.close()

@@ -23,7 +23,7 @@ read_hook_input
 # A crew member's held messages (server mode) ride on the block reason, even on a second stop.
 HOOK_INBOX=""
 if [ -n "${AGENT_WORKBENCH_MEMBER:-}" ] || [ -f "${AGENT_WORKBENCH_STATE_DIR:-$WORKBENCH/.state}/crew/members.json" ]; then
-    HOOK_INBOX="$(python3 "$WORKBENCH/run_cli.py" crew deliver --session "$HOOK_SESSION_ID" --via Stop 2>>"$HOOK_ERROR_LOG")" || HOOK_INBOX=""
+    HOOK_INBOX="$(printf '%s' "$HOOK_PAYLOAD" | python3 "$WORKBENCH/run_cli.py" crew deliver --via Stop 2>>"$HOOK_ERROR_LOG")" || HOOK_INBOX=""
 fi
 export HOOK_INBOX
 

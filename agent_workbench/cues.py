@@ -8,6 +8,7 @@ checks come from the unattended guard module, imported lazily.
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hashlib
 import importlib
@@ -138,6 +139,9 @@ def _open(config: WorkbenchConfig) -> sqlite3.Connection:
     conn.execute("pragma journal_mode=wal")
     conn.execute("pragma busy_timeout=5000")
     conn.executescript(SCHEMA)
+    for suffix in ("", "-wal", "-shm"):
+        with contextlib.suppress(FileNotFoundError):
+            os.chmod(f"{crew_path(config)}{suffix}", 0o600)
     if "run_key" not in {row[1] for row in conn.execute("pragma table_info(runs)")}:
         conn.execute("alter table runs add column run_key text")
     if "gh_repo" not in {row[1] for row in conn.execute("pragma table_info(cues)")}:
@@ -1339,7 +1343,12 @@ def run_loop(config: WorkbenchConfig | None = None, max_passes: int | None = Non
             report = _pass(config)
             if any(report[key] for key in ("errors", "fired", "missed", "started", "reaped")):
                 print(json.dumps(report, sort_keys=True), flush=True)
-            crew = _crewhost().tick(config)
+            try:
+                crew = _crewhost().tick(config)
+            except TimeoutError:
+                raise
+            except (sqlite3.Error, OSError, CueError) as exc:
+                crew = {"delivered": [], "restarted": [], "errors": [f"crew pass: {exc}"]}
             if any(crew[key] for key in ("delivered", "restarted", "errors")):
                 print(json.dumps({"crew": crew}, sort_keys=True), flush=True)
             passes += 1

@@ -180,8 +180,9 @@ def main(argv: list[str] | None = None) -> int:
     crew_wake = crew_sub.add_parser("wake", help="Give a member text now if idle, else hold it in its inbox (server mode only)")
     crew_wake.add_argument("member")
     crew_wake.add_argument("--text", required=True)
-    crew_deliver = crew_sub.add_parser("deliver", help="Print and mark delivered a session's crew inbox (used by the Stop and prompt hooks)")
-    crew_deliver.add_argument("--session", default=None)
+    crew_deliver = crew_sub.add_parser(
+        "deliver", help="Read a hook payload on stdin; print and mark delivered that session's crew inbox (used by the Stop and prompt hooks)"
+    )
     crew_deliver.add_argument("--via", default="hook")
     crew_stop = crew_sub.add_parser("stop", help="Stop a running cue run: SIGTERM, then SIGKILL after the grace period")
     crew_stop.add_argument("run_id")
@@ -576,7 +577,15 @@ def _crew(args: argparse.Namespace, config: WorkbenchConfig) -> int:
         print(dump_json(report))
         return 1 if report["status"] == "refused" else 0
     elif command == "deliver":
-        text = crewhost.deliver(config, args.session, via=args.via)
+        import json
+        import sys
+
+        try:
+            payload = json.loads(sys.stdin.read())
+        except ValueError:
+            payload = {}
+        session_id = payload.get("session_id") if isinstance(payload, dict) else None
+        text = crewhost.deliver(config, session_id if isinstance(session_id, str) else None, via=args.via)
         if text:
             print(text)
     elif command == "stop":

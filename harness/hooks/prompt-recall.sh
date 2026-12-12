@@ -24,7 +24,7 @@ python3 "$WORKBENCH/run_cli.py" reminders-brief 2>>"$HOOK_ERROR_LOG" || true
 
 # A crew member's held messages (server mode); a session that is no member skips the python start.
 if [ -n "${AGENT_WORKBENCH_MEMBER:-}" ] || [ -f "${AGENT_WORKBENCH_STATE_DIR:-$WORKBENCH/.state}/crew/members.json" ]; then
-    python3 "$WORKBENCH/run_cli.py" crew deliver --session "$HOOK_SESSION_ID" --via UserPromptSubmit 2>>"$HOOK_ERROR_LOG" || true
+    printf '%s' "$HOOK_PAYLOAD" | python3 "$WORKBENCH/run_cli.py" crew deliver --via UserPromptSubmit 2>>"$HOOK_ERROR_LOG" || true
 fi
 
 # Extract .prompt from the hook payload; empty on any parse failure.
