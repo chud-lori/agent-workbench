@@ -201,11 +201,7 @@ def granted(config: WorkbenchConfig, identity: dict[str, Any]) -> dict[str, list
 
 
 def _open(config: WorkbenchConfig) -> sqlite3.Connection:
-    config.workbench_home.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(cues.crew_path(config), timeout=5)
-    conn.row_factory = sqlite3.Row
-    conn.execute("pragma journal_mode=wal")
-    conn.execute("pragma busy_timeout=5000")
+    conn = cues._open(config)
     conn.executescript(SCHEMA)
     return conn
 
