@@ -689,7 +689,7 @@ def _dispatch(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: 
                 reason = "guard"
                 if guard[1] not in report["errors"]:
                     report["errors"].append(guard[1])
-        if not reason and item["target"] and _lock_key(item["target"]) in busy:
+        if not reason and item["target"] and busy.intersection(_lock_keys(item["target"])):
             reason = "target_busy"
         if not reason and running >= st["max_concurrent"]:
             reason = "capacity"
@@ -705,7 +705,7 @@ def _dispatch(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: 
         if started:
             running += 1
             if item["target"]:
-                busy.add(_lock_key(item["target"]))
+                busy.update(_lock_keys(item["target"]))
 
 
 def _deps_done(conn: sqlite3.Connection, item: sqlite3.Row) -> bool:
@@ -736,16 +736,19 @@ def _over_budget(conn: sqlite3.Connection, item: sqlite3.Row, st: dict, spent: f
     return cue_spent >= item["cue_budget"]
 
 
-def _lock_key(target: str) -> str:
-    """One key per folder: its device and inode, so a case variant on a case-insensitive disk is the same lock."""
+def _lock_keys(target: str) -> list[str]:
+    """The folder's lock keys: its path, case-folded, and its device and inode; a match on either is the same folder.
+
+    The path still matches after the folder is deleted and made again; the inode matches another spelling of it.
+    """
     if not (os.sep in target or target.startswith("~")):
-        return target
+        return [target]
     path = os.path.realpath(Path(target).expanduser())
     try:
         info = os.stat(path)
     except OSError:
-        return path
-    return f"inode:{info.st_dev}:{info.st_ino}"
+        return [f"path:{path.casefold()}"]
+    return [f"path:{path.casefold()}", f"inode:{info.st_dev}:{info.st_ino}"]
 
 
 def _start(
@@ -785,10 +788,10 @@ def _start(
             "values(?,?,?,?,'running',?,'n/a',?)",
             (item["id"], "command" if command else "headless", session_id, now, timeout, run_key),
         ).lastrowid
-        if item["target"]:
+        for key in _lock_keys(item["target"]) if item["target"] else []:
             conn.execute(
                 "insert into target_locks(target, queue_id, run_id, held_at) values(?,?,?,?)",
-                (_lock_key(item["target"]), item["id"], run_id, now),
+                (key, item["id"], run_id, now),
             )
         conn.execute("update queue set state='running', attempts=attempts+1 where id=?", (item["id"],))
     identity = {
@@ -1337,7 +1340,12 @@ def _pass(config: WorkbenchConfig, now: int | None = None) -> dict[str, Any]:
             raise
         except Exception as exc:  # noqa: BLE001 - reported; a watch fault never stops reaping or dispatch
             report["errors"].append(f"watches: {type(exc).__name__}: {exc}")
-        _wake_agent_cues(conn, config, now, report)
+        try:
+            _wake_agent_cues(conn, config, now, report)
+        except TimeoutError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - reported; an agent cue fault never stops firing or dispatch
+            report["errors"].append(f"agent cues: {type(exc).__name__}: {exc}")
         _fire_due(conn, config, st, now, report)
         _dispatch(conn, config, st, now, report)
         with conn:

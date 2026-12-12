@@ -29,15 +29,33 @@ FILE_MAX_BYTES = 50_000_000
 GITHUB_REMOTE = re.compile(
     r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)(?P<owner>[A-Za-z0-9_.-]+)/(?P<name>[A-Za-z0-9_.-]+?)(?:\.git)?/?"
 )
+# The only commands re-run: git reads. Any other tool would read its config from the folder the run just wrote.
+GIT_READS = ("status", "diff", "log", "rev-parse", "show")
+# Arguments that write a file or run a program the folder's config names.
+GIT_REFUSED_ARGS = ("--output", "--ext-diff", "--textconv")
+# Every git config key a re-run may find in the folder's own config; any other could name a program to run.
+GIT_LOCAL_KEYS = re.compile(
+    r"core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks|autocrlf|eol)"
+    r"|extensions\.objectformat|user\.(name|email)|init\.defaultbranch"
+    r"|remote\.[^\n]+\.(url|fetch|pushurl)|branch\.[^\n]+\.(remote|merge|rebase)"
+)
+# The dispatcher's config for a git re-run: no system or global config, and nothing it could launch.
+GIT_FLAGS = (
+    "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.pager=cat",
+    "-c", "core.sshCommand=false", "-c", "protocol.allow=never", "-c", "status.submoduleSummary=false",
+)
+GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_OPTIONAL_LOCKS": "0",
+           "GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat", "LC_ALL": "C"}
 # What `gh <kind> view` field holds the state a record names.
 GH_FIELDS = {"pr": "state", "issue": "state", "run": "conclusion"}
 FOOTER = (
     "\n\nWhen you finish, end your final reply with a ```json fence holding {\"records\": [...]}, one record per "
     "claim, in the shape harness/agents/cue-run.md defines: claim, status (done, failed or blocked), type, and the "
     "evidence for that type. type file: path and sha256. type cite: cite as path:line. type command: command, a "
-    "read-only check the dispatcher may re-run, and exit_code. type gh: gh as pr:<n>, issue:<n> or run:<id>, and "
-    "state. Paths are relative to this folder, and a file or cite counts only if this run wrote it. The dispatcher "
-    "re-checks every done record; a claim it cannot re-check does not count as done."
+    "git status, diff, log, rev-parse or show the dispatcher may re-run, and exit_code. type gh: gh as pr:<n>, "
+    "issue:<n> or run:<id>, and state. Paths are relative to this folder, and a file or cite counts only if this run "
+    "wrote it, and only beside a command or gh record. The dispatcher re-checks every done record; a claim it cannot "
+    "re-check does not count as done."
 )
 
 
@@ -87,6 +105,10 @@ def check(
             problem = f"could not re-check: {exc}"
         if problem:
             problems.append(f"proof {index}: {problem}")
+    done = [record["type"] for record in records if record["status"] == "done"]
+    # A file or cite shows what the run wrote, which the run controls; only a re-run or gh's state shows the outcome.
+    if done and not problems and not set(done) & {"command", "gh"}:
+        problems.append("file and cite records show only what the run wrote; add a command or gh record")
     failed = any(record["status"] != "done" for record in records)
     return ("proof_warning" if problems else "proof_ok"), problems, failed
 
@@ -159,16 +181,48 @@ def _rerun(record: dict[str, Any], cwd: str, commands: list[list[str]], deadline
     # Exact match only: extra arguments can turn a read-only command into a write.
     if not argv or argv not in commands:
         return f"command {record.get('command')!r} is not declared re-runnable in proof-commands.json"
+    refused = _git_refused(argv, cwd, deadline)
+    if refused:
+        return refused
     expected = record.get("exit_code", 0)
     try:
         proc = subprocess.run(
-            argv, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=_left(deadline, COMMAND_TIMEOUT_S)
+            [argv[0], *GIT_FLAGS, *argv[1:]], cwd=cwd, env=_git_env(), stdin=subprocess.DEVNULL, capture_output=True,
+            timeout=_left(deadline, COMMAND_TIMEOUT_S),
         )
     except subprocess.TimeoutExpired:
         return "command ran past its time"
     except OSError as exc:
         return f"command could not start: {exc}"
     return None if proc.returncode == expected else f"command exited {proc.returncode}, not {expected}"
+
+
+def _git_env() -> dict[str, str]:
+    return {**{key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR") if key in os.environ}, **GIT_ENV}
+
+
+def _git_refused(argv: list[str], cwd: str, deadline: float) -> str | None:
+    """Why a declared argv may not be re-run in this folder: not a git read, a writing flag, or config that runs things."""
+    if argv[0] != "git" or len(argv) < 2 or argv[1] not in GIT_READS:
+        return f"only git {', '.join(GIT_READS)} are re-run; other tools read config from the run's folder"
+    for arg in argv[2:]:
+        if arg.split("=", 1)[0] in GIT_REFUSED_ARGS:
+            return f"git {arg} may write or run a program, so it is not re-run"
+    try:
+        proc = subprocess.run(
+            ["git", *GIT_FLAGS, "config", "--local", "--no-includes", "--name-only", "--list"], cwd=cwd, env=_git_env(),
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=_left(deadline, COMMAND_TIMEOUT_S),
+        )
+    except subprocess.TimeoutExpired:
+        return "git config ran past its time"
+    except OSError as exc:
+        return f"git could not start: {exc}"
+    if proc.returncode not in (0, 1):
+        return f"the folder's git config cannot be read: {proc.stderr.strip()[:200]}"
+    unknown = sorted({key for key in proc.stdout.splitlines() if not GIT_LOCAL_KEYS.fullmatch(key.lower())})
+    if unknown:
+        return f"the folder's git config sets {', '.join(unknown[:5])}, which a re-run would obey; not re-run"
+    return None
 
 
 def _gh(record: dict[str, Any], cwd: str, gh_repo: str | None, deadline: float) -> str | None:
@@ -202,8 +256,8 @@ def pinned_repo(folder: str) -> str | None:
     """owner/name of the folder's GitHub origin, read when an item is queued; None when there is none."""
     try:
         proc = subprocess.run(
-            ["git", "-C", folder, "remote", "get-url", "origin"], capture_output=True, text=True, timeout=5,
-            stdin=subprocess.DEVNULL,
+            ["git", *GIT_FLAGS, "-C", folder, "remote", "get-url", "origin"], capture_output=True, text=True, timeout=5,
+            stdin=subprocess.DEVNULL, env=_git_env(),
         )
     except (OSError, subprocess.SubprocessError):
         return None

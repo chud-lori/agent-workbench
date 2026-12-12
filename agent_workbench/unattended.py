@@ -286,6 +286,9 @@ def launch_env(
     if config_dir and Path(config_dir).expanduser().resolve() != config.claude_home.expanduser().resolve():
         raise ValueError(f"CLAUDE_CONFIG_DIR {config_dir} is not the checked Claude home {config.claude_home}")
     env = {key: value for key, value in base.items() if key not in HOOK_KILL_ENV}
+    # claude falls back to ~/.claude; any other checked home is named, so a base without the variable still uses it.
+    if not config_dir and config.claude_home.expanduser().resolve() != (Path.home() / ".claude").resolve():
+        env["CLAUDE_CONFIG_DIR"] = str(config.claude_home)
     for key in ("AGENT_WORKBENCH_CUE_ID", "AGENT_WORKBENCH_CHAIN_ID", "AGENT_WORKBENCH_PROFILE",
                 "AGENT_WORKBENCH_PROFILE_VERSION", APPROVED_ENV, ENGINE_ENV):
         env.pop(key, None)
