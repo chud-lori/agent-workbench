@@ -25,6 +25,7 @@ HOOKS_DIR = CLONE_ROOT / "harness" / "hooks"
 UNATTENDED_ENV = "AGENT_WORKBENCH_UNATTENDED"
 APPROVED_ENV = "AGENT_WORKBENCH_APPROVED_SHA256"
 CLAUDE_BIN_ENV = "AGENT_WORKBENCH_CLAUDE_BIN"
+ENGINE_ENV = "AGENT_WORKBENCH_ENGINE"
 # Either one turns every settings hook off for the run it reaches.
 HOOK_KILL_ENV = ("CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_SAFE_MODE")
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
@@ -39,6 +40,11 @@ PROFILE_OPTIONAL = {
     "output_format": str, "mcp_config": list, "permission_mode": str, "bare": bool,
 }
 READ_ONLY_TOOLS = {"Read", "Grep", "Glob"}
+# Any argv element starting with one of these is refused; the two fixed flags are checked by exact position.
+REFUSED_PREFIXES = (
+    "--bare", "--dangerously-skip-permissions", "--allow-dangerously-", "--safe-mode", "--setting-sources=",
+    "--plugin-", "--permission-mode=", "--restricted",
+)
 WRITE_TOOLS = ("Bash", "Edit", "Write", "MultiEdit", "NotebookEdit", "WebSearch", "mcp__*")
 WEBFETCH_RULE = re.compile(r"WebFetch\(domain:(?!\*\))[A-Za-z0-9*.-]+\)")
 DOMAIN = re.compile(r"(\*\.)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+")
@@ -58,12 +64,13 @@ COUNTERS_SCHEMA = (
 )
 # The asks feature widens this; a guarded action defaults to not running it.
 DEFAULT_ACTIONS = ("skip", "wait")
-ASK_STATUSES = ("open", "approved", "rejected", "void")
+ASK_STATUSES = ("open", "approved", "rejected", "void", "used")
 MAX_RUN_DENIALS = 3
 CLAIM_LIVE_SECONDS = 30 * 60
 READ_RATE_N = 100
 READ_RATE_WINDOW_S = 60
 DB_TIMEOUT_S = 1
+ACTION_MAX_CHARS = 4000
 PROBE_FILE = "hook-probe.json"
 REVIEWED_FILE = "reviewed-project-config.json"
 # Settings keys whose value runs a command, or widens what a run may do without a prompt.
@@ -87,10 +94,21 @@ def _now() -> str:
 
 def _ledger(config: WorkbenchConfig) -> sqlite3.Connection:
     config.workbench_home.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(config.workbench_home / "ledger.sqlite", timeout=DB_TIMEOUT_S)
+    path = config.workbench_home / "ledger.sqlite"
+    conn = sqlite3.connect(path, timeout=DB_TIMEOUT_S)
     conn.execute(ASKS_SCHEMA)
     conn.execute(COUNTERS_SCHEMA)
+    private(path)
     return conn
+
+
+def private(path: Path) -> None:
+    """Owner-only access to a ledger and its WAL files: asks hold the commands a run tried."""
+    for item in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
+        try:
+            os.chmod(item, 0o600)
+        except FileNotFoundError:
+            continue
 
 
 # --- Profiles -----------------------------------------------------------------
@@ -143,6 +161,9 @@ def validate_profile(profile: Any) -> None:
     for key in ("allowed_tools", "disallowed_tools", "allowed_domains", "mcp_config"):
         if not all(isinstance(item, str) and item.strip() for item in profile.get(key, [])):
             raise ValueError(f"{key} holds non-empty strings only")
+        # These land in argv after the fixed flags, where an option would override them.
+        if any(item.lstrip().startswith("-") for item in profile.get(key, [])):
+            raise ValueError(f"{key} may not hold a command-line option")
     for domain in profile.get("allowed_domains", []):
         if not DOMAIN.fullmatch(domain):
             raise ValueError(f"allowed_domains: {domain!r} is not a host name")
@@ -154,10 +175,8 @@ def validate_profile(profile: Any) -> None:
 
 
 def profile_version(profile: dict[str, Any]) -> str:
-    """The declared version, else a hash of the profile, so any edit changes what an approval is bound to."""
-    if "version" in profile:
-        return str(profile["version"])
-    return approval_hash(profile)[:12]
+    """The declared version plus a hash of the profile's content, so any edit changes what an approval is bound to."""
+    return f"{profile.get('version', '')}:{approval_hash(profile)[:12]}"
 
 
 # --- Launch contract ------------------------------------------------------------
@@ -216,14 +235,25 @@ def launch_argv(
         disallowed += [tool for tool in WRITE_TOOLS if tool not in disallowed]
     if disallowed:
         argv += ["--disallowedTools", *disallowed]
+    for rule in extra_allowed:
+        if "*" in rule or rule.lstrip().startswith("-"):
+            raise ValueError(f"a one-shot allow rule must name one exact call, not {rule!r}")
     # Last, because the flag takes every argument up to the next option.
     argv += ["--allowedTools", *profile["allowed_tools"], *extra_allowed]
-    for refused in ("--bare", "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--safe-mode"):
-        if refused in argv[3:]:
-            raise ValueError(f"refusing to launch with {refused}")
-    if "bypassPermissions" in argv:
-        raise ValueError("refusing to launch with bypassPermissions")
+    _check_argv(argv)
     return argv
+
+
+def _check_argv(argv: list[str]) -> None:
+    """Refuse an argv carrying any option that turns hooks or permissions off, wherever it sits."""
+    for i, arg in enumerate(argv):
+        if i == 2:
+            continue  # the prompt, already checked not to start with '-'
+        if arg.startswith(REFUSED_PREFIXES) or arg == "bypassPermissions":
+            raise ValueError(f"refusing to launch with {arg.split('=', 1)[0]}")
+    for flag, value in (("--permission-mode", "dontAsk"), ("--setting-sources", "user")):
+        if argv.count(flag) != 1 or argv[argv.index(flag) + 1] != value:
+            raise ValueError(f"{flag} must appear once, as {value}")
 
 
 def _fetches(profile: dict[str, Any]) -> bool:
@@ -239,6 +269,8 @@ def run_settings(profile: dict[str, Any]) -> dict[str, Any]:
             "autoAllowBashIfSandboxed": False,
             "allowUnsandboxedCommands": False,
             "network": {"allowedDomains": list(profile.get("allowed_domains", []))},
+            # A run's shell may not rewrite its own guard or the ledger that holds its asks.
+            "filesystem": {"denyWrite": [str(CLONE_ROOT), str(default_config().workbench_home)]},
         },
     }
 
@@ -251,12 +283,23 @@ def launch_env(
     chain_id: str | None,
     profile: dict | None = None,
     approved_sha256: str | None = None,
+    engine: str | None = None,
+    config: WorkbenchConfig | None = None,
 ) -> dict:
-    """The environment for a headless run: unattended mode on, provenance for the registry and guard events."""
+    """The environment for a headless run: unattended mode on, provenance for the registry and guard events.
+
+    engine is `claude --version` at launch, read here when not given; an approval is bound to it.
+    """
+    config = config or default_config()
+    config_dir = base.get("CLAUDE_CONFIG_DIR")
+    # guard_ready checked the hooks in config.claude_home; a run under another config dir may have none.
+    if config_dir and Path(config_dir).expanduser().resolve() != config.claude_home.expanduser().resolve():
+        raise ValueError(f"CLAUDE_CONFIG_DIR {config_dir} is not the checked Claude home {config.claude_home}")
     env = {key: value for key, value in base.items() if key not in HOOK_KILL_ENV}
     for key in ("AGENT_WORKBENCH_CUE_ID", "AGENT_WORKBENCH_CHAIN_ID", "AGENT_WORKBENCH_PROFILE",
-                "AGENT_WORKBENCH_PROFILE_VERSION", APPROVED_ENV):
+                "AGENT_WORKBENCH_PROFILE_VERSION", APPROVED_ENV, ENGINE_ENV):
         env.pop(key, None)
+    env[ENGINE_ENV] = engine if engine is not None else engine_version(base.get(CLAUDE_BIN_ENV))
     env.update({
         UNATTENDED_ENV: "1",
         "AGENT_WORKBENCH_RUN_ID": str(run_id),
@@ -277,6 +320,14 @@ def launch_env(
 
 def claude_bin(claude: str | None = None) -> str:
     return claude or os.environ.get(CLAUDE_BIN_ENV) or "claude"
+
+
+def resolved_bin(claude: str | None = None) -> str:
+    """The real path of the binary claude_bin names, so a probe and a launch can be compared."""
+    import shutil
+
+    name = claude_bin(claude)
+    return os.path.realpath(shutil.which(name) or name)
 
 
 def engine_version(claude: str | None = None) -> str:
@@ -316,6 +367,9 @@ def preflight(target_dir: Path, config: WorkbenchConfig | None = None) -> tuple[
     target = Path(target_dir).expanduser()
     if not target.is_dir():
         return False, f"{target} is not a directory"
+    for guarded in guarded_roots(config):
+        if _within(guarded, target.resolve()) or _within(target.resolve(), guarded):
+            return False, f"{target} overlaps {guarded}, which an unattended run may not write"
     ok, reason = _settings_valid(config.claude_home / "settings.json", user=True)
     if not ok:
         return False, reason
@@ -331,6 +385,16 @@ def preflight(target_dir: Path, config: WorkbenchConfig | None = None) -> tuple[
             if risky and reviewed.get(str(path.resolve())) != _file_sha(path):
                 return False, f"{path} sets {', '.join(risky)}, not reviewed (unattended-preflight --approve)"
     return True, "ok"
+
+
+def guarded_roots(config: WorkbenchConfig | None = None) -> list[Path]:
+    """The workbench clone and its state dir: an unattended run must not rewrite its own guard or ledger."""
+    config = config or default_config()
+    return [CLONE_ROOT.resolve(), config.workbench_home.expanduser().resolve()]
+
+
+def _within(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
 
 
 def approve_project_config(target_dir: Path, config: WorkbenchConfig | None = None) -> list[str]:
@@ -417,8 +481,12 @@ def _risky_parts(path: Path) -> list[str]:
     return [key for key in PROJECT_RISK_KEYS if data.get(key) not in (None, {}, [], "", False)]
 
 
-def guard_ready(config: WorkbenchConfig | None = None) -> tuple[bool, str]:
-    """True only when the guard hooks are installed and a probe saw them load under `claude -p` on this CLI version."""
+def guard_ready(config: WorkbenchConfig | None = None, *, claude: str | None = None) -> tuple[bool, str]:
+    """True only when the guard hooks are installed and a probe saw them load under `claude -p` on this binary.
+
+    claude is the binary the run will launch, else $AGENT_WORKBENCH_CLAUDE_BIN, else `claude` on PATH; the probe
+    must have run that same binary at its current version.
+    """
     config = config or default_config()
     settings = config.claude_home / "settings.json"
     ok, reason = _settings_valid(settings, user=True)
@@ -438,7 +506,10 @@ def guard_ready(config: WorkbenchConfig | None = None) -> tuple[bool, str]:
     probe = read_probe(config)
     if not probe:
         return False, "hooks have not been probed under claude -p (run_cli.py doctor --probe-hooks)"
-    version = engine_version()
+    binary = resolved_bin(claude)
+    if probe.get("claude") != binary:
+        return False, f"hook probe ran {probe.get('claude')!r}, the run would launch {binary!r}; probe that binary"
+    version = engine_version(claude)
     if probe.get("claude_version") != version:
         return False, f"hook probe ran on claude {probe.get('claude_version')!r}, installed is {version!r}; probe again"
     if not probe.get("loads_under_p"):
@@ -506,6 +577,7 @@ def probe_hooks(config: WorkbenchConfig | None = None, claude: str | None = None
         events = _lines(project / "events.txt")
         words = _lines(marks)
     result = {
+        "claude": resolved_bin(claude),
         "claude_version": version,
         "checked_at": _now(),
         "loads_under_p": "SessionStart" in events,
@@ -602,6 +674,10 @@ def file_ask(
     from .redaction import redact
 
     dedupe = "\0".join((run_id or session_id or "", rule or "", cmd_sha256 or approval_hash))
+    # Only a Bash command is kept whole, since a resume must name it; other tool inputs can carry file contents.
+    action_json = json.dumps(action, sort_keys=True) if action is not None and action.get("tool") == "Bash" else None
+    if action_json is not None and len(action_json) > ACTION_MAX_CHARS:
+        raise ValueError(f"the action is over {ACTION_MAX_CHARS} characters, too long to file as an ask")
     conn = _ledger(config or default_config())
     try:
         with conn:
@@ -610,7 +686,7 @@ def file_ask(
                 "question, why_human, default_action, approval_hash, action_json, status, dedupe) "
                 "values(?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?) on conflict(dedupe) do nothing",
                 (_now(), source, run_id, session_id, cue_id, chain_id, rule, cmd_sha256, redact(question), why_human,
-                 default_action, approval_hash, json.dumps(action, sort_keys=True) if action is not None else None, dedupe),
+                 default_action, approval_hash, action_json, dedupe),
             )
             return conn.execute("select id from asks_pending where dedupe=?", (dedupe,)).fetchall()[0][0]
     finally:
@@ -679,25 +755,44 @@ def approved_resume(
     run_id: str,
     cue_id: int | None,
     chain_id: str | None,
-    claude: str = "claude",
+    target_dir: Path,
+    claude: str | None = None,
     config: WorkbenchConfig | None = None,
 ) -> dict[str, Any]:
-    """argv and env to resume a run with one approved Bash command, or the ask to wait on when the approval is void."""
-    ok, current = verify_approval(ask_id, action, config)
-    if not ok:
-        return {"ok": False, "ask_id": current}
+    """argv and env to resume a run with one approved Bash command, or why it cannot resume.
+
+    The approval is spent here: the ask moves from approved to used, so it resumes one run once.
+    """
+    config = config or default_config()
     command = action.get("command")
     if action.get("tool") != "Bash" or not isinstance(command, str) or not command:
         raise ValueError("only a Bash command can be resumed with a one-shot approval")
-    prompt = f"Yes, run {command} — approved as ask {ask_id}. Run it once, exactly as written, then carry on."
-    return {
-        "ok": True,
-        "ask_id": ask_id,
-        "argv": launch_argv(profile, prompt, model=model, session_id=session_id, claude=claude, resume=True,
-                            extra_allowed=(f"Bash({command})",)),
-        "env": launch_env(base_env, run_id=run_id, cue_id=cue_id, chain_id=chain_id, profile=profile,
-                          approved_sha256=hashlib.sha256(command.encode()).hexdigest()),
-    }
+    if "*" in command:
+        raise ValueError("a command holding '*' would be a wildcard allow rule; it cannot be approved one-shot")
+    for check in (lambda: guard_ready(config, claude=claude), lambda: preflight(target_dir, config)):
+        ready, reason = check()
+        if not ready:
+            return {"ok": False, "ask_id": ask_id, "reason": reason}
+    ok, current = verify_approval(ask_id, action, config)
+    if not ok:
+        return {"ok": False, "ask_id": current, "reason": "not approved for this action"}
+    argv = launch_argv(profile, f"Yes, run {command} — approved as ask {ask_id}. Run it once, exactly as written, then carry on.",
+                       model=model, session_id=session_id, claude=claude_bin(claude), resume=True,
+                       extra_allowed=(f"Bash({command})",))
+    env = launch_env(base_env, run_id=run_id, cue_id=cue_id, chain_id=chain_id, profile=profile,
+                     approved_sha256=hashlib.sha256(command.encode()).hexdigest(), engine=engine_version(claude),
+                     config=config)
+    conn = _ledger(config)
+    try:
+        with conn:
+            spent = conn.execute(
+                "update asks_pending set status='used', answered_at=? where id=? and status='approved'", (_now(), ask_id)
+            ).rowcount
+    finally:
+        conn.close()
+    if not spent:
+        return {"ok": False, "ask_id": ask_id, "reason": "approval already used"}
+    return {"ok": True, "ask_id": ask_id, "argv": argv, "env": env}
 
 
 # --- Guard decisions (called from the hooks) ------------------------------------------
@@ -711,6 +806,7 @@ def guarded_action(payload: dict[str, Any]) -> dict[str, Any]:
            else {"input": payload.get("tool_input")}),
         "profile": os.environ.get("AGENT_WORKBENCH_PROFILE", ""),
         "profile_version": os.environ.get("AGENT_WORKBENCH_PROFILE_VERSION", ""),
+        "engine": os.environ.get(ENGINE_ENV, ""),
     }
 
 
@@ -723,13 +819,17 @@ def unattended_deny(
     """
     config = config or default_config()
     action = guarded_action(payload)
-    tool_input = payload.get("tool_input") or {}
-    subject = tool_input.get("command") if isinstance(tool_input.get("command"), str) else json.dumps(tool_input, sort_keys=True)
+    tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+    full = tool_input.get("command") if isinstance(tool_input.get("command"), str) else json.dumps(tool_input, sort_keys=True)
+    # The question names a command or a path, never the content a Write or Edit carries.
+    subject = full if payload.get("tool_name") == "Bash" else next(
+        (str(tool_input[key]) for key in ("file_path", "notebook_path", "path", "url") if tool_input.get(key)), ""
+    )
     run_id = os.environ.get("AGENT_WORKBENCH_RUN_ID") or None
     try:
         ask_id = file_ask(
-            f"{payload.get('tool_name')}: {subject}", why, "skip", approval_hash(action), action=action, rule=rule,
-            cmd_sha256=hashlib.sha256(subject.encode()).hexdigest(), run_id=run_id,
+            f"{payload.get('tool_name')}: {subject}".rstrip(": "), why, "skip", approval_hash(action), action=action,
+            rule=rule, cmd_sha256=hashlib.sha256(full.encode()).hexdigest(), run_id=run_id,
             session_id=payload.get("session_id") if isinstance(payload.get("session_id"), str) else None,
             cue_id=os.environ.get("AGENT_WORKBENCH_CUE_ID"), chain_id=os.environ.get("AGENT_WORKBENCH_CHAIN_ID"),
             config=config,
@@ -754,13 +854,6 @@ def unattended_deny(
         output["continue"] = False
         output["stopReason"] = f"Run ended after {denials} refused calls; the asks wait for a human."
     return output
-
-
-def fail_closed_output(event: str, error: BaseException) -> dict[str, Any]:
-    reason = f"agent-workbench guard failed in an unattended run ({type(error).__name__}), so the call is refused."
-    if event == "PermissionRequest":
-        return {"hookSpecificOutput": {"hookEventName": event, "decision": {"behavior": "deny", "message": reason}}}
-    return {"hookSpecificOutput": {"hookEventName": event, "permissionDecision": "deny", "permissionDecisionReason": reason}}
 
 
 def run_denials(run_id: str | None, config: WorkbenchConfig | None = None) -> int:
@@ -799,8 +892,11 @@ def bump(scope: str, key: str, window_s: float | None = None, config: WorkbenchC
     """Count one more use of key in scope and return the count; a window restarts the count once it has passed."""
     now = time.time()
     conn = _ledger(config or default_config())
+    conn.isolation_level = None
     try:
-        with conn:
+        # The write lock is taken before the read, so two hooks counting at once cannot both read the same count.
+        conn.execute("begin immediate")
+        try:
             row = conn.execute(
                 "select window_start, count from guard_counters where scope=? and key=?", (scope, key)
             ).fetchall()
@@ -813,7 +909,11 @@ def bump(scope: str, key: str, window_s: float | None = None, config: WorkbenchC
                     "insert or replace into guard_counters(scope, key, window_start, count) values(?,?,?,1)",
                     (scope, key, now),
                 )
-            return count
+            conn.execute("commit")
+        except BaseException:
+            conn.execute("rollback")
+            raise
+        return count
     finally:
         conn.close()
 
@@ -845,81 +945,203 @@ def crew_conflict(
 
 
 _SEGMENT = r"[^;&|\n]*"
+# A raw-text backstop to the parsed checks below; it also catches these inside quoted strings.
 DESTRUCTIVE_PATTERNS = (
     ("destructive:git-force-push", re.compile(
         rf"\bgit\b{_SEGMENT}\bpush\b{_SEGMENT}(\s(--force|--force-with-lease|--force-if-includes)\b|\s-[a-zA-Z]*f\b|\s\+[^\s;&|]+)")),
     ("destructive:git-reset-hard", re.compile(rf"\bgit\b{_SEGMENT}\breset\b{_SEGMENT}\s--hard\b")),
     ("destructive:no-verify", re.compile(rf"\bgit\b{_SEGMENT}\s--no-verify\b")),
-    ("destructive:drop-table", re.compile(r"\bdrop\s+table\b", re.IGNORECASE)),
     ("destructive:kubectl-delete", re.compile(rf"\bkubectl\b{_SEGMENT}\sdelete\b")),
     ("destructive:terraform-destroy", re.compile(rf"\bterraform\b{_SEGMENT}\sdestroy\b")),
 )
+DROP_TABLE = re.compile(r"\bdrop\s+table\b", re.IGNORECASE)
+SHELL_KEYWORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "case", "esac", "!", "{", "}", "time"}
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+# Commands that run another command, with the options of theirs that take a value.
+WRAPPERS = {
+    "sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T", "--user", "--group", "--chdir", "--prompt"},
+    "doas": {"-u", "-C"},
+    "env": {"-u", "-C", "-S", "--unset", "--chdir", "--split-string"},
+    "command": set(),
+    "exec": {"-a"},
+    "nice": {"-n", "--adjustment"},
+    "timeout": {"-s", "-k", "--signal", "--kill-after"},
+    "nohup": set(),
+    "stdbuf": {"-i", "-o", "-e"},
+    "xargs": {"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "--max-args", "--max-procs", "--delimiter", "--arg-file"},
+}
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 
 
 def destructive_rule(command: str, cwd: str, home: str | None = None) -> str | None:
     """The built-in destructive rule a command trips in an unattended run, or None."""
+    home = home or os.path.expanduser("~")
     for rule, pattern in DESTRUCTIVE_PATTERNS:
         if pattern.search(command):
             return rule
-    if _rm_outside(command, cwd, home or os.path.expanduser("~")):
-        return "destructive:rm-outside-cwd"
+    # SQL comments can split the keywords: DROP/**/TABLE.
+    if DROP_TABLE.search(re.sub(r"/\*.*?\*/", " ", command, flags=re.S)) or DROP_TABLE.search(
+        re.sub(r"--[^\n]*", " ", re.sub(r"/\*.*?\*/", " ", command, flags=re.S))
+    ):
+        return "destructive:drop-table"
+    base = os.path.realpath(cwd or os.getcwd())
+    for words in _commands(command):
+        rule = _destructive_words(words, base, home)
+        if rule:
+            return rule
     return None
 
 
-def _words(command: str) -> list[list[str]]:
-    """Each simple command's words, with the body of `sh -c '...'` and similar parsed as its own command."""
-    found = []
-    for segment in re.split(r"&&|\|\||[;|&\n]|\$\(|`", command):
-        try:
-            words = shlex.split(segment)
-        except ValueError:
-            words = segment.split()
-        found.append(words)
-        for word in words:
-            if " " in word and word.strip() != segment.strip():
-                found.extend(_words(word))
+def _commands(command: str, depth: int = 0) -> list[list[str]]:
+    """Each simple command's words with wrappers, keywords and assignments removed; `sh -c`, eval and find -exec nest."""
+    text = command.replace("$(", " ( ").replace("`", " ; ")
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        tokens = text.split()
+    found: list[list[str]] = []
+    current: list[str] = []
+    for token in tokens + [";"]:
+        if token and all(char in "();<>|&" for char in token):
+            if current:
+                found.extend(_unwrap(current, depth))
+            current = []
+        else:
+            current.append(token)
     return found
 
 
-def _rm_outside(command: str, cwd: str, home: str) -> bool:
-    base = os.path.realpath(cwd or os.getcwd())
-    for words in _words(command):
-        while words and (words[0] in ("sudo", "command", "exec", "nohup", "env", "xargs") or "=" in words[0]):
+def _unwrap(words: list[str], depth: int) -> list[list[str]]:
+    while words:
+        if words[0] in SHELL_KEYWORDS or ASSIGNMENT.fullmatch(words[0]):
             words = words[1:]
-        if not words or os.path.basename(words[0]) != "rm":
             continue
-        flags = "".join(word[1:] for word in words[1:] if word.startswith("-") and not word.startswith("--"))
-        long = {word for word in words[1:] if word.startswith("--")}
-        recursive = "r" in flags or "R" in flags or "--recursive" in long
-        force = "f" in flags or "--force" in long
-        if not (recursive and force):
-            continue
-        for target in (word for word in words[1:] if not word.startswith("-")):
-            if "$" in target or "`" in target:
-                return True
-            expanded = os.path.expanduser(target.replace("~", home, 1) if target.startswith("~") else target)
-            path = os.path.normpath(os.path.join(base, expanded))
-            if path == base or not path.startswith(base + os.sep):
-                return True
+        name = os.path.basename(words[0])
+        if name not in WRAPPERS:
+            break
+        valued = WRAPPERS[name]
+        words = words[1:]
+        while words and words[0].startswith("-") and words[0] != "-":
+            option = words.pop(0)
+            if option == "--":
+                break
+            if option in valued and words:
+                words.pop(0)
+        if name == "timeout" and words:
+            words = words[1:]  # the duration
+    if not words:
+        return []
+    found = [[os.path.basename(words[0]), *words[1:]]]
+    if depth > 4:
+        return found
+    name, args = found[0][0], found[0][1:]
+    if name in SHELLS:
+        for i, arg in enumerate(args):
+            if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", arg) and i + 1 < len(args):
+                found.extend(_commands(args[i + 1], depth + 1))
+                break
+    elif name == "eval":
+        found.extend(_commands(" ".join(args), depth + 1))
+    elif name == "find":
+        for i, arg in enumerate(args):
+            if arg in ("-exec", "-execdir", "-ok", "-okdir"):
+                inner = [word for word in args[i + 1:] if word not in (";", "+")]
+                found.extend(_unwrap(inner, depth + 1))
+    return found
+
+
+def _norm(arg: str, base: str, home: str) -> str:
+    """An argument as an absolute path: ~ and $HOME expanded, dots and repeated slashes folded."""
+    if arg == "~" or arg.startswith("~/"):
+        arg = home + arg[1:]
+    elif arg.startswith("~"):
+        arg = os.path.expanduser(arg)
+    for var in ("${HOME}", "$HOME"):
+        if arg.startswith(var):
+            arg = home + arg[len(var):]
+    path = os.path.normpath(os.path.join(base, arg))
+    return "/" + path.lstrip("/") if path.startswith("/") else path
+
+
+def _long(arg: str, option: str, shortest: int) -> bool:
+    """arg is option or an abbreviation of it at least shortest characters long, as GNU and git accept."""
+    name = arg.split("=", 1)[0]
+    return name.startswith("--") and len(name) >= shortest and option.startswith(name)
+
+
+def _short(arg: str, letter: str) -> bool:
+    return bool(re.fullmatch(rf"-[a-zA-Z]*{letter}[a-zA-Z]*", arg))
+
+
+def _destructive_words(words: list[str], base: str, home: str) -> str | None:
+    name, args = words[0], words[1:]
+    if name == "rm" and _rm_outside(args, base, home):
+        return "destructive:rm-outside-cwd"
+    if name == "git":
+        while args and args[0].startswith("-"):
+            option = args.pop(0)
+            if option in ("-C", "-c", "--git-dir", "--work-tree", "--namespace") and args:
+                args.pop(0)
+        if not args:
+            return None
+        sub, rest = args[0], args[1:]
+        if any(_long(arg, "--no-verify", 6) for arg in rest) or (sub == "commit" and any(_short(a, "n") for a in rest)):
+            return "destructive:no-verify"
+        if sub == "push" and any(
+            _long(arg, "--force", 4) or _long(arg, "--force-with-lease", 4) or _long(arg, "--force-if-includes", 4)
+            or _short(arg, "f") or (arg.startswith("+") and len(arg) > 1)
+            for arg in rest
+        ):
+            return "destructive:git-force-push"
+        if sub == "reset" and any(_long(arg, "--hard", 4) for arg in rest):
+            return "destructive:git-reset-hard"
+    if name == "kubectl" and "delete" in args:
+        return "destructive:kubectl-delete"
+    if name == "terraform" and (
+        "destroy" in args or ("apply" in args and any(arg.split("=", 1)[0] in ("-destroy", "--destroy") for arg in args))
+    ):
+        return "destructive:terraform-destroy"
+    return None
+
+
+def _rm_outside(args: list[str], base: str, home: str) -> bool:
+    options, targets, ended = [], [], False
+    for arg in args:
+        if ended or not arg.startswith("-") or arg == "-":
+            targets.append(arg)
+        elif arg == "--":
+            ended = True
+        else:
+            options.append(arg)
+    recursive = any(_short(o, "[rR]") or _long(o, "--recursive", 5) for o in options)
+    force = any(_short(o, "f") or _long(o, "--force", 4) for o in options)
+    if not (recursive and force):
+        return False
+    for target in targets:
+        if "`" in target or "{}" in target or "$" in target.replace("${HOME}", "").replace("$HOME", ""):
+            return True
+        path = _norm(target, base, home)
+        if path == base or not path.startswith(base.rstrip("/") + "/"):
+            return True
     return False
 
 
 def broad_scan(command: str, home: str | None = None) -> bool:
     """find rooted at / or home, or a recursive grep rooted there."""
     home = os.path.normpath(home or os.path.expanduser("~"))
-    roots = {"/", "~", "~/", "$HOME", "${HOME}", "$HOME/", "${HOME}/"}
-    roots |= {path + suffix for path in (home, os.path.realpath(home)) for suffix in ("", "/")}
-    for words in _words(command):
-        if not words:
-            continue
-        name = os.path.basename(words[0])
-        args = words[1:]
-        if name == "find" and any(arg in roots for arg in args if not arg.startswith("-")):
+    roots = {"/", home, os.path.realpath(home)}
+    base = os.getcwd()
+    for words in _commands(command):
+        name, args = words[0], words[1:]
+        paths = [_norm(arg, base, home) for arg in args if not arg.startswith("-") and arg not in ("(", "!")]
+        if name == "find" and any(path in roots for path in paths):
             return True
         recursive = name == "rg" or (name in ("grep", "egrep", "fgrep") and any(
-            arg == "--recursive" or re.fullmatch(r"-[a-zA-Z]*[rR][a-zA-Z]*", arg) for arg in args
+            _long(arg, "--recursive", 5) or _short(arg, "[rR]") for arg in args
         ))
-        if recursive and any(arg in roots for arg in args if not arg.startswith("-")):
+        if recursive and any(path in roots for path in paths):
             return True
     return False
 

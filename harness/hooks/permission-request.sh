@@ -25,8 +25,12 @@ except OSError:
     pass  # nowhere left to report to, and the decision below must still print
 
 
+class GuardTimeout(BaseException):
+    """Not an OSError, unlike TimeoutError, so no handler for a missing file can swallow it."""
+
+
 def timed_out(signum, frame):
-    raise TimeoutError("guard ran past its budget")
+    raise GuardTimeout("guard ran past its budget")
 
 
 signal.signal(signal.SIGALRM, timed_out)
@@ -43,7 +47,7 @@ try:
     output = unattended.unattended_deny(
         EVENT, rule, f"Claude Code asked permission for {tool}, and nobody can answer it in an unattended run.", payload
     )
-except Exception as exc:
+except (Exception, GuardTimeout) as exc:
     print(f"permission-request: failed closed: {exc!r}", file=sys.stderr)
     output = {"hookSpecificOutput": {"hookEventName": EVENT, "decision": {"behavior": "deny", "message": (
         f"agent-workbench guard failed in an unattended run ({type(exc).__name__}), so the call is refused."

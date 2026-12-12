@@ -410,6 +410,9 @@ def _open_sessions(config: WorkbenchConfig) -> sqlite3.Connection:
                 raise
         conn.execute("pragma busy_timeout=5000")
     conn.execute(SESSIONS_SCHEMA)
+    from .unattended import private
+
+    private(ledger_path(config))
     conn.execute(EVENTS_SCHEMA)
     conn.execute(USAGE_SCHEMA)
     conn.execute(USAGE_LATEST_SCHEMA)
