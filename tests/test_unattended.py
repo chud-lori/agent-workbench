@@ -755,6 +755,7 @@ class ReviewFixTest(UnattendedCase):
             ), str(self.state), str(HOOKS / "lib")],
             stdout=subprocess.PIPE, text=True,
         )
+        self.addCleanup(holder.stdout.close)
         self.addCleanup(holder.wait)
         self.addCleanup(holder.kill)
         self.assertEqual(holder.stdout.readline().strip(), "locked")
