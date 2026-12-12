@@ -182,6 +182,21 @@ def open_claims(paths: list[str], exclude_session: str | None = None, config: Wo
     return [dict(zip(("session_id", "path", "claimed_at"), row)) for row in rows]
 
 
+def purge_claims(config: WorkbenchConfig | None = None, now: float | None = None) -> int:
+    """Drop claims older than the TTL, which otherwise go only when another edit is claimed; returns how many."""
+    config = config or default_config()
+    if not ledger_path(config).exists():
+        return 0
+    cutoff = _stamp((time.time() if now is None else now) - CLAIM_TTL_SECONDS)
+    conn = sqlite3.connect(ledger_path(config), timeout=5)
+    try:
+        with conn:
+            conn.execute(CLAIMS_SCHEMA)
+            return conn.execute("delete from claims where claimed_at < ?", (cutoff,)).rowcount
+    finally:
+        conn.close()
+
+
 def record_health_run(run_at: int, checks: list[dict[str, Any]], config: WorkbenchConfig | None = None) -> None:
     """Keep each check's count and sample so a later reader can draw the trend."""
     config = config or default_config()

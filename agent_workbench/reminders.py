@@ -16,6 +16,7 @@ from .config import WorkbenchConfig, default_config
 # Every prompt shows every due reminder, so the block needs a ceiling.
 REMINDER_LIMIT = 10
 NOTIFY_TITLE = "agent-workbench reminder"
+NO_NOTIFIER = "no notifier: needs macOS osascript or notify-send"
 
 
 def due_reminders(
@@ -79,12 +80,9 @@ def notify_due(
 ) -> dict[str, Any]:
     """Show one desktop notification per reminder not yet notified, and mark each one sent."""
     config = config or default_config()
-    if platform == "darwin":
-        notifier = _osascript_args
-    elif which("notify-send"):
-        notifier = _notify_send_args
-    else:
-        return {"notified": [], "failed": [], "error": "no notifier: needs macOS osascript or notify-send"}
+    notifier = _notifier(platform, which)
+    if notifier is None:
+        return {"notified": [], "failed": [], "error": NO_NOTIFIER}
     sent: list[int] = []
     failed: list[dict[str, Any]] = []
     for reminder in due_reminders(config, now, unnotified=True)["reminders"]:
@@ -109,20 +107,49 @@ def notify_due(
     return {"notified": sent, "failed": failed}
 
 
-def _osascript_args(body: str) -> list[str]:
+def desktop_notify(
+    body: str,
+    title: str = NOTIFY_TITLE,
+    *,
+    platform: str = sys.platform,
+    which: Callable[[str], str | None] = shutil.which,
+    run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> str | None:
+    """Show one desktop notification; the error text when it could not be shown, else None."""
+    notifier = _notifier(platform, which)
+    if notifier is None:
+        return NO_NOTIFIER
+    try:
+        proc = run(notifier(body, title), capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return str(exc)
+    if proc.returncode != 0:
+        return (proc.stderr or "").strip()[:200] or f"exit {proc.returncode}"
+    return None
+
+
+def _notifier(platform: str, which: Callable[[str], str | None]) -> Callable[..., list[str]] | None:
+    if platform == "darwin":
+        return _osascript_args
+    if which("notify-send"):
+        return _notify_send_args
+    return None
+
+
+def _osascript_args(body: str, title: str = NOTIFY_TITLE) -> list[str]:
     # The text travels as argv, never inside the script, so it cannot become AppleScript.
     return [
         "osascript",
         "-e", "on run argv",
         "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
         "-e", "end run",
-        NOTIFY_TITLE,
+        title,
         body,
     ]
 
 
-def _notify_send_args(body: str) -> list[str]:
-    return ["notify-send", "--app-name=agent-workbench", "--", NOTIFY_TITLE, body]
+def _notify_send_args(body: str, title: str = NOTIFY_TITLE) -> list[str]:
+    return ["notify-send", "--app-name=agent-workbench", "--", title, body]
 
 
 def _short_label(epoch: int) -> str:

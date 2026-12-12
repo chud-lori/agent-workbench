@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import time
 from pathlib import Path
 
 from .activity import recent_activity
-from . import bench_server
+from . import bench_server, cues
 from .brain import amend, export, forget, promote, recall, remember, resolve, snooze
 from .code_index import code_search, codebase_overview, index_status, rebuild_index, refresh_index
 from .config import WorkbenchConfig, default_config
@@ -175,6 +176,52 @@ def main(argv: list[str] | None = None) -> int:
     crew_status_cmd = crew_sub.add_parser("status", help="List sessions with their state, and any usage limit being held")
     crew_status_cmd.add_argument("--all", action="store_true", help="Include ended sessions (kept for a week)")
     crew_status_cmd.add_argument("--json", action="store_true")
+    cue_cmd = sub.add_parser("cue", help="Cues: stored triggers that start headless runs, their queue, runs and kill switch")
+    cue_sub = cue_cmd.add_subparsers(dest="cue_command", required=True)
+    cue_sub.add_parser("tick", help="One dispatcher pass (local mode: what the OS timer runs)")
+    cue_sub.add_parser("run", help="The dispatcher loop, a pass at least every 15 s (server mode only)")
+    cue_list = cue_sub.add_parser("list", help="Cues, with their next fire time")
+    cue_list.add_argument("--json", action="store_true")
+    cue_add = cue_sub.add_parser("add", help="Add a time cue that starts a headless run")
+    when = cue_add.add_mutually_exclusive_group(required=True)
+    when.add_argument("--at", help="ISO datetime (local unless it has an offset)")
+    when.add_argument("--cron", help="Five-field cron expression")
+    when.add_argument("--every", type=int, help="Seconds between fires, at least 60")
+    cue_add.add_argument("--target", required=True, help="Folder the run works in; one run per target at a time")
+    cue_add.add_argument("--profile", required=True, help="A profile from .state/crew/profiles.json")
+    cue_add.add_argument("--prompt", required=True)
+    cue_add.add_argument("--catchup", choices=cues.CATCHUP, default="skip", help="After a missed fire: run it once, or skip (default)")
+    cue_add.add_argument("--max-late", type=int, default=None, help="Seconds past due a fire may still start (default 300 with skip, unlimited with run_once)")
+    cue_add.add_argument("--tz", default=None, help="IANA zone for --cron (default: local)")
+    cue_add.add_argument("--priority", type=int, default=0)
+    cue_add.add_argument("--budget-usd", type=float, default=None, help="Daily spend cap for this cue (API-billed accounts only)")
+    cue_add.add_argument("--require-proof", action="store_true")
+    for name, help_text in (("pause", "Stop new starts; running work is left alone unless --hard"), ("resume", "Undo a pause for the same scope")):
+        scoped = cue_sub.add_parser(name, help=help_text)
+        scope = scoped.add_mutually_exclusive_group()
+        scope.add_argument("--all", action="store_true", help="Everything (the default)")
+        scope.add_argument("--member", default=None, help="One crew member (server mode only)")
+        scope.add_argument("--chain", default=None, help="One chain of cues")
+        if name == "pause":
+            scoped.add_argument("--hard", action="store_true", help="Also SIGTERM the running process groups in scope")
+    cue_kill = cue_sub.add_parser("kill", help="Cancel a queue item, or disable a cue; running ones are stopped")
+    target = cue_kill.add_mutually_exclusive_group(required=True)
+    target.add_argument("--item", type=int)
+    target.add_argument("--cue", type=int)
+    cue_queue = cue_sub.add_parser("queue", help="Queue items waiting or running, and why each waits")
+    cue_queue.add_argument("--all", action="store_true", help="Include finished items")
+    cue_queue.add_argument("--json", action="store_true")
+    cue_runs = cue_sub.add_parser("runs", help="Run history, newest first")
+    cue_runs.add_argument("--cue", type=int, default=None)
+    cue_runs.add_argument("--limit", type=int, default=50)
+    cue_runs.add_argument("--json", action="store_true")
+    cue_dead = cue_sub.add_parser("deadman", help="Alert when the dispatcher loop stopped ticking (server mode only)")
+    cue_dead.add_argument("--restart", action="store_true", help="Kill the stalled loop so its supervisor restarts it")
+    cue_diff = cue_sub.add_parser("os-diff", help="Compare crontab, LaunchAgents and systemd user units with os-entries.json")
+    cue_diff.add_argument("--apply", action="store_true", help="Restore the declared jobs; without it nothing is written")
+    cue_exec = cue_sub.add_parser("exec", help="Internal: the process-group leader the dispatcher starts for a run")
+    cue_exec.add_argument("base")
+    cue_exec.add_argument("argv", nargs=argparse.REMAINDER)
     claim_cmd = sub.add_parser(
         "claim-edit", help="Claim the file in a PostToolUse edit payload on stdin for a session (used by the claim hook)"
     )
@@ -384,6 +431,12 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "crew":
         report = {"sessions": session_states(config, include_ended=args.all), "limit_until": limit_until(config)}
         print(dump_json(report) if args.json else _format_crew(report))
+    elif args.command == "cue":
+        try:
+            return _cue(args, config)
+        except cues.CueError as exc:
+            print(f"Error: {exc}")
+            return 2
     elif args.command == "claim-edit":
         import json
         import sys
@@ -454,6 +507,90 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "mcp-server":
         return serve()
     return 0
+
+
+def _cue(args: argparse.Namespace, config: WorkbenchConfig) -> int:
+    command = args.cue_command
+    if command == "tick":
+        report = cues.tick(config)
+        # The OS timer logs this output, so a pass that did nothing prints nothing.
+        if any(report[key] for key in ("errors", "fired", "missed", "started", "reaped")):
+            print(dump_json(report))
+        return 1 if report["errors"] else 0
+    if command == "run":
+        return cues.run_loop(config)
+    if command == "exec":
+        argv = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
+        return cues.exec_run(args.base, argv)
+    if command == "add":
+        schedule = {"at": args.at} if args.at else {"cron": args.cron} if args.cron else {"every": args.every}
+        max_late = args.max_late if args.max_late is not None else (cues.DEFAULT_MAX_LATE_S if args.catchup == "skip" else None)
+        print(dump_json(cues.add_cue(
+            config, schedule, args.target, args.profile, args.prompt, catchup=args.catchup, max_late_s=max_late,
+            tz=args.tz, priority=args.priority, budget_usd=args.budget_usd, require_proof=args.require_proof,
+        )))
+    elif command == "list":
+        report = cues.list_cues(config)
+        print(dump_json(report) if args.json else _format_cues(report))
+    elif command == "pause":
+        print(dump_json(cues.pause(config, args.member, args.chain, args.hard)))
+    elif command == "resume":
+        print(dump_json(cues.resume(config, args.member, args.chain)))
+    elif command == "kill":
+        print(dump_json(cues.kill(config, item_id=args.item, cue_id=args.cue)))
+    elif command == "queue":
+        report = cues.queue_view(config, include_finished=args.all)
+        print(dump_json(report) if args.json else _format_queue(report))
+    elif command == "runs":
+        report = cues.list_runs(config, args.cue, args.limit)
+        print(dump_json(report) if args.json else _format_runs(report))
+    elif command == "deadman":
+        report = cues.deadman(config, restart=args.restart)
+        if not report["ok"]:
+            print(dump_json(report))
+        return 0 if report["ok"] else 1
+    elif command == "os-diff":
+        report = cues.os_diff(config, apply=args.apply)
+        print(dump_json(report))
+        return 1 if any(report[key] for key in ("missing", "changed", "unmanaged", "both")) and not args.apply else 0
+    return 0
+
+
+def _when(epoch: int | None) -> str:
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(epoch)) if epoch else "-"
+
+
+def _format_cues(report: dict) -> str:
+    if not report["available"]:
+        return report["reason"]
+    lines = []
+    for cue in report["items"]:
+        state = "on" if cue["enabled"] else "off"
+        what = cue["source_ref"] or " ".join((cue["prompt"] or "").split())[:60]
+        lines.append(f"{cue['id']:>4}  {cue['kind']:<7} {state:<3} next {_when(cue['next_fire_at'])}  {cue['target'] or '-'}  {what}")
+    return "\n".join(lines) or "No cues."
+
+
+def _format_queue(report: dict) -> str:
+    if not report["available"]:
+        return report["reason"]
+    lines = [
+        f"{item['id']:>5}  cue {item['cue_id']}  {item['state']}" + (f" ({item['wait_reason']})" if item["wait_reason"] else "")
+        + f"  due {_when(item['fire_at'])}  {item['target'] or '-'}"
+        for item in report["items"]
+    ]
+    return "\n".join(lines) or "The queue is empty."
+
+
+def _format_runs(report: dict) -> str:
+    if not report["available"]:
+        return report["reason"]
+    lines = [
+        f"{run['id']:>5}  cue {run['cue_id']}  {run['mode']:<8} {run['status']:<11} {_when(run['started_at'])}"
+        + (f"  ${run['cost_usd']:.2f}" if run["cost_usd"] else "") + (f"  {run['output_tail'][:80]}" if run["output_tail"] else "")
+        for run in report["items"]
+    ]
+    return "\n".join(lines) or "No runs yet."
 
 
 RULE_STATEMENT_CHARS = 200

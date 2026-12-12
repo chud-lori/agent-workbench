@@ -44,6 +44,7 @@ def scan_all(config: WorkbenchConfig | None = None) -> list[Finding]:
     findings.extend(scan_secrets(config))
     findings.extend(scan_large_state(config))
     findings.extend(scan_stale_doc_paths(config))
+    findings.extend(scan_cue_timer(config))
     return sorted(findings, key=_finding_sort_key)
 
 
@@ -211,6 +212,26 @@ def scan_large_state(config: WorkbenchConfig) -> list[Finding]:
                 )
             )
     return findings
+
+
+def scan_cue_timer(config: WorkbenchConfig) -> list[Finding]:
+    """Local mode has no dead-man, so doctor is where a cue timer that stopped firing shows up."""
+    from .cues import crew_dir, timer_health
+
+    problem = timer_health(config)
+    if not problem:
+        return []
+    return [
+        Finding(
+            "medium",
+            "cues",
+            str(crew_dir(config) / "os-entries.json"),
+            None,
+            "Cue timer is not firing",
+            problem,
+            "Run `run_cli.py cue os-diff` to see what changed in the OS scheduler, then `cue os-diff --apply` or ./setup.sh --cues.",
+        )
+    ]
 
 
 def scan_stale_doc_paths(config: WorkbenchConfig) -> list[Finding]:
