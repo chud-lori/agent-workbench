@@ -27,8 +27,6 @@ DETAIL_CHARS = 120
 MARK_START = "<!-- agent-workbench:start -->"
 MARK_END = "<!-- agent-workbench:end -->"
 GAPS_FILE = "guard-telemetry-gaps"
-# Set by the cue dispatcher in a run's environment, so a guard event names the run that caused it.
-RUN_ENV = ("AGENT_WORKBENCH_RUN_ID", "AGENT_WORKBENCH_CUE_ID", "AGENT_WORKBENCH_CHAIN_ID")
 
 SCHEMA = (
     "create table if not exists guard_events("
@@ -175,14 +173,13 @@ def log_event(
             detail_text if detail_text is not None else (detail(tool or "", command) if command else None),
             hashlib.sha256(command.encode()).hexdigest() if command else None,
             fp_live(Path(patterns) if patterns else None),
-            *(os.environ.get(name) or None for name in RUN_ENV),
         )
         conn = connect(state)
         try:
             with conn:
                 conn.execute(
                     "insert into guard_events(ts, session_id, agent_id, hook, rule, decision, tool, detail, "
-                    "cmd_sha256, fp_live, run_id, cue_id, chain_id) values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "cmd_sha256, fp_live) values(?,?,?,?,?,?,?,?,?,?)",
                     row,
                 )
         finally:

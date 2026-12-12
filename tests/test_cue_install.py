@@ -5,7 +5,6 @@ import json
 import os
 import plistlib
 import re
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -20,8 +19,6 @@ REPO = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("install_notify", REPO / "harness" / "install_notify.py")
 install_notify = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(install_notify)
-sys.path.insert(0, str(REPO / "harness" / "hooks" / "lib"))
-import guard_log  # noqa: E402
 
 
 class InstallCuesTests(unittest.TestCase):
@@ -175,22 +172,12 @@ class SetupFlagTests(unittest.TestCase):
         )
 
 
-class GuardEventRunIdentityTests(unittest.TestCase):
-    def test_a_guard_event_records_the_run_that_caused_it(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp)
-            env = {"AGENT_WORKBENCH_RUN_ID": "41", "AGENT_WORKBENCH_CUE_ID": "7", "AGENT_WORKBENCH_CHAIN_ID": "c1"}
-            with mock.patch.dict(os.environ, env):
-                self.assertTrue(guard_log.log_event("PreToolUse", "pattern:x", "deny", {"session_id": "s1"}, state=state))
-            with mock.patch.dict(os.environ, {}, clear=False):
-                for name in env:
-                    os.environ.pop(name, None)
-                guard_log.log_event("PreToolUse", "pattern:x", "ask", {"session_id": "s2"}, state=state)
-            conn = sqlite3.connect(state / "ledger.sqlite")
-            rows = conn.execute("select session_id, run_id, cue_id, chain_id from guard_events order by id").fetchall()
-            conn.close()
-        self.assertEqual(rows, [("s1", "41", "7", "c1"), ("s2", None, None, None)])
-        self.assertEqual(guard_log.RUN_ENV, tuple(cues.RUN_ENV.values()))
+class RunIdentityTests(unittest.TestCase):
+    def test_the_run_env_names_are_the_registry_launch_names(self) -> None:
+        from agent_workbench import ledger
+
+        self.assertEqual(cues.RUN_ENV["run_id"], ledger.LAUNCH_ENV["run_id"])
+        self.assertEqual(set(cues.RUN_ENV.values()), {"AGENT_WORKBENCH_RUN_ID", "AGENT_WORKBENCH_CUE_ID", "AGENT_WORKBENCH_CHAIN_ID"})
 
 
 if __name__ == "__main__":

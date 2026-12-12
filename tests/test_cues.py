@@ -25,6 +25,8 @@ import json, os, subprocess, sys, time
 mode = sys.argv[1]
 with open(os.path.join(os.getcwd(), "env.json"), "w") as handle:
     json.dump({k: v for k, v in os.environ.items() if k.startswith("AGENT_WORKBENCH_")}, handle)
+with open(os.path.join(os.getcwd(), "argv.json"), "w") as handle:
+    json.dump(sys.argv, handle)
 if mode == "silent":
     time.sleep(60)
 if mode == "spawn":
@@ -35,18 +37,42 @@ if mode == "spawn":
 print(json.dumps({"type": "system", "subtype": "init"}), flush=True)
 if mode == "fail":
     sys.exit(3)
+if mode == "turns":
+    print(json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": True, "total_cost_usd": 0.5}))
+    sys.exit(1)
 print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "all done", "total_cost_usd": 0.25}))
 '''
 
 
-def _stub_guard(stub: Path) -> types.ModuleType:
+def _stub_guard(stub: Path, profiles: dict, denials: dict) -> types.ModuleType:
+    """The unattended guard's contract, as its module defines it, with a stub claude behind launch_argv."""
     module = types.ModuleType("agent_workbench.unattended")
+    module.MAX_RUN_DENIALS = 3
     module.guard_ready = lambda config: (True, "")
     module.preflight = lambda target, config: (True, "")
-    module.launch_argv = lambda profile, prompt, *, model, session_id, claude="claude": [
-        sys.executable, str(stub), profile.get("stub", "ok"), "--output-format", "stream-json", "-p", prompt,
+
+    def load_profile(name, config=None):
+        if name not in profiles:
+            raise ValueError(f"no profile named {name!r}")
+        return dict(profiles[name])
+
+    module.load_profile = load_profile
+    module.launch_argv = lambda profile, prompt, *, model, session_id, claude="claude", resume=False, extra_allowed=(): [
+        sys.executable, str(stub), profile.get("stub", "ok"), "--output-format", profile.get("output_format", "json"),
+        "-p", prompt,
     ]
-    module.launch_env = lambda base, *, run_id, cue_id, chain_id: {**base, "AGENT_WORKBENCH_RUN_ID": run_id}
+
+    def launch_env(base, *, run_id, cue_id, chain_id, profile=None, approved_sha256=None):
+        env = {**base, "AGENT_WORKBENCH_UNATTENDED": "1", "AGENT_WORKBENCH_RUN_ID": str(run_id),
+               "AGENT_WORKBENCH_STARTED_BY": "cue", "AGENT_WORKBENCH_HOST_KIND": "headless"}
+        if cue_id is not None:
+            env["AGENT_WORKBENCH_CUE_ID"] = str(cue_id)
+        return env
+
+    module.launch_env = launch_env
+    module.run_denials = lambda run_id, config=None: denials.get(run_id, 0)
+    module.limit_kind = lambda result: {"error_max_turns": "turns", "error_max_budget_usd": "budget"}.get(str(result.get("subtype")))
+    module.record_limit = mock.Mock(return_value=1)
     return module
 
 
@@ -61,7 +87,9 @@ class CueTestCase(unittest.TestCase):
         self.target.mkdir()
         self.stub = self.root / "claude_stub.py"
         self.stub.write_text(STUB_CLAUDE)
-        self.guard = _stub_guard(self.stub)
+        self.profiles: dict[str, dict] = {"default": {"max_turns": 5, "timeout_s": 60, "output_format": "json"}}
+        self.denials: dict[str, int] = {}
+        self.guard = _stub_guard(self.stub, self.profiles, self.denials)
         env = mock.patch.dict(os.environ, {"AGENT_WORKBENCH_STATE_DIR": str(self.state)})
         env.start()
         self.addCleanup(env.stop)
@@ -73,7 +101,6 @@ class CueTestCase(unittest.TestCase):
         self.unattended = unattended.start()
         self.addCleanup(unattended.stop)
         self.addCleanup(self._kill_leftovers)
-        self.write("profiles.json", {"default": {"max_turns": 5, "timeout_s": 60}})
 
     def _kill_leftovers(self) -> None:
         for pid in list(cues._children):
@@ -138,6 +165,9 @@ class DispatchTests(CueTestCase):
         self.assertEqual(env["AGENT_WORKBENCH_CUE_ID"], str(cue["id"]))
         self.assertEqual(env["AGENT_WORKBENCH_UNATTENDED"], "1")
         self.assertEqual(env["AGENT_WORKBENCH_STARTED_BY"], "cue")
+        argv = json.loads((self.target / "argv.json").read_text())
+        self.assertEqual(argv[argv.index("--output-format") + 1], "stream-json", "the profile's json format was not overridden")
+        self.assertNotIn("--append-system-prompt", argv, "guidance is launch_argv's to add, once")
 
     def test_without_the_unattended_guard_no_run_starts(self) -> None:
         self.unattended.return_value = None
@@ -179,7 +209,7 @@ class DispatchTests(CueTestCase):
         self.assertEqual(len(report["started"]), 1)
 
     def test_a_run_with_no_first_event_is_stopped_as_stuck_start_and_not_retried(self) -> None:
-        self.write("profiles.json", {"default": {"stub": "silent", "timeout_s": 600}})
+        self.profiles["default"] = {"stub": "silent", "timeout_s": 600}
         self.write("dispatcher.json", {"start_timeout_s": 5})
         cue = self.add()
         now = self.due_now(cue["id"])
@@ -197,7 +227,7 @@ class DispatchTests(CueTestCase):
         cues._children[pid].wait(timeout=10)
 
     def test_a_timeout_kills_the_whole_process_group(self) -> None:
-        self.write("profiles.json", {"default": {"stub": "spawn", "timeout_s": 2}})
+        self.profiles["default"] = {"stub": "spawn", "timeout_s": 2}
         cue = self.add()
         now = self.due_now(cue["id"])
         run_id = cues.tick(self.config, now)["started"][0]
@@ -206,6 +236,7 @@ class DispatchTests(CueTestCase):
         time.sleep(0.3)
         cues.tick(self.config, now + 5)
         self.assertEqual(self.sql("select status from runs where id=?", (run_id,))[0][0], "timeout")
+        self.assertEqual(self.guard.record_limit.call_args.args, ("time",))
         deadline = time.time() + 10
         while time.time() < deadline and _alive(grandchild):
             time.sleep(0.1)
@@ -235,7 +266,7 @@ class DispatchTests(CueTestCase):
         self.assertEqual([row[0] for row in self.sql("select wait_reason from queue where state='waiting'")], ["capacity"])
 
     def test_a_lost_run_is_retried_while_attempts_remain(self) -> None:
-        self.write("profiles.json", {"default": {"stub": "silent", "timeout_s": 600}})
+        self.profiles["default"] = {"stub": "silent", "timeout_s": 600}
         cue = self.add()
         now = self.due_now(cue["id"])
         run_id = cues.tick(self.config, now)["started"][0]
@@ -247,7 +278,7 @@ class DispatchTests(CueTestCase):
         self.assertEqual(self.sql("select count(*) from runs where status='running'")[0][0], 1, "the retry did not start")
 
     def test_a_failed_run_is_not_retried_and_a_streak_alerts(self) -> None:
-        self.write("profiles.json", {"default": {"stub": "fail"}})
+        self.profiles["default"] = {"stub": "fail"}
         cue = self.add()
         now = self.due_now(cue["id"])
         for step in range(cues.FAILURE_STREAK):
@@ -268,7 +299,7 @@ class DispatchTests(CueTestCase):
         self.assertIn("settings.json does not validate", row["wait_reason"])
 
     def test_a_run_is_never_mistaken_for_another_whose_id_shares_its_prefix(self) -> None:
-        self.write("profiles.json", {"default": {"stub": "silent", "timeout_s": 600}})
+        self.profiles["default"] = {"stub": "silent", "timeout_s": 600}
         cue = self.add()
         now = self.due_now(cue["id"])
         with mock.patch.object(cues, "_dispatch"):
@@ -279,6 +310,44 @@ class DispatchTests(CueTestCase):
         pid = self.sql("select pid from runs where id=?", (run_id,))[0][0]
         self.assertTrue(cues._ours(pid, cues._marker(cues.runs_dir(self.config) / str(run_id))))
         self.assertFalse(cues._ours(pid, cues._marker(cues.runs_dir(self.config) / str(run_id)[0])))
+
+    def test_a_run_is_ended_at_the_guard_denial_limit(self) -> None:
+        self.profiles["default"] = {"stub": "silent", "timeout_s": 600}
+        cue = self.add()
+        now = self.due_now(cue["id"])
+        run_id = cues.tick(self.config, now)["started"][0]
+        pid = self.sql("select pid from runs where id=?", (run_id,))[0][0]
+        self.wait_for(self.target / "env.json")
+        self.denials[str(run_id)] = 2
+        cues.tick(self.config, now + 1)
+        self.assertEqual(self.sql("select status from runs where id=?", (run_id,))[0][0], "running")
+        self.denials[str(run_id)] = 3
+        cues.tick(self.config, now + 2)
+        run = self.sql("select status, output_tail from runs where id=?", (run_id,))[0]
+        self.assertEqual(run["status"], "failed")
+        self.assertIn("denial limit", run["output_tail"])
+        cues._children[pid].wait(timeout=10)
+
+    def test_a_running_run_is_left_alone_when_the_guard_module_goes_away(self) -> None:
+        self.profiles["default"] = {"stub": "silent", "timeout_s": 600}
+        cue = self.add()
+        now = self.due_now(cue["id"])
+        run_id = cues.tick(self.config, now)["started"][0]
+        self.wait_for(self.target / "env.json")
+        self.unattended.return_value = None
+        cues.tick(self.config, now + 1)
+        self.assertEqual(self.sql("select status from runs where id=?", (run_id,))[0][0], "running")
+
+    def test_a_run_stopped_at_its_turn_limit_is_recorded_with_the_guard(self) -> None:
+        self.profiles["default"] = {"stub": "turns", "timeout_s": 600}
+        cue = self.add()
+        now = self.due_now(cue["id"])
+        run_id = cues.tick(self.config, now)["started"][0]
+        self.wait_exit(run_id)
+        cues.tick(self.config, now + 1)
+        self.guard.record_limit.assert_called_once()
+        self.assertEqual(self.guard.record_limit.call_args.args, ("turns",))
+        self.assertEqual(self.guard.record_limit.call_args.kwargs["run_id"], str(run_id))
 
     def test_launch_argv_without_stream_json_is_refused(self) -> None:
         self.guard.launch_argv = lambda profile, prompt, **kwargs: [sys.executable, "-c", "pass"]
@@ -399,7 +468,7 @@ class KillSwitchTests(CueTestCase):
         self.assertEqual(self.sql("select wait_reason from queue where cue_id=?", (held["id"],))[0][0], "paused: chain")
 
     def test_a_hard_pause_stops_running_groups(self) -> None:
-        self.write("profiles.json", {"default": {"stub": "silent", "timeout_s": 600}})
+        self.profiles["default"] = {"stub": "silent", "timeout_s": 600}
         cue = self.add()
         now = self.due_now(cue["id"])
         run_id = cues.tick(self.config, now)["started"][0]
@@ -594,6 +663,7 @@ class UpkeepTests(CueTestCase):
         self.assertEqual([row[0] for row in self.sql("select raised_at from alerts")], [fresh])
 
     def test_logs_rotate_at_the_size_cap_keeping_five(self) -> None:
+        self.state.mkdir(parents=True)
         log = self.state / "hook-errors.log"
         for round_ in range(7):
             log.write_bytes(b"x" * (cues.LOG_MAX_BYTES + 1))

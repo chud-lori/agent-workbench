@@ -2,7 +2,8 @@
 
 `tick` is one pass. Local mode runs it from an OS timer; server mode loops it in `run_loop`.
 State is .state/crew.sqlite (WAL); human-declared files live in .state/crew/ and are read
-only when mode 0600 and owned by the user.
+only when mode 0600 and owned by the user. Profiles, the launch argv and env, and the guard
+checks come from the unattended guard module, imported lazily.
 """
 
 from __future__ import annotations
@@ -30,7 +31,6 @@ from . import ledger, reminders
 from .brain import parse_due
 from .config import CLONE_ROOT, WorkbenchConfig, default_config
 from .graph import connect_readonly
-from .model_guidance import UNATTENDED_ENV, unattended_guidance
 from .redaction import redact
 
 TICK_MAX_S = 15
@@ -211,15 +211,6 @@ def settings(config: WorkbenchConfig) -> dict[str, Any]:
     }
 
 
-def profiles(config: WorkbenchConfig) -> tuple[dict[str, dict], str | None]:
-    raw, error = _declared(crew_dir(config) / "profiles.json")
-    if isinstance(raw, dict) and isinstance(raw.get("profiles"), dict):
-        raw = raw["profiles"]
-    if raw is not None and not isinstance(raw, dict):
-        return {}, "profiles.json must map a profile name to its fields"
-    return {name: value for name, value in (raw or {}).items() if isinstance(value, dict)}, error
-
-
 def require_server(config: WorkbenchConfig, feature: str) -> dict[str, Any]:
     st = settings(config)
     if st["mode"] != "server":
@@ -355,9 +346,12 @@ def add_cue(
     folder = Path(target).expanduser()
     if not folder.is_dir():
         raise CueError(f"target {target!r} is not a folder")
-    known, error = profiles(config)
-    if error or profile not in known:
-        raise CueError(error or f"unknown profile {profile!r}; declare it in {crew_dir(config) / 'profiles.json'}")
+    guard = _unattended()
+    if guard is not None:
+        try:
+            guard.load_profile(profile, config)
+        except ValueError as exc:
+            raise CueError(str(exc)) from None
     now = int(time.time())
     first = next_fire(schedule, now - 1, tz, now)
     if first is None:
@@ -596,7 +590,6 @@ def _dispatch(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: 
     report["paused"] = sorted(scopes)
     limit = ledger.limit_until(config, account=ledger._account())
     guard: tuple[Any, str | None] | None = None
-    known, profile_error = profiles(config)
     running = conn.execute("select count(*) from runs where status='running' and mode != 'upkeep'").fetchall()[0][0]
     busy = {row[0] for row in conn.execute("select target from target_locks")}
     day_start = now - now % 86400
@@ -633,7 +626,7 @@ def _dispatch(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: 
             continue
         with conn:
             conn.execute("update queue set state='ready', wait_reason=null, ready_at=? where id=?", (now, item["id"]))
-        started = _start(conn, config, st, item, now, guard[0] if agent and guard else None, known, profile_error, report)
+        started = _start(conn, config, st, item, now, guard[0] if agent and guard else None, report)
         if started:
             running += 1
             if item["target"]:
@@ -673,8 +666,6 @@ def _start(
     item: sqlite3.Row,
     now: int,
     guard: Any,
-    known: dict[str, dict],
-    profile_error: str | None,
     report: dict,
 ) -> bool:
     """Start one ready item through the exec wrapper; a refusal fails the item with the reason and raises an alert."""
@@ -685,10 +676,12 @@ def _start(
         argv, cwd, timeout = spec["argv"], spec["cwd"], spec["timeout_s"]
         profile: dict = {}
     else:
-        profile = known.get(item["profile"] or "")
         cwd = item["target"] or ""
-        if profile is None:
-            return _refuse(conn, st, item, now, profile_error or f"unknown profile {item['profile']!r}", report)
+        try:
+            # The dispatcher reads the stream to see a run come alive, whatever the profile's own format.
+            profile = {**guard.load_profile(item["profile"] or "", config), "output_format": "stream-json"}
+        except ValueError as exc:
+            return _refuse(conn, st, item, now, f"profile: {exc}", report)
         if not Path(cwd).is_dir():
             return _refuse(conn, st, item, now, f"target {cwd!r} is not a folder", report)
         ready, why = guard.preflight(Path(cwd), config)
@@ -715,11 +708,9 @@ def _start(
             argv = guard.launch_argv(profile, item["prompt"], model=model, session_id=session_id, claude=st["claude"])
             if "stream-json" not in argv:
                 raise CueError("launch_argv did not ask for stream-json output, so a stuck start could not be seen")
-            guidance = unattended_guidance(model)
-            if guidance:
-                argv = [*argv, "--append-system-prompt", guidance]
-            env = guard.launch_env(dict(os.environ), run_id=str(run_id), cue_id=item["cue_id"], chain_id=item["chain_id"])
-            env.update({UNATTENDED_ENV: "1", ledger.LAUNCH_ENV["started_by"]: "cue", ledger.LAUNCH_ENV["host_kind"]: "headless"})
+            env = guard.launch_env(
+                dict(os.environ), run_id=str(run_id), cue_id=item["cue_id"], chain_id=item["chain_id"], profile=profile
+            )
             argv = _memory_capped(argv, profile, st)
         env.update({name: identity[key] for key, name in RUN_ENV.items() if identity[key]})
         base = runs_dir(config) / str(run_id)
@@ -798,6 +789,10 @@ def _reap(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: int,
             elif run["timeout_s"] and now - run["started_at"] > run["timeout_s"]:
                 _kill_group(run["pid"], _marker(base))
                 _finish(conn, config, st, run["id"], now, status="timeout", detail=f"ran past {run['timeout_s']}s")
+            elif run["mode"] == "headless" and _too_many_denials(config, run["id"]):
+                # A deny may not stop a run by itself, so the dispatcher ends it.
+                _kill_group(run["pid"], _marker(base))
+                _finish(conn, config, st, run["id"], now, status="failed", detail="stopped at the guard's denial limit")
             else:
                 continue
         else:
@@ -817,6 +812,11 @@ def _reap(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: int,
             "where state='running' and id not in (select queue_id from runs where status='running')",
             (now,),
         )
+
+
+def _too_many_denials(config: WorkbenchConfig, run_id: int) -> bool:
+    guard = _unattended()
+    return guard is not None and guard.run_denials(str(run_id), config) >= guard.MAX_RUN_DENIALS
 
 
 def _exit_code(base: Path) -> int | None:
@@ -915,7 +915,7 @@ def _finish(
 ) -> str:
     """Record how a run ended, release its target, settle its queue item, and alert on what needs a human."""
     run = conn.execute(
-        "select r.*, q.cue_id, q.attempts, q.max_attempts, c.require_proof, c.kind as cue_kind, c.spec as cue_spec "
+        "select r.*, q.cue_id, q.chain_id, q.attempts, q.max_attempts, c.require_proof, c.kind as cue_kind, c.spec as cue_spec "
         "from runs r join queue q on q.id=r.queue_id left join cues c on c.id=q.cue_id where r.id=?",
         (run_id,),
     ).fetchone()
@@ -963,6 +963,15 @@ def _finish(
             (day, int(status == "ok"), int(status not in ("ok", "no_report")), cost or 0),
         )
     cue = run["cue_id"]
+    limit = "time" if status == "timeout" else None
+    guard = _unattended() if run["mode"] == "headless" else None
+    if guard is not None and result:
+        limit = guard.limit_kind(result) or limit
+    if guard is not None and limit:
+        guard.record_limit(
+            limit, run_id=str(run_id), session_id=run["session_id"], cue_id=str(cue) if cue else None,
+            chain_id=run["chain_id"], detail=detail, config=config,
+        )
     if status == "stuck_start":
         _alert(conn, st, f"stuck_start:{cue}", f"cue {cue} run {run_id} showed no sign of life and was stopped: {detail}", now)
     if proof in ("warning", "no_report"):
