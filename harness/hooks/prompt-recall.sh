@@ -27,6 +27,13 @@ if [ -n "${AGENT_WORKBENCH_MEMBER:-}" ] || [ -f "${AGENT_WORKBENCH_STATE_DIR:-$W
     printf '%s' "$HOOK_PAYLOAD" | python3 "$WORKBENCH/run_cli.py" crew deliver --via UserPromptSubmit 2>>"$HOOK_ERROR_LOG" || true
 fi
 
+# Answers to asks this session filed, each shown once; no crew store means no asks, so no Python start.
+# asks.brief alone, not the CLI: it reads mode=ro and imports no more than it needs, on every turn.
+if [ -n "$HOOK_SESSION_ID" ] && [ -f "${AGENT_WORKBENCH_STATE_DIR:-$WORKBENCH/.state}/crew.sqlite" ]; then
+    python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); from agent_workbench.asks import brief; text = brief(sys.argv[2]); print(text) if text else None' \
+        "$WORKBENCH" "$HOOK_SESSION_ID" 2>>"$HOOK_ERROR_LOG" || true
+fi
+
 # Extract .prompt from the hook payload; empty on any parse failure.
 prompt="$(python3 - <<'EOF' 2>/dev/null || true
 import json

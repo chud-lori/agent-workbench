@@ -25,6 +25,7 @@ HOOKS_DIR = CLONE_ROOT / "harness" / "hooks"
 UNATTENDED_ENV = "AGENT_WORKBENCH_UNATTENDED"
 APPROVED_ENV = "AGENT_WORKBENCH_APPROVED_SHA256"
 CLAUDE_BIN_ENV = "AGENT_WORKBENCH_CLAUDE_BIN"
+ENGINE_ENV = "AGENT_WORKBENCH_ENGINE"
 # Either one turns every settings hook off for the run it reaches.
 HOOK_KILL_ENV = ("CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_SAFE_MODE")
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
@@ -39,31 +40,27 @@ PROFILE_OPTIONAL = {
     "output_format": str, "mcp_config": list, "permission_mode": str, "bare": bool, "may_target": list,
 }
 READ_ONLY_TOOLS = {"Read", "Grep", "Glob"}
+# Any argv element starting with one of these is refused; the two fixed flags are checked by exact position.
+REFUSED_PREFIXES = (
+    "--bare", "--dangerously-skip-permissions", "--allow-dangerously-", "--safe-mode", "--setting-sources=",
+    "--plugin-", "--permission-mode=", "--restricted",
+)
 WRITE_TOOLS = ("Bash", "Edit", "Write", "MultiEdit", "NotebookEdit", "WebSearch", "mcp__*")
 WEBFETCH_RULE = re.compile(r"WebFetch\(domain:(?!\*\))[A-Za-z0-9*.-]+\)")
 DOMAIN = re.compile(r"(\*\.)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+")
 MEMORY = re.compile(r"[1-9][0-9]*[KMGT]?")
 
-ASKS_SCHEMA = (
-    "create table if not exists asks_pending("
-    "id integer primary key, created_at text not null, source text not null, run_id text, session_id text, "
-    "cue_id text, chain_id text, rule text, cmd_sha256 text, question text not null, why_human text not null, "
-    "default_action text not null, approval_hash text not null, action_json text, status text not null, "
-    "answered_at text, dedupe text unique)"
-)
 COUNTERS_SCHEMA = (
     "create table if not exists guard_counters("
     "scope text not null, key text not null, window_start real not null, count integer not null, "
     "primary key(scope, key))"
 )
-# The asks feature widens this; a guarded action defaults to not running it.
-DEFAULT_ACTIONS = ("skip", "wait")
-ASK_STATUSES = ("open", "approved", "rejected", "void")
 MAX_RUN_DENIALS = 3
 CLAIM_LIVE_SECONDS = 30 * 60
 READ_RATE_N = 100
 READ_RATE_WINDOW_S = 60
 DB_TIMEOUT_S = 1
+ACTION_MAX_CHARS = 4000
 PROBE_FILE = "hook-probe.json"
 REVIEWED_FILE = "reviewed-project-config.json"
 # Settings keys whose value runs a command, or widens what a run may do without a prompt.
@@ -87,10 +84,20 @@ def _now() -> str:
 
 def _ledger(config: WorkbenchConfig) -> sqlite3.Connection:
     config.workbench_home.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(config.workbench_home / "ledger.sqlite", timeout=DB_TIMEOUT_S)
-    conn.execute(ASKS_SCHEMA)
+    path = config.workbench_home / "ledger.sqlite"
+    conn = sqlite3.connect(path, timeout=DB_TIMEOUT_S)
     conn.execute(COUNTERS_SCHEMA)
+    private(path)
     return conn
+
+
+def private(path: Path) -> None:
+    """Owner-only access to a ledger and its WAL files: asks hold the commands a run tried."""
+    for item in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
+        try:
+            os.chmod(item, 0o600)
+        except FileNotFoundError:
+            continue
 
 
 # --- Profiles -----------------------------------------------------------------
@@ -143,6 +150,9 @@ def validate_profile(profile: Any) -> None:
     for key in ("allowed_tools", "disallowed_tools", "allowed_domains", "mcp_config", "may_target"):
         if not all(isinstance(item, str) and item.strip() for item in profile.get(key, [])):
             raise ValueError(f"{key} holds non-empty strings only")
+        # These land in argv after the fixed flags, where an option would override them.
+        if any(item.lstrip().startswith("-") for item in profile.get(key, [])):
+            raise ValueError(f"{key} may not hold a command-line option")
     for domain in profile.get("allowed_domains", []):
         if not DOMAIN.fullmatch(domain):
             raise ValueError(f"allowed_domains: {domain!r} is not a host name")
@@ -154,10 +164,8 @@ def validate_profile(profile: Any) -> None:
 
 
 def profile_version(profile: dict[str, Any]) -> str:
-    """The declared version, else a hash of the profile, so any edit changes what an approval is bound to."""
-    if "version" in profile:
-        return str(profile["version"])
-    return approval_hash(profile)[:12]
+    """The declared version plus a hash of the profile's content, so any edit changes what an approval is bound to."""
+    return f"{profile.get('version', '')}:{approval_hash(profile)[:12]}"
 
 
 # --- Launch contract ------------------------------------------------------------
@@ -216,14 +224,26 @@ def launch_argv(
         disallowed += [tool for tool in WRITE_TOOLS if tool not in disallowed]
     if disallowed:
         argv += ["--disallowedTools", *disallowed]
+    for rule in extra_allowed:
+        # The flag splits on commas and spaces outside parentheses, so a stray bracket or comma adds a rule.
+        if not re.fullmatch(r"[A-Za-z]+\([^(),*]+\)", rule):
+            raise ValueError(f"a one-shot allow rule must name one exact call, not {rule!r}")
     # Last, because the flag takes every argument up to the next option.
     argv += ["--allowedTools", *profile["allowed_tools"], *extra_allowed]
-    for refused in ("--bare", "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--safe-mode"):
-        if refused in argv[3:]:
-            raise ValueError(f"refusing to launch with {refused}")
-    if "bypassPermissions" in argv:
-        raise ValueError("refusing to launch with bypassPermissions")
+    _check_argv(argv)
     return argv
+
+
+def _check_argv(argv: list[str]) -> None:
+    """Refuse an argv carrying any option that turns hooks or permissions off, wherever it sits."""
+    for i, arg in enumerate(argv):
+        if i == 2:
+            continue  # the prompt, already checked not to start with '-'
+        if arg.startswith(REFUSED_PREFIXES) or arg == "bypassPermissions":
+            raise ValueError(f"refusing to launch with {arg.split('=', 1)[0]}")
+    for flag, value in (("--permission-mode", "dontAsk"), ("--setting-sources", "user")):
+        if argv.count(flag) != 1 or argv[argv.index(flag) + 1] != value:
+            raise ValueError(f"{flag} must appear once, as {value}")
 
 
 def _fetches(profile: dict[str, Any]) -> bool:
@@ -239,6 +259,8 @@ def run_settings(profile: dict[str, Any]) -> dict[str, Any]:
             "autoAllowBashIfSandboxed": False,
             "allowUnsandboxedCommands": False,
             "network": {"allowedDomains": list(profile.get("allowed_domains", []))},
+            # A run's shell may not rewrite its own guard or the ledger that holds its asks.
+            "filesystem": {"denyWrite": [str(CLONE_ROOT), str(default_config().workbench_home)]},
         },
     }
 
@@ -251,12 +273,23 @@ def launch_env(
     chain_id: str | None,
     profile: dict | None = None,
     approved_sha256: str | None = None,
+    engine: str | None = None,
+    config: WorkbenchConfig | None = None,
 ) -> dict:
-    """The environment for a headless run: unattended mode on, provenance for the registry and guard events."""
+    """The environment for a headless run: unattended mode on, provenance for the registry and guard events.
+
+    engine is `claude --version` at launch, read here when not given; an approval is bound to it.
+    """
+    config = config or default_config()
+    config_dir = base.get("CLAUDE_CONFIG_DIR")
+    # guard_ready checked the hooks in config.claude_home; a run under another config dir may have none.
+    if config_dir and Path(config_dir).expanduser().resolve() != config.claude_home.expanduser().resolve():
+        raise ValueError(f"CLAUDE_CONFIG_DIR {config_dir} is not the checked Claude home {config.claude_home}")
     env = {key: value for key, value in base.items() if key not in HOOK_KILL_ENV}
     for key in ("AGENT_WORKBENCH_CUE_ID", "AGENT_WORKBENCH_CHAIN_ID", "AGENT_WORKBENCH_PROFILE",
-                "AGENT_WORKBENCH_PROFILE_VERSION", APPROVED_ENV):
+                "AGENT_WORKBENCH_PROFILE_VERSION", APPROVED_ENV, ENGINE_ENV):
         env.pop(key, None)
+    env[ENGINE_ENV] = engine if engine is not None else engine_version(base.get(CLAUDE_BIN_ENV))
     env.update({
         UNATTENDED_ENV: "1",
         "AGENT_WORKBENCH_RUN_ID": str(run_id),
@@ -277,6 +310,14 @@ def launch_env(
 
 def claude_bin(claude: str | None = None) -> str:
     return claude or os.environ.get(CLAUDE_BIN_ENV) or "claude"
+
+
+def resolved_bin(claude: str | None = None) -> str:
+    """The real path of the binary claude_bin names, so a probe and a launch can be compared."""
+    import shutil
+
+    name = claude_bin(claude)
+    return os.path.realpath(shutil.which(name) or name)
 
 
 def engine_version(claude: str | None = None) -> str:
@@ -316,6 +357,9 @@ def preflight(target_dir: Path, config: WorkbenchConfig | None = None) -> tuple[
     target = Path(target_dir).expanduser()
     if not target.is_dir():
         return False, f"{target} is not a directory"
+    for guarded in guarded_roots(config):
+        if within(guarded, target.resolve()) or within(target.resolve(), guarded):
+            return False, f"{target} overlaps {guarded}, which an unattended run may not write"
     ok, reason = _settings_valid(config.claude_home / "settings.json", user=True)
     if not ok:
         return False, reason
@@ -331,6 +375,29 @@ def preflight(target_dir: Path, config: WorkbenchConfig | None = None) -> tuple[
             if risky and reviewed.get(str(path.resolve())) != _file_sha(path):
                 return False, f"{path} sets {', '.join(risky)}, not reviewed (unattended-preflight --approve)"
     return True, "ok"
+
+
+def guarded_roots(config: WorkbenchConfig | None = None) -> list[Path]:
+    """The workbench clone and its state dir: an unattended run must not rewrite its own guard or ledger."""
+    config = config or default_config()
+    return [CLONE_ROOT.resolve(), config.workbench_home.expanduser().resolve()]
+
+
+def within(path: Path | str, root: Path | str) -> bool:
+    """path is root or under it, by file identity, so another spelling of root on a case-insensitive disk matches."""
+    try:
+        root_stat = os.stat(root)
+    except OSError:
+        folded, base = (os.path.normpath(str(each)).casefold() for each in (path, root))
+        return folded == base or folded.startswith(base + os.sep)
+    here = Path(os.path.realpath(path))
+    for folder in (here, *here.parents):
+        try:
+            if os.path.samestat(os.stat(folder), root_stat):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def approve_project_config(target_dir: Path, config: WorkbenchConfig | None = None) -> list[str]:
@@ -417,8 +484,12 @@ def _risky_parts(path: Path) -> list[str]:
     return [key for key in PROJECT_RISK_KEYS if data.get(key) not in (None, {}, [], "", False)]
 
 
-def guard_ready(config: WorkbenchConfig | None = None) -> tuple[bool, str]:
-    """True only when the guard hooks are installed and a probe saw them load under `claude -p` on this CLI version."""
+def guard_ready(config: WorkbenchConfig | None = None, *, claude: str | None = None) -> tuple[bool, str]:
+    """True only when the guard hooks are installed and a probe saw them load under `claude -p` on this binary.
+
+    claude is the binary the run will launch, else $AGENT_WORKBENCH_CLAUDE_BIN, else `claude` on PATH; the probe
+    must have run that same binary at its current version.
+    """
     config = config or default_config()
     settings = config.claude_home / "settings.json"
     ok, reason = _settings_valid(settings, user=True)
@@ -438,7 +509,12 @@ def guard_ready(config: WorkbenchConfig | None = None) -> tuple[bool, str]:
     probe = read_probe(config)
     if not probe:
         return False, "hooks have not been probed under claude -p (run_cli.py doctor --probe-hooks)"
-    version = engine_version()
+    binary = resolved_bin(claude)
+    if probe.get("claude") != binary:
+        return False, f"hook probe ran {probe.get('claude')!r}, the run would launch {binary!r}; probe that binary"
+    version = engine_version(claude)
+    if not version:
+        return False, f"cannot read {binary} --version; an approval could not be bound to the engine"
     if probe.get("claude_version") != version:
         return False, f"hook probe ran on claude {probe.get('claude_version')!r}, installed is {version!r}; probe again"
     if not probe.get("loads_under_p"):
@@ -506,6 +582,7 @@ def probe_hooks(config: WorkbenchConfig | None = None, claude: str | None = None
         events = _lines(project / "events.txt")
         words = _lines(marks)
     result = {
+        "claude": resolved_bin(claude),
         "claude_version": version,
         "checked_at": _now(),
         "loads_under_p": "SessionStart" in events,
@@ -591,78 +668,52 @@ def file_ask(
     chain_id: str | None = None,
     config: WorkbenchConfig | None = None,
 ) -> int:
-    """Open an ask in asks_pending and return its id; an open ask for the same (run, rule, cmd_sha256) is reused.
+    """Open an ask bound to approval_hash and return its id; an open ask for the same (run, rule, cmd_sha256) is reused."""
+    from . import asks
 
-    The interim store for the asks feature, which takes these rows over as they are.
-    """
-    if not why_human.strip():
-        raise ValueError("an ask needs why_human")
-    if default_action not in DEFAULT_ACTIONS:
-        raise ValueError(f"default_action must be one of {DEFAULT_ACTIONS}")
-    from .redaction import redact
-
-    dedupe = "\0".join((run_id or session_id or "", rule or "", cmd_sha256 or approval_hash))
-    conn = _ledger(config or default_config())
-    try:
-        with conn:
-            conn.execute(
-                "insert into asks_pending(created_at, source, run_id, session_id, cue_id, chain_id, rule, cmd_sha256, "
-                "question, why_human, default_action, approval_hash, action_json, status, dedupe) "
-                "values(?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?) on conflict(dedupe) do nothing",
-                (_now(), source, run_id, session_id, cue_id, chain_id, rule, cmd_sha256, redact(question), why_human,
-                 default_action, approval_hash, json.dumps(action, sort_keys=True) if action is not None else None, dedupe),
-            )
-            return conn.execute("select id from asks_pending where dedupe=?", (dedupe,)).fetchall()[0][0]
-    finally:
-        conn.close()
+    return asks.file_guard(
+        question, why_human, default_action, approval_hash, action=action, source=source, rule=rule,
+        cmd_sha256=cmd_sha256, run_id=run_id, session_id=session_id, cue_id=cue_id, chain_id=chain_id, config=config,
+    )
 
 
 def get_ask(ask_id: int, config: WorkbenchConfig | None = None) -> dict[str, Any] | None:
-    conn = _ledger(config or default_config())
-    conn.row_factory = sqlite3.Row
-    try:
-        row = conn.execute("select * from asks_pending where id=?", (ask_id,)).fetchone()
-    finally:
-        conn.close()
-    return dict(row) if row else None
+    from . import asks
+
+    return asks.get(ask_id, config)
 
 
 def answer_ask(ask_id: int, approve: bool, config: WorkbenchConfig | None = None) -> bool:
-    """Record a human's answer to an open ask."""
-    conn = _ledger(config or default_config())
+    """Record a human's approval or rejection from the CLI; False when the ask is not open."""
+    import getpass
+
+    from . import asks
+
     try:
-        with conn:
-            return bool(conn.execute(
-                "update asks_pending set status=?, answered_at=? where id=? and status='open'",
-                ("approved" if approve else "rejected", _now(), ask_id),
-            ).rowcount)
-    finally:
-        conn.close()
+        asks.answer(ask_id, None, by=getpass.getuser(), via="cli", approve=approve, config=config)
+    except asks.AskError:
+        return False
+    return True
 
 
 def verify_approval(ask_id: int, action: dict, config: WorkbenchConfig | None = None) -> tuple[bool, int]:
-    """(True, ask_id) when the approved ask covers exactly this action; otherwise (False, id of the ask to wait on).
+    """(True, ask_id) the one time an approved ask covers exactly this action; otherwise (False, id of the ask to wait on).
 
-    A changed action voids the approval and files a new ask for what would run now.
+    A changed action, or an approval already used, files a new ask for what would run now.
     """
+    from . import asks
+
     config = config or default_config()
-    ask = get_ask(ask_id, config)
-    if ask is None:
-        raise ValueError(f"no ask {ask_id}")
-    if ask["status"] != "approved":
-        return False, ask_id
     digest = approval_hash(action)
-    if digest == ask["approval_hash"]:
+    verdict = asks.approval(ask_id, digest, config)
+    if verdict == "ok":
         return True, ask_id
-    conn = _ledger(config)
-    try:
-        with conn:
-            conn.execute("update asks_pending set status='void', dedupe=null where id=?", (ask_id,))
-    finally:
-        conn.close()
+    if verdict in ("open", "rejected"):
+        return False, ask_id
+    ask = asks._stored(ask_id, config)
     new_id = file_ask(
         ask["question"], ask["why_human"], ask["default_action"], digest, action=action, source=ask["source"],
-        rule=ask["rule"], cmd_sha256=ask["cmd_sha256"], run_id=ask["run_id"], session_id=ask["session_id"],
+        rule=ask["rule"], cmd_sha256=ask["cmd_sha256"], run_id=ask["run_id"], session_id=ask["asked_session_id"],
         cue_id=ask["cue_id"], chain_id=ask["chain_id"], config=config,
     )
     return False, new_id
@@ -679,25 +730,42 @@ def approved_resume(
     run_id: str,
     cue_id: int | None,
     chain_id: str | None,
-    claude: str = "claude",
+    target_dir: Path,
+    claude: str | None = None,
     config: WorkbenchConfig | None = None,
 ) -> dict[str, Any]:
-    """argv and env to resume a run with one approved Bash command, or the ask to wait on when the approval is void."""
-    ok, current = verify_approval(ask_id, action, config)
-    if not ok:
-        return {"ok": False, "ask_id": current}
+    """argv and env to resume a run with one approved Bash command, or why it cannot resume.
+
+    The approval is spent here, in asks.approval, so it resumes one run once.
+    """
+    config = config or default_config()
     command = action.get("command")
     if action.get("tool") != "Bash" or not isinstance(command, str) or not command:
         raise ValueError("only a Bash command can be resumed with a one-shot approval")
-    prompt = f"Yes, run {command} — approved as ask {ask_id}. Run it once, exactly as written, then carry on."
-    return {
-        "ok": True,
-        "ask_id": ask_id,
-        "argv": launch_argv(profile, prompt, model=model, session_id=session_id, claude=claude, resume=True,
-                            extra_allowed=(f"Bash({command})",)),
-        "env": launch_env(base_env, run_id=run_id, cue_id=cue_id, chain_id=chain_id, profile=profile,
-                          approved_sha256=hashlib.sha256(command.encode()).hexdigest()),
-    }
+    if "*" in command:
+        raise ValueError("a command holding '*' would be a wildcard allow rule; it cannot be approved one-shot")
+    if re.search(r"[(),]", command):
+        raise ValueError("a command holding '(', ')' or ',' would split into several allow rules")
+    for check in (lambda: guard_ready(config, claude=claude), lambda: preflight(target_dir, config)):
+        ready, reason = check()
+        if not ready:
+            return {"ok": False, "ask_id": ask_id, "reason": reason}
+    engine = engine_version(claude)
+    if not engine:
+        return {"ok": False, "ask_id": ask_id, "reason": "cannot read claude --version to bind the approval"}
+    # The approval binds to what this launch runs under, whatever the caller's copy of the action says.
+    action = {**action, "profile": str(profile.get("name", "")), "profile_version": profile_version(profile),
+              "engine": engine}
+    argv = launch_argv(profile, f"Yes, run {command} — approved as ask {ask_id}. Run it once, exactly as written, then carry on.",
+                       model=model, session_id=session_id, claude=resolved_bin(claude), resume=True,
+                       extra_allowed=(f"Bash({command})",))
+    env = launch_env(base_env, run_id=run_id, cue_id=cue_id, chain_id=chain_id, profile=profile,
+                     approved_sha256=hashlib.sha256(command.encode()).hexdigest(), engine=engine, config=config)
+    # Spent last, once every check has passed and the launch is built.
+    ok, current = verify_approval(ask_id, action, config)
+    if not ok:
+        return {"ok": False, "ask_id": current, "reason": "not approved for this action"}
+    return {"ok": True, "ask_id": ask_id, "argv": argv, "env": env}
 
 
 # --- Guard decisions (called from the hooks) ------------------------------------------
@@ -711,6 +779,7 @@ def guarded_action(payload: dict[str, Any]) -> dict[str, Any]:
            else {"input": payload.get("tool_input")}),
         "profile": os.environ.get("AGENT_WORKBENCH_PROFILE", ""),
         "profile_version": os.environ.get("AGENT_WORKBENCH_PROFILE_VERSION", ""),
+        "engine": os.environ.get(ENGINE_ENV, ""),
     }
 
 
@@ -723,13 +792,17 @@ def unattended_deny(
     """
     config = config or default_config()
     action = guarded_action(payload)
-    tool_input = payload.get("tool_input") or {}
-    subject = tool_input.get("command") if isinstance(tool_input.get("command"), str) else json.dumps(tool_input, sort_keys=True)
+    tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+    full = tool_input.get("command") if isinstance(tool_input.get("command"), str) else json.dumps(tool_input, sort_keys=True)
+    # The question names a command or a path, never the content a Write or Edit carries.
+    subject = full if payload.get("tool_name") == "Bash" else next(
+        (str(tool_input[key]) for key in ("file_path", "notebook_path", "path", "url") if tool_input.get(key)), ""
+    )
     run_id = os.environ.get("AGENT_WORKBENCH_RUN_ID") or None
     try:
         ask_id = file_ask(
-            f"{payload.get('tool_name')}: {subject}", why, "skip", approval_hash(action), action=action, rule=rule,
-            cmd_sha256=hashlib.sha256(subject.encode()).hexdigest(), run_id=run_id,
+            f"{payload.get('tool_name')}: {subject}".rstrip(": "), why, "skip", approval_hash(action), action=action,
+            rule=rule, cmd_sha256=hashlib.sha256(full.encode()).hexdigest(), run_id=run_id,
             session_id=payload.get("session_id") if isinstance(payload.get("session_id"), str) else None,
             cue_id=os.environ.get("AGENT_WORKBENCH_CUE_ID"), chain_id=os.environ.get("AGENT_WORKBENCH_CHAIN_ID"),
             config=config,
@@ -754,13 +827,6 @@ def unattended_deny(
         output["continue"] = False
         output["stopReason"] = f"Run ended after {denials} refused calls; the asks wait for a human."
     return output
-
-
-def fail_closed_output(event: str, error: BaseException) -> dict[str, Any]:
-    reason = f"agent-workbench guard failed in an unattended run ({type(error).__name__}), so the call is refused."
-    if event == "PermissionRequest":
-        return {"hookSpecificOutput": {"hookEventName": event, "decision": {"behavior": "deny", "message": reason}}}
-    return {"hookSpecificOutput": {"hookEventName": event, "permissionDecision": "deny", "permissionDecisionReason": reason}}
 
 
 def run_denials(run_id: str | None, config: WorkbenchConfig | None = None) -> int:
@@ -799,8 +865,11 @@ def bump(scope: str, key: str, window_s: float | None = None, config: WorkbenchC
     """Count one more use of key in scope and return the count; a window restarts the count once it has passed."""
     now = time.time()
     conn = _ledger(config or default_config())
+    conn.isolation_level = None
     try:
-        with conn:
+        # The write lock is taken before the read, so two hooks counting at once cannot both read the same count.
+        conn.execute("begin immediate")
+        try:
             row = conn.execute(
                 "select window_start, count from guard_counters where scope=? and key=?", (scope, key)
             ).fetchall()
@@ -813,7 +882,11 @@ def bump(scope: str, key: str, window_s: float | None = None, config: WorkbenchC
                     "insert or replace into guard_counters(scope, key, window_start, count) values(?,?,?,1)",
                     (scope, key, now),
                 )
-            return count
+            conn.execute("commit")
+        except BaseException:
+            conn.execute("rollback")
+            raise
+        return count
     finally:
         conn.close()
 
@@ -845,81 +918,298 @@ def crew_conflict(
 
 
 _SEGMENT = r"[^;&|\n]*"
+# A raw-text backstop to the parsed checks below; it also catches these inside quoted strings.
 DESTRUCTIVE_PATTERNS = (
     ("destructive:git-force-push", re.compile(
         rf"\bgit\b{_SEGMENT}\bpush\b{_SEGMENT}(\s(--force|--force-with-lease|--force-if-includes)\b|\s-[a-zA-Z]*f\b|\s\+[^\s;&|]+)")),
     ("destructive:git-reset-hard", re.compile(rf"\bgit\b{_SEGMENT}\breset\b{_SEGMENT}\s--hard\b")),
     ("destructive:no-verify", re.compile(rf"\bgit\b{_SEGMENT}\s--no-verify\b")),
-    ("destructive:drop-table", re.compile(r"\bdrop\s+table\b", re.IGNORECASE)),
     ("destructive:kubectl-delete", re.compile(rf"\bkubectl\b{_SEGMENT}\sdelete\b")),
     ("destructive:terraform-destroy", re.compile(rf"\bterraform\b{_SEGMENT}\sdestroy\b")),
 )
+# Git reads config, hooks and aliases included, from these as well as from -c.
+GIT_CONFIG_ENV = re.compile(r"\bGIT_CONFIG_(PARAMETERS|COUNT|GLOBAL|SYSTEM|KEY_\w+|VALUE_\w+)\b")
+DROP_TABLE = re.compile(r"\bdrop\s+table\b", re.IGNORECASE)
+SHELL_KEYWORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "case", "esac", "!", "{", "}", "time"}
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+# Commands that run another command, with the options of theirs that take a value.
+WRAPPERS = {
+    "sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T", "--user", "--group", "--chdir", "--prompt"},
+    "doas": {"-u", "-C"},
+    "env": {"-u", "-C", "-S", "--unset", "--chdir", "--split-string"},
+    "command": set(),
+    "exec": {"-a"},
+    "nice": {"-n", "--adjustment"},
+    "timeout": {"-s", "-k", "--signal", "--kill-after"},
+    "nohup": set(),
+    "stdbuf": {"-i", "-o", "-e"},
+    "xargs": {"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "--max-args", "--max-procs", "--delimiter", "--arg-file"},
+}
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 
 
 def destructive_rule(command: str, cwd: str, home: str | None = None) -> str | None:
     """The built-in destructive rule a command trips in an unattended run, or None."""
+    home = home or os.path.expanduser("~")
     for rule, pattern in DESTRUCTIVE_PATTERNS:
         if pattern.search(command):
             return rule
-    if _rm_outside(command, cwd, home or os.path.expanduser("~")):
-        return "destructive:rm-outside-cwd"
+    if GIT_CONFIG_ENV.search(command):
+        return "destructive:git-config-env"
+    # SQL comments can split the keywords: DROP/**/TABLE.
+    if DROP_TABLE.search(re.sub(r"/\*.*?\*/", " ", command, flags=re.S)) or DROP_TABLE.search(
+        re.sub(r"--[^\n]*", " ", re.sub(r"/\*.*?\*/", " ", command, flags=re.S))
+    ):
+        return "destructive:drop-table"
+    base = os.path.realpath(cwd or os.getcwd())
+    for words in _commands(command):
+        rule = _destructive_words(words, base, home)
+        if rule:
+            return rule
     return None
 
 
-def _words(command: str) -> list[list[str]]:
-    """Each simple command's words, with the body of `sh -c '...'` and similar parsed as its own command."""
-    found = []
-    for segment in re.split(r"&&|\|\||[;|&\n]|\$\(|`", command):
-        try:
-            words = shlex.split(segment)
-        except ValueError:
-            words = segment.split()
-        found.append(words)
-        for word in words:
-            if " " in word and word.strip() != segment.strip():
-                found.extend(_words(word))
+def _commands(command: str, depth: int = 0) -> list[list[str]]:
+    """Each simple command's words with wrappers, keywords and assignments removed; `sh -c`, eval and find -exec nest."""
+    text, inner = _substitutions(command)
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        tokens = text.split()
+    found: list[list[str]] = []
+    current: list[str] = []
+    for token in tokens + [";"]:
+        if token and all(char in "();<>|&" for char in token):
+            if current:
+                found.extend(_unwrap(current, depth))
+            current = []
+        else:
+            current.append(token)
+    if depth <= 4:
+        for script in inner:
+            found.extend(_commands(script, depth + 1))
     return found
 
 
-def _rm_outside(command: str, cwd: str, home: str) -> bool:
-    base = os.path.realpath(cwd or os.getcwd())
-    for words in _words(command):
-        while words and (words[0] in ("sudo", "command", "exec", "nohup", "env", "xargs") or "=" in words[0]):
+def _substitutions(command: str) -> tuple[str, list[str]]:
+    """command with each $(...), `...`, <(...) and >(...) replaced by a "$" word, and the scripts they held.
+
+    The "$" word stands for output not known before it runs, so in command position it is an unknown command.
+    """
+    outer: list[str] = []
+    inner: list[str] = []
+    i = 0
+    while i < len(command):
+        if command[i] == "`":
+            end = command.find("`", i + 1)
+            end = len(command) if end < 0 else end
+            inner.append(command[i + 1:end])
+            outer.append("$")
+            i = end + 1
+        elif command[i] in "$<>" and command[i + 1:i + 2] == "(":
+            level, j = 1, i + 2
+            while j < len(command) and level:
+                level += {"(": 1, ")": -1}.get(command[j], 0)
+                j += 1
+            inner.append(command[i + 2:j - 1] if not level else command[i + 2:])
+            outer.append("$")
+            i = j
+        else:
+            outer.append(command[i])
+            i += 1
+    return "".join(outer), inner
+
+
+def _unwrap(words: list[str], depth: int) -> list[list[str]]:
+    from_stdin = False
+    while words:
+        if words[0] in SHELL_KEYWORDS or ASSIGNMENT.fullmatch(words[0]):
             words = words[1:]
-        if not words or os.path.basename(words[0]) != "rm":
             continue
-        flags = "".join(word[1:] for word in words[1:] if word.startswith("-") and not word.startswith("--"))
-        long = {word for word in words[1:] if word.startswith("--")}
-        recursive = "r" in flags or "R" in flags or "--recursive" in long
-        force = "f" in flags or "--force" in long
-        if not (recursive and force):
+        if words[0] == "function":
+            words = words[2:]
             continue
-        for target in (word for word in words[1:] if not word.startswith("-")):
-            if "$" in target or "`" in target:
-                return True
-            expanded = os.path.expanduser(target.replace("~", home, 1) if target.startswith("~") else target)
-            path = os.path.normpath(os.path.join(base, expanded))
-            if path == base or not path.startswith(base + os.sep):
-                return True
-    return False
+        name = os.path.basename(words[0])
+        if name not in WRAPPERS:
+            break
+        valued = WRAPPERS[name]
+        from_stdin = from_stdin or name == "xargs"
+        words = words[1:]
+        while words and words[0].startswith("-") and words[0] != "-":
+            option = words.pop(0)
+            if option == "--":
+                break
+            split = re.fullmatch(r"-[i0v]*S(.*)", option, re.S)
+            if name == "env" and (split or _long(option, "--split-string", 3)):
+                value = split.group(1) if split else option.split("=", 1)[1] if "=" in option else ""
+                words = _split(value or (words.pop(0) if words else "")) + words
+                continue
+            if option in valued and words:
+                words.pop(0)
+        if name == "timeout" and words:
+            words = words[1:]  # the duration
+    if not words:
+        return []
+    if from_stdin:
+        # xargs adds arguments read from stdin; {} stands for them, as it does under find -exec.
+        words = [*words, "{}"]
+    found = [[os.path.basename(words[0]), *words[1:]]]
+    if depth > 4:
+        return found
+    name, args = found[0][0], found[0][1:]
+    if name in SHELLS:
+        for i, arg in enumerate(args):
+            if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", arg):
+                script = [word for word in args[i + 1:] if word != "--"][:1]
+                found.extend(_commands(script[0], depth + 1) if script else [])
+                break
+    elif name == "eval":
+        found.extend(_commands(" ".join(args), depth + 1))
+    elif name == "find":
+        for i, arg in enumerate(args):
+            if arg in ("-exec", "-execdir", "-ok", "-okdir"):
+                inner = [word for word in args[i + 1:] if word not in (";", "+")]
+                found.extend(_unwrap(inner, depth + 1))
+    return found
+
+
+def _split(text: str) -> list[str]:
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
+
+
+def _norm(arg: str, base: str, home: str) -> str:
+    """An argument as an absolute path: ~ and $HOME expanded, dots and repeated slashes folded."""
+    if arg == "~" or arg.startswith("~/"):
+        arg = home + arg[1:]
+    elif arg.startswith("~"):
+        arg = os.path.expanduser(arg)
+    for var in ("${HOME}", "$HOME"):
+        if arg.startswith(var):
+            arg = home + arg[len(var):]
+    path = os.path.normpath(os.path.join(base, arg))
+    return "/" + path.lstrip("/") if path.startswith("/") else path
+
+
+def _long(arg: str, option: str, shortest: int) -> bool:
+    """arg is option or an abbreviation of it at least shortest characters long, as GNU and git accept."""
+    name = arg.split("=", 1)[0]
+    return name.startswith("--") and len(name) >= shortest and option.startswith(name)
+
+
+def _short(arg: str, letter: str) -> bool:
+    return bool(re.fullmatch(rf"-[a-zA-Z]*{letter}[a-zA-Z]*", arg))
+
+
+def _destructive_words(words: list[str], base: str, home: str, depth: int = 0) -> str | None:
+    name, args = words[0], words[1:]
+    if "$" in name:
+        return "destructive:unknown-command"
+    if name == "rm" and _rm_outside(args, base, home):
+        return "destructive:rm-outside-cwd"
+    if name == "find" and "-delete" in args and _find_outside(args, base, home):
+        return "destructive:find-delete-outside-cwd"
+    if name == "git":
+        aliases = {}
+        while args and args[0].startswith("-"):
+            option = args.pop(0)
+            if option.startswith("--config-env"):
+                return "destructive:git-config-env"
+            if option == "-c" and args:
+                key, _, value = args[0].partition("=")
+                if key.casefold() == "core.hookspath":
+                    return "destructive:no-verify"
+                if key.casefold() == "include.path" or re.fullmatch(r"includeif\..*\.path", key.casefold()):
+                    return "destructive:git-config-env"
+                if key.casefold().startswith("alias."):
+                    aliases[key[len("alias."):].casefold()] = value
+            if option in ("-C", "-c", "--git-dir", "--work-tree", "--namespace") and args:
+                args.pop(0)
+        if not args:
+            return None
+        sub, rest = args[0], args[1:]
+        alias = aliases.get(sub.casefold())
+        if alias is not None and depth < 4:
+            if not alias.startswith("!"):
+                return _destructive_words(["git", *_split(alias), *rest], base, home, depth + 1)
+            for inner in _commands(alias[1:]):
+                rule = _destructive_words(inner, base, home, depth + 1)
+                if rule:
+                    return rule
+            return None
+        if any(_long(arg, "--no-verify", 6) for arg in rest) or (sub == "commit" and any(_short(a, "n") for a in rest)):
+            return "destructive:no-verify"
+        if sub == "push" and any(
+            _long(arg, "--force", 4) or _long(arg, "--force-with-lease", 4) or _long(arg, "--force-if-includes", 4)
+            or _short(arg, "f") or (arg.startswith("+") and len(arg) > 1)
+            for arg in rest
+        ):
+            return "destructive:git-force-push"
+        if sub == "reset" and any(_long(arg, "--hard", 4) for arg in rest):
+            return "destructive:git-reset-hard"
+    if name == "kubectl" and "delete" in args:
+        return "destructive:kubectl-delete"
+    if name == "terraform" and (
+        "destroy" in args or ("apply" in args and any(arg.split("=", 1)[0] in ("-destroy", "--destroy") for arg in args))
+    ):
+        return "destructive:terraform-destroy"
+    return None
+
+
+def _rm_outside(args: list[str], base: str, home: str) -> bool:
+    options, targets, ended = [], [], False
+    for arg in args:
+        if ended or not arg.startswith("-") or arg == "-":
+            targets.append(arg)
+        elif arg == "--":
+            ended = True
+        else:
+            options.append(arg)
+    recursive = any(_short(o, "[rR]") or _long(o, "--recursive", 5) for o in options)
+    force = any(_short(o, "f") or _long(o, "--force", 4) for o in options)
+    if not (recursive and force):
+        return False
+    return any(_outside(target, base, home) for target in targets)
+
+
+def _find_outside(args: list[str], base: str, home: str) -> bool:
+    """A starting point of find, which come after its -H/-L/-P/-D/-O options, lies outside base."""
+    while args and re.fullmatch(r"-[HLP]|-D|-O\d*", args[0]):
+        args = args[2:] if args[0] == "-D" else args[1:]
+    starts = []
+    for arg in args:
+        if arg[:1] in ("-", "(", "!"):
+            break
+        starts.append(arg)
+    return any(_outside(start, base, home) and _norm(start, base, home) != base for start in starts)
+
+
+def _outside(target: str, base: str, home: str) -> bool:
+    """target is not strictly inside base, or cannot be known before it runs."""
+    if "`" in target or "{}" in target or "$" in target.replace("${HOME}", "").replace("$HOME", ""):
+        return True
+    path = _norm(target, base, home)
+    return path == base or not path.startswith(base.rstrip("/") + "/")
 
 
 def broad_scan(command: str, home: str | None = None) -> bool:
     """find rooted at / or home, or a recursive grep rooted there."""
     home = os.path.normpath(home or os.path.expanduser("~"))
-    roots = {"/", "~", "~/", "$HOME", "${HOME}", "$HOME/", "${HOME}/"}
-    roots |= {path + suffix for path in (home, os.path.realpath(home)) for suffix in ("", "/")}
-    for words in _words(command):
-        if not words:
-            continue
-        name = os.path.basename(words[0])
-        args = words[1:]
-        if name == "find" and any(arg in roots for arg in args if not arg.startswith("-")):
+    roots = {"/", home, os.path.realpath(home)}
+    base = os.getcwd()
+    for words in _commands(command):
+        name, args = words[0], words[1:]
+        paths = [_norm(arg, base, home) for arg in args if not arg.startswith("-") and arg not in ("(", "!")]
+        if name == "find" and any(path in roots for path in paths):
             return True
         recursive = name == "rg" or (name in ("grep", "egrep", "fgrep") and any(
-            arg == "--recursive" or re.fullmatch(r"-[a-zA-Z]*[rR][a-zA-Z]*", arg) for arg in args
+            _long(arg, "--recursive", 5) or _short(arg, "[rR]") for arg in args
         ))
-        if recursive and any(arg in roots for arg in args if not arg.startswith("-")):
+        if recursive and any(path in roots for path in paths):
             return True
     return False
 

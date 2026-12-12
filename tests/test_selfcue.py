@@ -618,7 +618,7 @@ class SubagentCapTests(UnattendedCase):
         out = self._hook(CREW_GUARD, payload, env)["hookSpecificOutput"]
         self.assertEqual(out["permissionDecision"], "deny")
         self.assertIn("0 of its 0 subagent spawns", out["permissionDecisionReason"])
-        self.assertEqual(self._rows("asks_pending")[0]["rule"], subagent_caps.RULE)
+        self.assertEqual(self._asks()[0]["rule"], subagent_caps.RULE)
         self.assertIsNone(self._hook(CREW_GUARD, payload, {**self.run_env, "AGENT_WORKBENCH_PROFILE": "default"}))
 
     def test_a_run_with_no_profile_is_refused_a_spawn(self) -> None:
