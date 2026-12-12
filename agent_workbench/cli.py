@@ -20,6 +20,7 @@ from .reminders import notify_due, reminder_brief
 from .repo_state import repo_state
 from .rules import context_view, forget_rule, record_surfaced, remember_rule, repair_rules, rule_feedback, rules_in_force
 from .scanners import doctor_report, format_report, mcp_health, report_json
+from .unattended import approve_project_config, guard_ready, preflight, probe_hooks, self_update
 from .util import dump_json
 from .work_sources import work_sources_status
 
@@ -33,6 +34,10 @@ def main(argv: list[str] | None = None) -> int:
     doctor = sub.add_parser("doctor", help="Run local setup diagnostics")
     doctor.add_argument("--all", action="store_true", help="Kept for readability; doctor scans all MVP rules by default")
     doctor.add_argument("--json", action="store_true")
+    doctor.add_argument(
+        "--probe-hooks", action="store_true",
+        help="Start a short headless claude session to check the guard hooks load and reload (spends two turns)",
+    )
 
     mcp = sub.add_parser("mcp-check", help="Check MCP config health")
     mcp.add_argument("--json", action="store_true")
@@ -266,6 +271,15 @@ def main(argv: list[str] | None = None) -> int:
     health_cmd.add_argument("--weekly", action="store_true", help="Add the weekly checks: injected hook blocks and doc paths")
     health_cmd.add_argument("--json", action="store_true")
 
+    sub.add_parser(
+        "self-update", help="Fast-forward the workbench unless an unattended run is live (used by the SessionStart hook)"
+    )
+    preflight_cmd = sub.add_parser(
+        "unattended-preflight", help="Can an unattended run start in DIR: guard hooks ready, project settings reviewed"
+    )
+    preflight_cmd.add_argument("dir")
+    preflight_cmd.add_argument("--approve", action="store_true", help="Record DIR's project settings as reviewed")
+
     guard_cmd = sub.add_parser("guard-report", help="Guard decisions per rule for 24 h and 7 d, and sessions running stale or unguarded hooks")
     guard_cmd.add_argument("--json", action="store_true")
 
@@ -293,6 +307,8 @@ def main(argv: list[str] | None = None) -> int:
     config = WorkbenchConfig(repo_root=Path(args.repo_root).expanduser(), projects_root=Path(args.projects_root).expanduser())
 
     if args.command == "doctor":
+        if args.probe_hooks:
+            probe_hooks(config)
         report = doctor_report(config)
         print(report_json(report) if args.json else format_report(report))
     elif args.command == "mcp-check":
@@ -460,6 +476,15 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "brain-health":
         report = brain_health(checks=args.check or (WEEKLY_CHECKS if args.weekly else None))
         print(dump_json(report) if args.json else _format_health(report))
+    elif args.command == "self-update":
+        print(dump_json(self_update(config)))
+    elif args.command == "unattended-preflight":
+        if args.approve:
+            print(dump_json({"approved": approve_project_config(Path(args.dir), config)}))
+        ready, reason = guard_ready(config)
+        ok, why = preflight(Path(args.dir), config) if ready else (False, reason)
+        print(dump_json({"ok": ok, "reason": why}))
+        return 0 if ok else 1
     elif args.command == "guard-report":
         report = guard_report(config)
         print(dump_json(report) if args.json else _format_guard_report(report))

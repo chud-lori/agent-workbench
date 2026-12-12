@@ -36,6 +36,7 @@ SESSION_COLUMNS = {
     "workbench_sha": "text", "fp_start": "text",
     "state": "text", "state_detail": "text", "state_at": "text", "last_pass_at": "text",
     "limit_until": "text", "ended_at": "text", "end_reason": "text",
+    "mode": "text", "guard_stale": "text",
 }
 EVENTS_SCHEMA = (
     "create table if not exists session_events("
@@ -101,6 +102,7 @@ def register_session(
         "account": _account(),
         "workbench_sha": _git(CLONE_ROOT, "rev-parse", "HEAD") or None,
         **{column: os.environ.get(name) or None for column, name in LAUNCH_ENV.items()},
+        "mode": "unattended" if os.environ.get("AGENT_WORKBENCH_UNATTENDED") == "1" else "interactive",
     }
     if not fields["host_kind"] and os.environ.get("TMUX"):
         fields["host_kind"] = "tmux"
@@ -116,8 +118,8 @@ def register_session(
             )
             source = _text(payload.get("source")) or "startup"
             changed = conn.execute(
-                "update sessions set state='registered', state_detail=?, state_at=?, ended_at=null, end_reason=null "
-                "where session_id=? and (? or state is null)",
+                "update sessions set state='registered', state_detail=?, state_at=?, ended_at=null, end_reason=null, "
+                "guard_stale=null where session_id=? and (? or state is null)",
                 (source, started_at, session_id, source != "compact"),
             ).rowcount
             if changed:
@@ -332,6 +334,22 @@ def mark_stuck(session_id: str, detail: str, config: WorkbenchConfig | None = No
     return bool(changed)
 
 
+def set_guard_stale(session_ids: list[str], config: WorkbenchConfig | None = None) -> None:
+    """Flag sessions that loaded guard hooks older than the installed ones; their next start clears it."""
+    config = config or default_config()
+    at = _stamp(time.time())
+    conn = _open_sessions(config)
+    try:
+        with conn:
+            for session_id in session_ids:
+                if conn.execute(
+                    "update sessions set guard_stale=? where session_id=? and guard_stale is null", (at, session_id)
+                ).rowcount:
+                    _log(conn, session_id, at, "guard", "guard_stale: hooks changed since start")
+    finally:
+        conn.close()
+
+
 def session_states(
     config: WorkbenchConfig | None = None, start_timeout_s: int = START_TIMEOUT_S, include_ended: bool = False
 ) -> list[dict[str, Any]]:
@@ -407,6 +425,9 @@ def _open_sessions(config: WorkbenchConfig) -> sqlite3.Connection:
                 raise
         conn.execute("pragma busy_timeout=5000")
     conn.execute(SESSIONS_SCHEMA)
+    from .unattended import private
+
+    private(ledger_path(config))
     conn.execute(EVENTS_SCHEMA)
     conn.execute(USAGE_SCHEMA)
     conn.execute(USAGE_LATEST_SCHEMA)

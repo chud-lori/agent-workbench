@@ -282,7 +282,11 @@ def doctor_report(config: WorkbenchConfig | None = None) -> dict[str, Any]:
     counts: dict[str, int] = {}
     for item in findings:
         counts[item["severity"]] = counts.get(item["severity"], 0) + 1
-    return {"summary": counts, "findings": findings}
+    from .unattended import guard_ready, read_probe
+
+    ready, reason = guard_ready(config)
+    unattended = {"guard_ready": ready, "reason": reason, "hook_probe": read_probe(config)}
+    return {"summary": counts, "findings": findings, "unattended": unattended}
 
 
 def format_report(report: dict[str, Any]) -> str:
@@ -301,6 +305,16 @@ def format_report(report: dict[str, Any]) -> str:
         lines.append(f"  {loc}")
         lines.append(f"  {item['detail']}")
         lines.append(f"  Suggestion: {item['suggestion']}")
+    unattended = report.get("unattended")
+    if unattended:
+        probe = unattended.get("hook_probe") or {}
+        lines.append("")
+        lines.append(f"Unattended runs: {'ready' if unattended['guard_ready'] else 'not ready: ' + unattended['reason']}")
+        if probe:
+            lines.append(
+                f"  Hook probe on claude {probe.get('claude_version') or '?'} at {probe.get('checked_at')}: "
+                f"load under -p {probe.get('loads_under_p')}, reload mid-session {probe.get('hot_reload')}"
+            )
     return "\n".join(lines)
 
 

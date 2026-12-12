@@ -25,11 +25,12 @@ class InstallHooksTests(unittest.TestCase):
     def test_fresh_install_wires_every_hook(self) -> None:
         # A claude that cannot run installs everything, whatever version this machine has.
         changes = install_hooks.install(self.settings, claude=str(Path(self.tmp.name) / "missing"))
-        self.assertEqual(len(changes), 9)
+        self.assertEqual(len(changes), len(install_hooks.HOOK_SPECS))
         cfg = self.read()
         self.assertEqual(
             set(cfg["hooks"]),
-            {"SessionStart", "UserPromptSubmit", "Stop", "PreToolUse", "PostToolUse", "SubagentStart", "PostModelSwitch", "ConfigChange"},
+            {"SessionStart", "UserPromptSubmit", "Stop", "PreToolUse", "PostToolUse", "SubagentStart", "PostModelSwitch",
+             "ConfigChange", "PermissionRequest"},
         )
         self.assertIn("harness/hooks/model-switch.sh", cfg["hooks"]["PostModelSwitch"][0]["hooks"][0]["command"])
         session = cfg["hooks"]["SessionStart"][0]
@@ -109,6 +110,8 @@ class InstallHooksTests(unittest.TestCase):
                 ("UserPromptSubmit", None, "prompt-recall.sh"),
                 ("Stop", None, "stop-memory-checkpoint.sh"),
                 ("PreToolUse", "Bash", "pretooluse-guard.sh"),
+                ("PreToolUse", "Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob", "crew-guard.sh"),
+                ("PermissionRequest", None, "permission-request.sh"),
                 ("PreToolUse", "Agent", "subagent-recall.sh"),
                 ("PostToolUse", "Edit|Write|MultiEdit|NotebookEdit", "claim-edit.sh"),
                 ("SubagentStart", None, "subagent-recall.sh"),
@@ -127,7 +130,8 @@ class InstallHooksTests(unittest.TestCase):
         self.assertEqual(len(changes), len(install_hooks.HOOK_SPECS) + len(install_hooks.CREW_HOOK_SPECS) + 1)
         cfg = self.read()
         for event in ("PermissionRequest", "Notification", "StopFailure", "SessionEnd"):
-            self.assertIn("harness/hooks/session-state.sh", cfg["hooks"][event][0]["hooks"][0]["command"])
+            commands = [hook["command"] for entry in cfg["hooks"][event] for hook in entry["hooks"]]
+            self.assertTrue(any("harness/hooks/session-state.sh" in command for command in commands), event)
         self.assertEqual(len(cfg["hooks"]["Stop"]), 2)
         ask = [e for e in cfg["hooks"]["PreToolUse"] if e.get("matcher") == "AskUserQuestion"]
         self.assertEqual(len(ask), 1)

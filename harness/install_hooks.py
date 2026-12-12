@@ -32,6 +32,8 @@ HOOK_SPECS = [
     ("UserPromptSubmit", None, "prompt-recall.sh", 10, "Recalling brain notes"),
     ("Stop", None, "stop-memory-checkpoint.sh", 10, "Memory checkpoint"),
     ("PreToolUse", "Bash", "pretooluse-guard.sh", 10, "Guard check"),
+    ("PreToolUse", "Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob", "crew-guard.sh", 10, "Crew guard check"),
+    ("PermissionRequest", None, "permission-request.sh", 10, "Filing an ask for a human"),
     ("PreToolUse", "Agent", "subagent-recall.sh", 10, "Stashing subagent prompt"),
     ("PostToolUse", "Edit|Write|MultiEdit|NotebookEdit", "claim-edit.sh", 10, "Claiming edited file"),
     ("SubagentStart", None, "subagent-recall.sh", 10, "Recalling brain notes for subagent"),

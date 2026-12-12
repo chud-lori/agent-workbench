@@ -27,6 +27,7 @@ DETAIL_CHARS = 120
 MARK_START = "<!-- agent-workbench:start -->"
 MARK_END = "<!-- agent-workbench:end -->"
 GAPS_FILE = "guard-telemetry-gaps"
+LAUNCH_IDS = {"run_id": "AGENT_WORKBENCH_RUN_ID", "cue_id": "AGENT_WORKBENCH_CUE_ID", "chain_id": "AGENT_WORKBENCH_CHAIN_ID"}
 
 SCHEMA = (
     "create table if not exists guard_events("
@@ -148,6 +149,12 @@ def connect(state: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(state / "ledger.sqlite", timeout=1)
     for statement in SCHEMA:
         conn.execute(statement)
+    # Owner-only: events keep redacted commands, and the asks beside them keep whole ones.
+    for name in ("ledger.sqlite", "ledger.sqlite-wal", "ledger.sqlite-shm"):
+        try:
+            os.chmod(state / name, 0o600)
+        except FileNotFoundError:
+            continue
     return conn
 
 
@@ -161,14 +168,20 @@ def log_event(
     detail_text: str | None = None,
     patterns: str | None = None,
     state: Path | None = None,
+    ids: dict | None = None,
 ) -> bool:
-    """Insert one guard_events row; on any failure count a telemetry gap instead. Never raises."""
+    """Insert one guard_events row; on any failure count a telemetry gap instead. Never raises.
+
+    run_id, cue_id and chain_id come from ids, else from the run's launch environment.
+    """
     state = state or state_dir()
     try:
+        ids = ids or {key: os.environ.get(name) or None for key, name in LAUNCH_IDS.items()}
         row = (
             time.strftime(STAMP, time.gmtime()),
             payload.get("session_id") if isinstance(payload.get("session_id"), str) else None,
             payload.get("agent_id") if isinstance(payload.get("agent_id"), str) else None,
+            ids.get("run_id"), ids.get("cue_id"), ids.get("chain_id"),
             hook, rule, decision, tool,
             detail_text if detail_text is not None else (detail(tool or "", command) if command else None),
             hashlib.sha256(command.encode()).hexdigest() if command else None,
@@ -178,8 +191,8 @@ def log_event(
         try:
             with conn:
                 conn.execute(
-                    "insert into guard_events(ts, session_id, agent_id, hook, rule, decision, tool, detail, "
-                    "cmd_sha256, fp_live) values(?,?,?,?,?,?,?,?,?,?)",
+                    "insert into guard_events(ts, session_id, agent_id, run_id, cue_id, chain_id, hook, rule, decision, "
+                    "tool, detail, cmd_sha256, fp_live) values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     row,
                 )
         finally:

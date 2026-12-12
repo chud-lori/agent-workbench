@@ -1,0 +1,16 @@
+{
+  "name": "external",
+  "version": 1,
+  "description": "Read-only profile for a run started by remote or external content: no write, shell, posting or MCP tools, and no network.",
+  "allowed_tools": ["Read", "Grep", "Glob"],
+  "allowed_domains": [],
+  "max_turns": 15,
+  "max_budget_usd": 1,
+  "timeout_s": 900,
+  "memory_max": "1G",
+  "read_only": true,
+  "subagents_per_run": 0,
+  "subagents_per_hour": 0,
+  "subagents_per_day": 0,
+  "output_format": "json"
+}

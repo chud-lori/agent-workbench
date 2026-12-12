@@ -90,11 +90,10 @@ python3 "$WORKBENCH/run_cli.py" reminders-brief 2>>"$HOOK_ERROR_LOG" || true
 # --- Background self-update + index refresh ----------------------------------
 # Fully detached and silent; never blocks or fails session start. The self-
 # update only fast-forwards and only on a clean working tree, so a machine
-# with local work in progress is never touched.
+# with local work in progress is never touched. It waits while an unattended
+# run is live, and logs every pull as a config:change guard event.
 (nohup bash -c "
-    if git -C '$WORKBENCH' diff --quiet 2>/dev/null && git -C '$WORKBENCH' diff --cached --quiet 2>/dev/null; then
-        git -C '$WORKBENCH' pull --ff-only -q 2>/dev/null || true
-    fi
+    python3 '$WORKBENCH/run_cli.py' self-update
     python3 '$WORKBENCH/run_cli.py' refresh-index
 " >/dev/null 2>&1 &)
 

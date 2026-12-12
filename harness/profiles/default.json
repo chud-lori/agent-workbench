@@ -1,0 +1,17 @@
+{
+  "name": "default",
+  "version": 1,
+  "description": "Conservative profile for a cue that works on local files: read and edit inside the project, no shell, no network, no MCP servers.",
+  "allowed_tools": ["Read", "Grep", "Glob", "Edit", "Write"],
+  "disallowed_tools": ["WebSearch", "WebFetch", "mcp__*"],
+  "allowed_domains": [],
+  "max_turns": 30,
+  "max_budget_usd": 2,
+  "timeout_s": 1800,
+  "memory_max": "2G",
+  "read_only": false,
+  "subagents_per_run": 2,
+  "subagents_per_hour": 6,
+  "subagents_per_day": 30,
+  "output_format": "json"
+}
