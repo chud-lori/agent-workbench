@@ -608,8 +608,8 @@ class AllowedWriteTests(_WriteCase):
         cues.resume(self.config, chain="c1")
 
     def test_a_stalled_body_is_408_and_audited(self) -> None:
+        self.addCleanup(setattr, bench_server._Handler, "timeout", bench_server._Handler.timeout)
         bench_server._Handler.timeout = 0.5
-        self.addCleanup(delattr, bench_server._Handler, "timeout")
         before = len(self.bench_rows())
         sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
         self.addCleanup(sock.close)
