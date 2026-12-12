@@ -21,24 +21,50 @@
 # Each deny and ask is recorded in .state/ledger.sqlite through lib/guard_log.py; errors go
 # to .state/hook-errors.log.
 #
+# Unattended runs (AGENT_WORKBENCH_UNATTENDED=1) also get the built-in destructive set; an ask
+# becomes a deny that files an ask for a human, and a guard that fails refuses the call.
+# Crew and unattended sessions warn on a broad filesystem scan and deny the next one.
+#
 # A hook must never break the session: best-effort everywhere, always exit 0.
 
 WORKBENCH="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)" || exit 0
 PATTERNS_FILE="${AGENT_WORKBENCH_GUARD_PATTERNS:-$WORKBENCH/.state/guard-patterns.txt}"
 
-. "$WORKBENCH/harness/hooks/lib/hook-input.sh" || exit 0
+if ! . "$WORKBENCH/harness/hooks/lib/hook-input.sh"; then
+    [ "${AGENT_WORKBENCH_UNATTENDED:-}" = 1 ] && printf '%s\n' \
+        '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"agent-workbench guard could not load in an unattended run, so the call is refused."}}'
+    exit 0
+fi
 read_hook_input
-case "$HOOK_PAYLOAD" in *commit*) ;; *) [ -s "$PATTERNS_FILE" ] || exit 0 ;; esac
+if [ -z "${AGENT_WORKBENCH_UNATTENDED:-}${AGENT_WORKBENCH_CREW:-}" ]; then
+    case "$HOOK_PAYLOAD" in *commit*) ;; *) [ -s "$PATTERNS_FILE" ] || exit 0 ;; esac
+fi
 
-# No shell redirect to the error log: one that fails skips the whole command, and the decision with it.
-GUARD_PATTERNS_FILE="$PATTERNS_FILE" GATES="$WORKBENCH/harness/gates/check_diff.py" \
-GUARD_LIB="$WORKBENCH/harness/hooks/lib" HOOK_ERROR_LOG="$HOOK_ERROR_LOG" python3 - <<'EOF' 2>/dev/null || true
+# A heredoc inside $(...) trips old bash parsers, so the program lives in a function.
+decide() {
+python3 - <<'EOF'
+import hashlib
 import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
+
+UNATTENDED = os.environ.get("AGENT_WORKBENCH_UNATTENDED") == "1"
+SERVER = UNATTENDED or bool(os.environ.get("AGENT_WORKBENCH_CREW"))
+EVENT = "PreToolUse"
+
+
+def timed_out(signum, frame):
+    raise TimeoutError("guard ran past its budget")
+
+
+if UNATTENDED:
+    # Claude Code lets a call through when a hook times out, so stop well inside its 10 s.
+    signal.signal(signal.SIGALRM, timed_out)
+    signal.alarm(7)
 
 try:
     os.makedirs(os.path.dirname(os.environ["HOOK_ERROR_LOG"]), exist_ok=True)
@@ -46,19 +72,11 @@ try:
 except OSError:
     pass  # nowhere left to report to, and the decision below must still print
 
-try:
-    payload = json.loads(os.environ.get("HOOK_PAYLOAD", ""))
-except Exception:
-    sys.exit(0)
-
-if not isinstance(payload, dict) or payload.get("tool_name") != "Bash":
-    sys.exit(0)
-command = (payload.get("tool_input") or {}).get("command") or ""
-if not command:
-    sys.exit(0)
+payload = {}
+command = ""
 
 
-def record(rule, decision, pattern=None):
+def record(rule, decision):
     """Log the decision already printed; telemetry must never change it."""
     sys.stdout.flush()
     try:
@@ -66,11 +84,24 @@ def record(rule, decision, pattern=None):
         import guard_log
 
         guard_log.log_event(
-            "PreToolUse", rule or guard_log.pattern_rule(pattern), decision, payload, tool="Bash", command=command,
+            "PreToolUse", rule, decision, payload, tool="Bash", command=command or None,
             patterns=os.environ["GUARD_PATTERNS_FILE"],
         )
     except Exception as exc:
         print(f"pretooluse-guard: cannot record {rule}: {exc!r}", file=sys.stderr)
+
+
+def unattended():
+    sys.path.insert(0, os.environ["WORKBENCH"])
+    from agent_workbench import unattended as module
+
+    return module
+
+
+def deny(rule, reason):
+    if UNATTENDED:
+        return unattended().unattended_deny(EVENT, rule, reason, payload)
+    return {"hookSpecificOutput": {"hookEventName": EVENT, "permissionDecision": "deny", "permissionDecisionReason": reason}}
 
 
 def gate_findings(command, cwd):
@@ -114,51 +145,111 @@ def rule_of(finding):
     return "gate:" + (codes[0] if codes else "unknown")
 
 
-findings = gate_findings(command, payload.get("cwd") or os.getcwd())
-if findings:
-    print(json.dumps({
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
-            "permissionDecisionReason": (
-                "agent-workbench gate: the commit adds Gate-tier violations:\n"
-                + "\n".join(findings[:10])
-                + "\nFix them, or mark a known false positive with `gate-allow: CR-NN` "
-                "in a comment on that line."
-            ),
-        }
-    }))
-    record(min(rule_of(f) for f in findings), "deny")
-    sys.exit(0)
+def decide():
+    """(hook output or None, rule, decision) for this call; None lets it through."""
+    global payload, command
+    try:
+        payload = json.loads(os.environ.get("HOOK_PAYLOAD", ""))
+    except ValueError:
+        if UNATTENDED:
+            raise
+        return None, None, None
+    if not isinstance(payload, dict) or payload.get("tool_name") != "Bash":
+        return None, None, None
+    command = (payload.get("tool_input") or {}).get("command") or ""
+    if not command:
+        return None, None, None
+    cwd = payload.get("cwd") or os.getcwd()
+    scope = os.environ.get("AGENT_WORKBENCH_RUN_ID") or payload.get("session_id") or ""
 
-matched = []
+    approved = os.environ.get("AGENT_WORKBENCH_APPROVED_SHA256")
+    if UNATTENDED and approved and approved == hashlib.sha256(command.encode()).hexdigest():
+        # One approved command, once; any reuse falls through to the checks below.
+        if unattended().consume_approval(scope, approved):
+            return None, "approved", "allow"
+
+    findings = gate_findings(command, cwd)
+    if findings:
+        rule = min(rule_of(f) for f in findings)
+        return deny(rule, (
+            "agent-workbench gate: the commit adds Gate-tier violations:\n"
+            + "\n".join(findings[:10])
+            + "\nFix them, or mark a known false positive with `gate-allow: CR-NN` "
+            "in a comment on that line."
+        )), rule, "deny"
+
+    if UNATTENDED:
+        rule = unattended().destructive_rule(command, cwd)
+        if rule:
+            return deny(rule, f"agent-workbench guard: {rule} is never run unattended."), rule, "deny"
+
+    if SERVER and unattended().broad_scan(command):
+        if unattended().bump(scope, "scan:broad") == 1:
+            return {"hookSpecificOutput": {"hookEventName": EVENT, "additionalContext": (
+                "agent-workbench guard: this scans the whole filesystem or home directory. Narrow it to the "
+                "project; a second broad scan in this session is denied."
+            )}}, "scan:broad", "warn"
+        return deny("scan:broad", "agent-workbench guard: a repeated broad scan; search inside the project."), "scan:broad", "deny"
+
+    matched = []
+    try:
+        with open(os.environ["GUARD_PATTERNS_FILE"], encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                try:
+                    if re.search(line, command):
+                        matched.append(line)
+                except re.error:
+                    continue
+    except OSError:
+        return None, None, None
+    if not matched:
+        return None, None, None
+    # guard_log.pattern_rule, computed here so the ask never waits on that import.
+    rule = "pattern:" + hashlib.sha256(matched[0].encode()).hexdigest()[:8]
+    reason = (
+        "agent-workbench guard: command matches protected pattern(s) "
+        + ", ".join(f"`{p}`" for p in matched[:3])
+        + " — confirm this is intended (guard config: .state/guard-patterns.txt)."
+    )
+    if UNATTENDED:
+        return deny(rule, reason), rule, "deny"
+    return {"hookSpecificOutput": {"hookEventName": EVENT, "permissionDecision": "ask", "permissionDecisionReason": reason}}, rule, "ask"
+
+
 try:
-    with open(os.environ["GUARD_PATTERNS_FILE"], encoding="utf-8") as fh:
-        for raw in fh:
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            try:
-                if re.search(line, command):
-                    matched.append(line)
-            except re.error:
-                continue
-except OSError:
-    sys.exit(0)
-
-if matched:
-    print(json.dumps({
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "ask",
-            "permissionDecisionReason": (
-                "agent-workbench guard: command matches protected pattern(s) "
-                + ", ".join(f"`{p}`" for p in matched[:3])
-                + " — confirm this is intended (guard config: .state/guard-patterns.txt)."
-            ),
-        }
-    }))
-    record(None, "ask", pattern=matched[0])
+    output, rule, decision = decide()
+except Exception as exc:
+    if not UNATTENDED:
+        raise
+    signal.alarm(0)
+    print(f"pretooluse-guard: failed closed: {exc!r}", file=sys.stderr)
+    rule, decision = "guard:error", "deny"
+    try:
+        output = unattended().unattended_deny(EVENT, rule, f"the guard failed ({type(exc).__name__})", payload)
+    except Exception:
+        output = {"hookSpecificOutput": {"hookEventName": EVENT, "permissionDecision": "deny", "permissionDecisionReason": (
+            f"agent-workbench guard failed in an unattended run ({type(exc).__name__}), so the call is refused."
+        )}}
+signal.alarm(0)
+if output:
+    print(json.dumps(output))
+if rule:
+    record(rule, decision)
 EOF
+}
+
+# No shell redirect to the error log: one that fails skips the whole command, and the decision with it.
+export GUARD_PATTERNS_FILE="$PATTERNS_FILE" GATES="$WORKBENCH/harness/gates/check_diff.py" \
+    GUARD_LIB="$WORKBENCH/harness/hooks/lib" HOOK_ERROR_LOG WORKBENCH
+out="$(decide 2>/dev/null)"
+status=$?
+if [ -n "$out" ]; then
+    printf '%s\n' "$out"
+elif [ "$status" -ne 0 ]; then
+    unattended_fallback PreToolUse
+fi
 
 exit 0
