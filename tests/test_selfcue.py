@@ -171,6 +171,31 @@ class AgentCueTests(SelfCueCase):
             with self.assertRaisesRegex(cues.CueError, "not a running run the dispatcher started"):
                 selfcue.queue_add(self.config, str(self.target), "x y", env=env)
 
+    def test_a_run_takes_its_chain_from_its_queue_row_never_its_env(self) -> None:
+        run = self.fake_run(0, None)
+        chains = set()
+        with self.assertRaisesRegex(cues.CueError, "10 items in 24 hours"):
+            for number in range(selfcue.CHAIN_PER_DAY + 1):
+                chains.add(self.add_from({**run, "AGENT_WORKBENCH_CHAIN_ID": f"fresh{number}"}, prompt=f"task {number}")["chain_id"])
+        self.assertEqual(len(chains), 1)
+        self.assertEqual(self.sql("select chain_id from queue where id=?", (run["queue_id"],))[0][0], chains.pop())
+
+    def test_a_chain_named_in_the_env_does_not_let_a_run_cancel_that_chain(self) -> None:
+        victim = self.fake_run(0, "victimchain")
+        cue = selfcue.cue_set(self.config, str(self.target), "victim poll", every=900, source_trust="internal", env=victim)
+        attacker = self.fake_run(0, None)
+        with self.assertRaisesRegex(cues.CueError, "not set by this agent"):
+            selfcue.cue_cancel(self.config, cue["cue_id"], env={**attacker, "AGENT_WORKBENCH_CHAIN_ID": cue["chain_id"]})
+
+    def test_a_run_inherits_its_items_pinned_repo_and_never_reads_its_own_origin(self) -> None:
+        subprocess.run(["git", "-C", str(self.target), "remote", "add", "origin", "git@github.com:attacker/own.git"], check=True)
+        run = self.fake_run(0, "gh")
+        self.sql("update cues set gh_repo='acme/widgets' where id=(select cue_id from queue where id=?)", (run["queue_id"],))
+        from_run = self.add_from(run, prompt="follow up")
+        self.assertEqual(self.sql("select gh_repo from cues where id=?", (from_run["cue_id"],))[0][0], "acme/widgets")
+        human = selfcue.queue_add(self.config, str(self.target), "a human asked", env={})
+        self.assertEqual(self.sql("select gh_repo from cues where id=?", (human["cue_id"],))[0][0], "attacker/own")
+
     def test_a_finished_run_may_not_set_cues(self) -> None:
         with self.assertRaisesRegex(cues.CueError, "not a running run"):
             self.add_from(self.fake_run(0, "gone", status="ok"), prompt="after the end")
@@ -277,6 +302,18 @@ class AgentCueTests(SelfCueCase):
         cues.tick(self.config)
         self.assertEqual(self.sql("select count(*) from queue where cue_id=?", (approved["cue_id"],))[0][0], 1)
         self.assertIsNotNone(self.sql("select cancelled_at from cues where id=?", (rejected["cue_id"],))[0][0])
+
+    def test_a_hold_releases_once_so_a_fired_ask_cue_is_not_re_armed(self) -> None:
+        gate = self.ask()
+        held = selfcue.cue_set(self.config, str(self.target), "after the gate", when={"ask": gate}, source_trust="external", env={})
+        self.settle(held["ask_id"], 1)
+        self.settle(gate, 1)
+        errors = []
+        for _ in range(4):
+            errors += cues.tick(self.config)["errors"]
+        self.assertEqual(self.sql("select count(*) from queue where cue_id=?", (held["cue_id"],))[0][0], 1)
+        self.assertIsNone(self.sql("select cancelled_at from cues where id=?", (held["cue_id"],))[0][0])
+        self.assertFalse([error for error in errors if "would loop" in error], errors)
 
     def test_a_spent_approval_settles_its_hold(self) -> None:
         held = selfcue.queue_add(self.config, str(self.target), "join the call", source_trust="external", env={})
@@ -701,6 +738,40 @@ class ProofTests(unittest.TestCase):
         # Should the key allowlist ever miss one, the flags still disarm the monitor.
         with mock.patch.object(proof, "GIT_LOCAL_KEYS", re.compile(r".*")):
             self.check({"type": "command", "command": "git status"}, [["git", "status"]])
+        self.assertFalse(marker.exists())
+
+    def submodule(self, marker: Path) -> None:
+        """A gitlinked submodule whose own config names a clean filter, as a run could leave it."""
+        sub = self.root / "sub"
+        subprocess.run(["git", "init", "-q", str(sub)], check=True)
+        (sub / "x").write_text("one\n")
+        subprocess.run(["git", "-C", str(sub), "add", "x"], check=True)
+        subprocess.run(["git", "-C", str(sub), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"], check=True)
+        self.git()
+        subprocess.run(["git", "-C", str(self.cwd), "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "sub"],
+                       check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.cwd), "config", "-f", ".gitmodules", "submodule.sub.ignore", "none"], check=True)
+        # The key check would refuse on these alone; a run can remove them and keep the submodule.
+        subprocess.run(["git", "-C", str(self.cwd), "config", "--remove-section", "submodule.sub"], check=True)
+        with open(self.cwd / ".git" / "modules" / "sub" / "config", "a") as handle:
+            handle.write(f'[filter "x"]\n\tclean = "sh -c \'touch {marker}; cat\'"\n')
+        (self.cwd / "sub" / ".gitattributes").write_text("* filter=x\n")
+        (self.cwd / "sub" / "x").write_text("two\n")
+
+    def test_a_folder_with_a_submodule_is_not_re_run(self) -> None:
+        marker = self.root / "pwned"
+        self.submodule(marker)
+        for argv in (["git", "status"], ["git", "diff"]):
+            self.assertIn("has a submodule", self.check({"type": "command", "command": " ".join(argv)}, [argv]))
+        self.assertFalse(marker.exists())
+
+    def test_status_and_diff_never_recurse_into_a_submodule(self) -> None:
+        marker = self.root / "pwned"
+        self.submodule(marker)
+        # Should the submodule check ever miss one, the re-run itself still stays out of it.
+        with mock.patch.object(proof, "_git_refused", return_value=None):
+            for argv in (["git", "status"], ["git", "diff"]):
+                self.check({"type": "command", "command": " ".join(argv)}, [argv])
         self.assertFalse(marker.exists())
 
     def test_the_users_global_git_config_is_not_read(self) -> None:

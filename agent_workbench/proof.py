@@ -31,6 +31,8 @@ GITHUB_REMOTE = re.compile(
 )
 # The only commands re-run: git reads. Any other tool would read its config from the folder the run just wrote.
 GIT_READS = ("status", "diff", "log", "rev-parse", "show")
+# Reads that recurse into submodules unless told not to.
+GIT_SUBMODULE_READS = ("status", "diff")
 # Arguments that write a file or run a program the folder's config names.
 GIT_REFUSED_ARGS = ("--output", "--ext-diff", "--textconv")
 # Every git config key a re-run may find in the folder's own config; any other could name a program to run.
@@ -187,7 +189,8 @@ def _rerun(record: dict[str, Any], cwd: str, commands: list[list[str]], deadline
     expected = record.get("exit_code", 0)
     try:
         proc = subprocess.run(
-            [argv[0], *GIT_FLAGS, *argv[1:]], cwd=cwd, env=_git_env(), stdin=subprocess.DEVNULL, capture_output=True,
+            [argv[0], *GIT_FLAGS, argv[1], *(["--ignore-submodules=all"] if argv[1] in GIT_SUBMODULE_READS else []),
+             *argv[2:]], cwd=cwd, env=_git_env(), stdin=subprocess.DEVNULL, capture_output=True,
             timeout=_left(deadline, COMMAND_TIMEOUT_S),
         )
     except subprocess.TimeoutExpired:
@@ -222,6 +225,18 @@ def _git_refused(argv: list[str], cwd: str, deadline: float) -> str | None:
     unknown = sorted({key for key in proc.stdout.splitlines() if not GIT_LOCAL_KEYS.fullmatch(key.lower())})
     if unknown:
         return f"the folder's git config sets {', '.join(unknown[:5])}, which a re-run would obey; not re-run"
+    # A submodule has its own config, which git reads when it recurses and nothing above checked.
+    try:
+        proc = subprocess.run(
+            ["git", *GIT_FLAGS, "ls-files", "--stage"], cwd=cwd, env=_git_env(), stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=_left(deadline, COMMAND_TIMEOUT_S),
+        )
+    except subprocess.TimeoutExpired:
+        return "git ls-files ran past its time"
+    if proc.returncode != 0:
+        return f"the folder's git index cannot be read: {proc.stderr.strip()[:200]}"
+    if any(line.startswith("160000 ") for line in proc.stdout.splitlines()):
+        return "the folder has a submodule, whose own git config a re-run would obey; not re-run"
     return None
 
 
