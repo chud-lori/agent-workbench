@@ -77,12 +77,24 @@ def notify_due(
     platform: str = sys.platform,
     which: Callable[[str], str | None] = shutil.which,
     run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    deliver: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
-    """Show one desktop notification per reminder not yet notified, and mark each one sent."""
+    """Show one desktop notification per reminder not yet notified, and mark each one sent.
+
+    The same pass applies the default to asks past their deadline and sends their reminders,
+    through deliver when given (a server's alert_argv), else the desktop notifier.
+    """
+    from . import asks
+
     config = config or default_config()
     notifier = _notifier(platform, which)
+
+    def desktop(body: str) -> str | None:
+        return desktop_notify(body, asks.ASK_TITLE, platform=platform, which=which, run=run)
+
+    asked = asks.sweep(config, None if now is None else int(now), deliver or (desktop if notifier else None))
     if notifier is None:
-        return {"notified": [], "failed": [], "error": NO_NOTIFIER}
+        return {"notified": [], "failed": [], "error": NO_NOTIFIER, "asks": asked}
     sent: list[int] = []
     failed: list[dict[str, Any]] = []
     for reminder in due_reminders(config, now, unnotified=True)["reminders"]:
@@ -104,7 +116,7 @@ def notify_due(
             conn.commit()
         finally:
             conn.close()
-    return {"notified": sent, "failed": failed}
+    return {"notified": sent, "failed": failed, "asks": asked}
 
 
 def desktop_notify(

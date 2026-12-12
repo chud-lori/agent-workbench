@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 
 from .activity import recent_activity
-from . import bench_server, cues, remote, watches
+from . import asks, bench_server, cues, remote, watches
 from .brain import amend, export, forget, promote, recall, remember, resolve, snooze
 from .code_index import code_search, codebase_overview, index_status, rebuild_index, refresh_index
 from .config import WorkbenchConfig, default_config
@@ -297,6 +297,37 @@ def main(argv: list[str] | None = None) -> int:
     ack_target.add_argument("--ids", type=int, nargs="+")
     ack.add_argument("--outcome", choices=("acted", "noop"), required=True)
     cue_sub.add_parser("record-write", help="Internal: record a cue run's write from a PostToolUse payload on stdin")
+    ask_cmd = sub.add_parser("ask", help="Asks: questions waiting on a human, each with a safe default and a deadline")
+    ask_sub = ask_cmd.add_subparsers(dest="ask_command", required=True)
+    ask_file = ask_sub.add_parser("file", help="File an ask")
+    ask_file.add_argument("question")
+    ask_file.add_argument("--why-human", required=True, help="What the asker cannot decide itself: authority, a missing fact, taste, or something irreversible")
+    ask_file.add_argument("--default", required=True, choices=asks.DEFAULT_ACTIONS, help="What happens if nobody answers by the deadline")
+    ask_file.add_argument("--deadline", required=True, help="ISO datetime (local unless it has an offset) or a date (09:00 local)")
+    ask_file.add_argument("--context", default=None)
+    ask_file.add_argument("--ref", action="append", default=None, help="A source to cite: ticket key, file path, doc (repeatable)")
+    ask_file.add_argument("--on", default="human", help="human (default) or a crew member's name")
+    ask_file.add_argument("--repo", default=None)
+    ask_file.add_argument("--outward", action=argparse.BooleanOptionalAction, default=None, help="The action reaches other people; --default proceed needs --no-outward")
+    ask_file.add_argument("--external", action=argparse.BooleanOptionalAction, default=None, help="The action was prompted by outside content; --default proceed needs --no-external")
+    ask_file.add_argument("--durable", action="store_true", help="Store the answer as a decision note")
+    ask_file.add_argument("--ask-anyway", action="store_true", help="File even when a prior decision may answer it")
+    ask_list = ask_sub.add_parser("list", help="Asks, newest first")
+    ask_list.add_argument("--tab", choices=asks.TABS, default=None)
+    ask_list.add_argument("--json", action="store_true")
+    ask_show = ask_sub.add_parser("show", help="One ask in full")
+    ask_show.add_argument("id", type=int)
+    ask_answer = ask_sub.add_parser("answer", help="Answer an ask as a human (the guard denies this inside agent sessions)")
+    ask_answer.add_argument("id", type=int)
+    ask_answer.add_argument("text", nargs="?", default=None)
+    verdict = ask_answer.add_mutually_exclusive_group()
+    verdict.add_argument("--approve", action="store_true", help="Approve the exact action a guard ask holds, once")
+    verdict.add_argument("--reject", action="store_true")
+    ask_withdraw = ask_sub.add_parser("withdraw", help="Withdraw an open ask you filed")
+    ask_withdraw.add_argument("id", type=int)
+    ask_withdraw.add_argument("--by", required=True, help="The asker named when it was filed")
+    ask_brief = ask_sub.add_parser("brief", help="Settled asks a session filed, each shown once (used by the prompt hook)")
+    ask_brief.add_argument("--session", required=True)
     claim_cmd = sub.add_parser(
         "claim-edit", help="Claim the file in a PostToolUse edit payload on stdin for a session (used by the claim hook)"
     )
@@ -528,6 +559,12 @@ def main(argv: list[str] | None = None) -> int:
         except cues.CueError as exc:
             print(f"Error: {exc}")
             return 2
+    elif args.command == "ask":
+        try:
+            return _ask(args, config)
+        except asks.AskError as exc:
+            print(f"Error: {exc}")
+            return 2
     elif args.command == "claim-edit":
         import json
         import sys
@@ -553,10 +590,11 @@ def main(argv: list[str] | None = None) -> int:
             print(brief_text)
     elif args.command == "notify-due":
         report = notify_due(config)
+        asked = report["asks"]
         # Runs every few minutes from a scheduler whose log is this output, so a quiet run prints nothing.
-        if report["notified"] or report["failed"] or report.get("error"):
+        if report["notified"] or report["failed"] or report.get("error") or any(asked.values()):
             print(dump_json(report))
-        return 1 if report["failed"] or report.get("error") else 0
+        return 1 if report["failed"] or report.get("error") or asked["failed"] else 0
     elif args.command == "export":
         report = export(args.out, config)
         print(dump_json(report) if args.out else report["markdown"])
@@ -756,6 +794,47 @@ def _format_watches(report: dict) -> str:
         for watch in report["items"]
     ]
     return "\n".join(lines) or "No watches."
+
+
+def _ask(args: argparse.Namespace, config: WorkbenchConfig) -> int:
+    import getpass
+
+    command = args.ask_command
+    if command == "file":
+        print(dump_json(asks.file(
+            args.question, args.why_human, args.default, args.deadline, context=args.context, refs=args.ref,
+            on=args.on, durable=args.durable, outward=args.outward, external=args.external, asked_by=getpass.getuser(),
+            repo=args.repo, ask_anyway=args.ask_anyway, config=config,
+        )))
+    elif command == "list":
+        report = asks.list_asks(config, args.tab)
+        print(dump_json(report) if args.json else _format_asks(report))
+    elif command == "show":
+        ask = asks.get(args.id, config)
+        if ask is None:
+            raise asks.AskError(f"no ask {args.id}")
+        print(dump_json(ask))
+    elif command == "answer":
+        approve = True if args.approve else False if args.reject else None
+        print(dump_json(asks.answer(args.id, args.text, by=getpass.getuser(), via="cli", approve=approve, config=config)))
+    elif command == "withdraw":
+        print(dump_json(asks.withdraw(args.id, args.by, config)))
+    elif command == "brief":
+        text = asks.brief(args.session, config)
+        if text:
+            print(text)
+    return 0
+
+
+def _format_asks(report: dict) -> str:
+    if not report["available"]:
+        return report["reason"]
+    lines = [
+        f"{ask['id']:>5}  {ask['status']:<11} on {ask['on_whom'] or 'human'}  {' '.join(ask['question'].split())[:70]}"
+        + (f"\n       {ask['if_no_answer']}" if ask["status"] == "open" else f"\n       {asks.wake_line(ask)}")
+        for ask in report["items"]
+    ]
+    return "\n".join(lines) or "No asks."
 
 
 def _when(epoch: int | None) -> str:

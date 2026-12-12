@@ -113,6 +113,8 @@ def make_server(
     rotate_token: bool = False,
     allow_writes: bool = False,
 ) -> ThreadingHTTPServer:
+    from .bench_crew import ASKS_MODULE, _module
+
     gate = remote.gate_for(config, bind)
     address = str(gate.own_ip) if gate else check_bind(bind)
     server_class = _IPv6Server if ":" in address else ThreadingHTTPServer
@@ -123,6 +125,9 @@ def make_server(
     # Sent in the page, not a cookie: a page on another loopback port could read a cookie.
     server.csrf = secrets.token_urlsafe(32)
     server.allow_writes = allow_writes
+    asks_module = _module(ASKS_MODULE)
+    # Held in memory only; asks.answer refuses via=bench without it.
+    server.ask_secret = asks_module.bench_secret() if asks_module is not None else None
     server.config = config
     server.remote = gate
     bound = server.server_address[1]
@@ -589,7 +594,7 @@ class _Handler(BaseHTTPRequestHandler):
             body = json.loads(raw or b"{}")
         except (ValueError, RecursionError):
             return self._send_json(400, {"error": "the body is not valid JSON"}, True)
-        self._send_json(*run(self.server.config, path, body, remote, self.server.allow_writes), True)
+        self._send_json(*run(self.server.config, path, body, remote, self.server.allow_writes, self.server.ask_secret), True)
 
     do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_TRACE = do_CONNECT = _refuse_method
 

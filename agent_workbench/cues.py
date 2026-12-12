@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import ledger, proof as proofs, reminders
+from . import asks, ledger, proof as proofs, reminders
 from .brain import parse_due
 from .config import CLONE_ROOT, WorkbenchConfig, default_config
 from .graph import connect_readonly
@@ -138,6 +138,7 @@ def _open(config: WorkbenchConfig) -> sqlite3.Connection:
     conn.execute("pragma journal_mode=wal")
     conn.execute("pragma busy_timeout=5000")
     conn.executescript(SCHEMA)
+    asks.private(crew_path(config))
     if "run_key" not in {row[1] for row in conn.execute("pragma table_info(runs)")}:
         conn.execute("alter table runs add column run_key text")
     if "gh_repo" not in {row[1] for row in conn.execute("pragma table_info(cues)")}:
@@ -672,6 +673,14 @@ def _dispatch(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: 
             reason = "not_before"
         if not reason and not _deps_done(conn, item):
             reason = "depends_on"
+        ask_id = _ask_of(item)
+        if not reason and ask_id is not None:
+            state = asks.state_of(conn, ask_id)
+            if state is None:
+                _refuse(conn, st, item, now, f"ask {ask_id} not found", report)
+                continue
+            if state == "open":
+                reason = "ask"
         if not reason and agent and limit:
             reason = f"limit until {limit}"
         if not reason and agent:
@@ -707,6 +716,12 @@ def _deps_done(conn: sqlite3.Connection, item: sqlite3.Row) -> bool:
         f"select count(*) from queue where state='done' and id in ({','.join('?' * len(wanted))})", wanted
     ).fetchall()[0][0]
     return done == len(set(wanted))
+
+
+def _ask_of(item: sqlite3.Row) -> int | None:
+    """The ask a queue item waits on, from when_json {"ask": id}."""
+    when = json.loads(item["when_json"] or "{}")
+    return when.get("ask") if isinstance(when, dict) else None
 
 
 def _over_budget(conn: sqlite3.Connection, item: sqlite3.Row, st: dict, spent: float, day_start: int) -> bool:
@@ -785,7 +800,11 @@ def _start(
             env = dict(os.environ)
         else:
             model = profile.get("model")
-            prompt = proofs.run_prompt(item["prompt"], f"cue {item['cue_id']}", bool(item["cue_proof"]))
+            prompt = item["prompt"]
+            ask_id = _ask_of(item)
+            if ask_id is not None:
+                prompt = f"{asks.wake(conn, ask_id, item['id'])}\n\n{prompt}"
+            prompt = proofs.run_prompt(prompt, f"cue {item['cue_id']}", bool(item["cue_proof"]))
             argv = guard.launch_argv(profile, prompt, model=model, session_id=session_id, claude=st["claude"])
             if "stream-json" not in argv:
                 raise CueError("launch_argv did not ask for stream-json output, so a stuck start could not be seen")
@@ -1180,10 +1199,13 @@ def _run_upkeep(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, ite
 
 
 def _upkeep_notify(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: int) -> tuple[bool, str]:
-    result = reminders.notify_due(config)
-    if result.get("error") == reminders.NO_NOTIFIER:
+    # On a server the asks' reminders go to alert_argv; a laptop uses the desktop notifier.
+    deliver = (lambda text: _deliver(st, text)) if st["mode"] == "server" and st["alert_argv"] else None
+    result = reminders.notify_due(config, deliver=deliver)
+    asked = result.get("asks") or {}
+    if result.get("error") == reminders.NO_NOTIFIER and not asked.get("failed"):
         return True, "skipped: " + result["error"]
-    return not (result["failed"] or result.get("error")), json.dumps(result)
+    return not (result["failed"] or result.get("error") or asked.get("failed")), json.dumps(result)
 
 
 def _upkeep_gc(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: int) -> tuple[bool, str]:
