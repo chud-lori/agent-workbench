@@ -39,7 +39,7 @@ class AskCase(unittest.TestCase):
         terminal = mock.patch.object(asks, "_at_terminal")
         self.terminal = terminal.start()
         self.addCleanup(terminal.stop)
-        cues.write_declared(self.state / "crew" / asks.MEMBERS_FILE, {"reviewer": {}})
+        cues.write_declared(self.state / "crew" / asks.MEMBERS_FILE, {"crew": "crew", "members": [{"name": "reviewer", "cwd": str(self.state)}]})
 
     def file(self, question: str = "Which release branch should the hotfix target?", **kwargs) -> dict:
         defaults = {"why_human": "a missing fact: the release plan is not written down", "default_action": "hold",
@@ -480,6 +480,9 @@ class IdentityTests(AskCase):
     def test_an_ask_is_only_on_a_declared_member(self) -> None:
         with self.assertRaisesRegex(asks.AskError, "not a declared crew member"):
             self.file(on="lori")
+        for key in ("crew", "members"):
+            with self.assertRaisesRegex(asks.AskError, "not a declared crew member"):
+                self.file(on=key)
         (self.state / "crew" / asks.MEMBERS_FILE).chmod(0o644)
         with self.assertRaisesRegex(asks.AskError, "mode 0600"):
             self.file(on="reviewer")

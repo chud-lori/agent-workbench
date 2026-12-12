@@ -242,13 +242,14 @@ def file(
 
 
 def _members(config: WorkbenchConfig) -> set[str]:
-    """Crew member names declared in .state/crew/members.json (an object keyed by name); none when it is absent."""
+    """Crew member names declared in .state/crew/members.json (`{"members": [{"name": ...}]}`); none when it is absent."""
     from .cues import _declared
 
     data, error = _declared(config.workbench_home / "crew" / MEMBERS_FILE)
     if error:
         raise AskError(error)
-    return set(data) if isinstance(data, dict) else set()
+    entries = data.get("members") if isinstance(data, dict) else None
+    return {e["name"] for e in entries if isinstance(e, dict) and isinstance(e.get("name"), str)} if isinstance(entries, list) else set()
 
 
 def _continuation(conn: sqlite3.Connection, run_id: str) -> sqlite3.Row | None:
