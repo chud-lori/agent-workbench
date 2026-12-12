@@ -308,6 +308,19 @@ class GateTests(_TailnetCase):
         response, raw = self.request("POST", "/mcp", body)
         self.assertEqual((response.status, raw), (202, b""))
 
+    def test_bench_writes_are_refused_on_the_tailnet(self) -> None:
+        headers = {
+            "Cookie": f"{self.server.cookie_name}={self.server.session}",
+            "Origin": f"http://{OWN}:{self.port}",
+            bench_server.CSRF_HEADER: self.server.csrf,
+        }
+        self.server.allow_writes = True
+        with mock.patch("agent_workbench.bench_actions.run") as run:
+            response, _ = self.request("POST", "/api/actions/stop", b"{}", headers)
+        self.assertEqual(response.status, 405)
+        run.assert_not_called()
+        self.assertEqual(self.audit()[0]["decision"], "refused")
+
     def test_bench_pages_still_need_the_token(self) -> None:
         response, _ = self.request("GET", "/api/notes")
         self.assertEqual(response.status, 403)

@@ -357,7 +357,7 @@ def main(argv: list[str] | None = None) -> int:
     stores_cmd = sub.add_parser("stores", help="Where the workbench keeps knowledge, who writes and reads each store, and its size")
     stores_cmd.add_argument("--json", action="store_true")
 
-    bench_cmd = sub.add_parser("bench", help="Serve the bench, a read-only console over the brain, on loopback")
+    bench_cmd = sub.add_parser("bench", help="Serve the bench, an operator console over the brain, cues, crew and asks, on loopback")
     bench_cmd.add_argument("--port", type=int, default=bench_server.DEFAULT_PORT, help="Port (default: %(default)s)")
     bench_cmd.add_argument(
         "--bind", default="127.0.0.1",
@@ -369,6 +369,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     bench_cmd.add_argument("--open", action="store_true", help="Open the bench in the default browser")
     bench_cmd.add_argument("--rotate-token", action="store_true", help="Replace the saved token; earlier links stop working")
+    bench_cmd.add_argument(
+        "--allow-writes", action="store_true",
+        help="Allow resume, pause, cancel and answering asks from the page; the stop switch works without it",
+    )
     graph_cmd = sub.add_parser("graph", help="Open the bench's graph page on 127.0.0.1, or export the graph")
     graph_cmd.add_argument("--port", type=int, default=0, help="Port on 127.0.0.1 (default: any free port)")
     graph_cmd.add_argument("--no-open", action="store_true", help="Print the URL without opening a browser")
@@ -561,7 +565,8 @@ def main(argv: list[str] | None = None) -> int:
         print(dump_json(report) if args.out else report["markdown"])
     elif args.command == "bench":
         return bench_server.serve(
-            config, args.port, args.bind, tuple(args.allowed_host), args.open, args.rotate_token
+            config, args.port, args.bind, tuple(args.allowed_host), args.open, args.rotate_token,
+            allow_writes=args.allow_writes,
         )
     elif args.command == "remote":
         if args.remote_command == "inbox":

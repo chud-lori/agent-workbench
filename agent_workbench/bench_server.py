@@ -36,6 +36,8 @@ MAX_LIMIT = 200
 FACET_LIMIT = 40
 SNIPPET_CHARS = 200
 SNIPPET_LEAD = 60
+MAX_BODY_BYTES = 16 * 1024
+CSRF_HEADER = "X-Bench-CSRF"
 TERM = re.compile(r"[A-Za-z0-9_/-]{2,}")
 NOTE_ROUTE = re.compile(r"/api/notes/(\d{1,12})")
 
@@ -44,7 +46,13 @@ STATIC = {
     "/app.js": ("app.js", JS),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     f"/{VENDOR_SCRIPT}": (VENDOR_SCRIPT, JS),
-    **{f"/bench/{name}": (f"bench/{name}", JS) for name in ("main.js", "ui.js", "brain.js", "health.js", "graph.js")},
+    **{
+        f"/bench/{name}": (f"bench/{name}", JS)
+        for name in (
+            "main.js", "ui.js", "brain.js", "health.js", "graph.js",
+            "overview.js", "cues.js", "crew.js", "asks.js", "watches.js",
+        )
+    },
 }
 SERVED_CSP = (
     "default-src 'none'; script-src 'self'; "
@@ -103,6 +111,7 @@ def make_server(
     bind: str = "127.0.0.1",
     allowed_hosts: tuple[str, ...] = (),
     rotate_token: bool = False,
+    allow_writes: bool = False,
 ) -> ThreadingHTTPServer:
     gate = remote.gate_for(config, bind)
     address = str(gate.own_ip) if gate else check_bind(bind)
@@ -111,12 +120,16 @@ def make_server(
     server.token = load_token(config.workbench_home, rotate=rotate_token)
     # The cookie carries this instead of the token: cookies ignore the port, so any loopback server receives it.
     server.session = secrets.token_urlsafe(32)
+    # Sent in the page, not a cookie: a page on another loopback port could read a cookie.
+    server.csrf = secrets.token_urlsafe(32)
+    server.allow_writes = allow_writes
     server.config = config
     server.remote = gate
     bound = server.server_address[1]
     host = f"[{address}]" if ":" in address else address
     extra = {name if re.fullmatch(r".+:\d+", name) else f"{name}:{bound}" for name in allowed_hosts}
     server.allowed_hosts = {f"{host}:{bound}", f"localhost:{bound}"} | extra
+    server.allowed_origins = {f"http://{name}" for name in server.allowed_hosts}
     server.base_url = f"http://{host}:{bound}"
     # Cookies ignore the port, so two benches on one host would overwrite each other's.
     server.cookie_name = f"bench_{bound}"
@@ -131,9 +144,10 @@ def serve(
     open_browser: bool = False,
     rotate_token: bool = False,
     page: str = "",
+    allow_writes: bool = False,
 ) -> int:
     try:
-        server = make_server(config, port, bind, allowed_hosts, rotate_token)
+        server = make_server(config, port, bind, allowed_hosts, rotate_token, allow_writes)
     except ValueError as exc:
         print(f"Error: {exc}")
         return 2
@@ -141,7 +155,8 @@ def serve(
         print(f"Error: could not listen on {bind}:{port} ({exc.strerror}). Pass --port to pick another.")
         return 1
     url = f"{server.base_url}/?token={server.token}{page}"
-    print(f"Serving the bench read-only at {url}\nPress Ctrl-C to stop.", flush=True)
+    access = "with writes allowed" if allow_writes else "read-only (the stop switch still works)"
+    print(f"Serving the bench {access} at {url}\nPress Ctrl-C to stop.", flush=True)
     if open_browser:
         webbrowser.open(url)
     try:
@@ -153,11 +168,16 @@ def serve(
     return 0
 
 
-def shell_page() -> bytes:
-    """bench.html with the graph page's markup from index.html set into its Graph section."""
+def shell_page(csrf: str = "", writes: bool = False) -> bytes:
+    """bench.html with the graph page's markup from index.html set into its Graph section, and the session's write settings."""
     graph_page = (WEB_DIR / "index.html").read_text(encoding="utf-8")
     markup = graph_page.split("<body>", 1)[1].split("<!--scripts-->", 1)[0]
-    return (WEB_DIR / "bench.html").read_text(encoding="utf-8").replace("<!--graph-->", markup).encode("utf-8")
+    session = (
+        f'<meta name="bench-csrf" content="{csrf}">\n'
+        f'<meta name="bench-writes" content="{"on" if writes else "off"}">'
+    )
+    page = (WEB_DIR / "bench.html").read_text(encoding="utf-8")
+    return page.replace("<!--graph-->", markup).replace("<!--session-->", session).encode("utf-8")
 
 
 def redact_strings(value: Any) -> Any:
@@ -531,9 +551,47 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _refuse_method(self) -> None:
         if self._admitted():
-            self._send(405, b"method not allowed\n", "text/plain; charset=utf-8", extra={"Allow": "GET, HEAD"})
+            self._send(405, b"method not allowed\n", "text/plain; charset=utf-8", extra={"Allow": "GET, HEAD, POST"})
 
-    do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_TRACE = do_CONNECT = _refuse_method
+    def do_POST(self) -> None:
+        from .bench_actions import ACTIONS, refuse, run
+
+        # On a tailnet bind the gate serves POST /mcp and refuses every other POST.
+        if not self._admitted():
+            return
+        plain = "text/plain; charset=utf-8"
+        if self.headers.get("Host") not in self.server.allowed_hosts:
+            return self._send(403, b"forbidden host\n", plain)
+        path = urlsplit(self.path).path
+        if path not in ACTIONS:
+            return self._send(405, b"method not allowed\n", plain, extra={"Allow": "GET, HEAD"})
+        if not hmac.compare_digest(self._cookie().encode(), self.server.session.encode()):
+            return self._send_json(403, {"error": "missing or wrong session: open the link that run_cli.py bench printed"}, True)
+        if self.headers.get("Origin") not in self.server.allowed_origins:
+            return self._send_json(403, {"error": "wrong or missing Origin"}, True)
+        if not hmac.compare_digest((self.headers.get(CSRF_HEADER) or "").encode(), self.server.csrf.encode()):
+            return self._send_json(403, {"error": "missing or wrong CSRF token: reload the page"}, True)
+        if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
+            return self._send_json(415, {"error": "send a JSON body"}, True)
+        try:
+            length = int(self.headers.get("Content-Length") or "")
+        except ValueError:
+            return self._send_json(411, {"error": "Content-Length is required"}, True)
+        if not 0 <= length <= MAX_BODY_BYTES:
+            return self._send_json(413, {"error": f"the body is over {MAX_BODY_BYTES} bytes"}, True)
+        remote = self.client_address[0]
+        try:
+            raw = self.rfile.read(length)
+        except TimeoutError:
+            audited = refuse(self.server.config, path, remote, "timed out reading the body")
+            return self._send_json(408, {"error": "timed out reading the body", "audited": audited}, True)
+        try:
+            body = json.loads(raw or b"{}")
+        except (ValueError, RecursionError):
+            return self._send_json(400, {"error": "the body is not valid JSON"}, True)
+        self._send_json(*run(self.server.config, path, body, remote, self.server.allow_writes), True)
+
+    do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_TRACE = do_CONNECT = _refuse_method
 
     def log_message(self, format: str, *args: Any) -> None:
         # A first request line carries the token; keep it out of the terminal scrollback.
@@ -571,7 +629,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _route(self, path: str, query: dict[str, str], send_body: bool) -> None:
         if path == "/":
-            body = shell_page()
+            body = shell_page(self.server.csrf, self.server.allow_writes)
             return self._send(200, body, "text/html; charset=utf-8", send_body, {"ETag": _etag(body)})
         if path in STATIC:
             name, content_type = STATIC[path]
@@ -579,6 +637,10 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(200, body, content_type, send_body, {"ETag": _etag(body)})
         if path in ROUTES:
             return self._send_json(*ROUTES[path](self.server.config, query), send_body)
+        from .bench_crew import ROUTES as CREW_ROUTES
+
+        if path in CREW_ROUTES:
+            return self._send_json(*CREW_ROUTES[path](self.server.config, query), send_body)
         match = NOTE_ROUTE.fullmatch(path)
         if match:
             return self._send_json(*note_detail(self.server.config, int(match.group(1))), send_body)
