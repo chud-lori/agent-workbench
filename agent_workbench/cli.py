@@ -255,7 +255,7 @@ def main(argv: list[str] | None = None) -> int:
         emit.add_argument(f"--{name}", required=True)
     emit.add_argument("--url", default=None)
     emit.add_argument("--actor", default=None)
-    emit.add_argument("--run-id", type=int, default=None, help="The run that made the change (default: this run's own)")
+    emit.add_argument("--run-id", default=None, help="The run that made the change (default: this run's own)")
     ack = cue_sub.add_parser("change-ack", help="Say what a wake led to")
     ack_target = ack.add_mutually_exclusive_group(required=True)
     ack_target.add_argument("--cue", type=int)
@@ -596,9 +596,7 @@ def _cue(args: argparse.Namespace, config: WorkbenchConfig) -> int:
     elif command == "change-emit":
         import os
 
-        run_id = args.run_id
-        if run_id is None and os.environ.get(cues.RUN_ENV["run_id"], "").isdigit():
-            run_id = int(os.environ[cues.RUN_ENV["run_id"]])
+        run_id = args.run_id or os.environ.get(cues.RUN_ENV["run_id"]) or None
         print(dump_json(watches.change_emit(
             config, args.source, args.key, args.version, args.hash, args.summary, args.url, args.actor, run_id, os.environ,
         )))

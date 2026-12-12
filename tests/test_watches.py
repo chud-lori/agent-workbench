@@ -74,8 +74,9 @@ class WatchTestCase(CueTestCase):
     def wake_items(self, cue_id: int) -> list:
         return self.sql("select * from queue where cue_id=? and origin='watch' order by id", (cue_id,))
 
-    def run_for(self, cue_id: int, depth: int = 0, chain_id: str | None = None) -> int:
-        """A finished run of the given cue at the given chain depth, as the dispatcher would have recorded it."""
+    def run_for(self, cue_id: int, depth: int = 0, chain_id: str | None = None, live: bool = False, run_key: str | None = None) -> int:
+        """A run of the given cue at the given chain depth, as the dispatcher records it: still running when live,
+        else one that ended before the watch's first poll, so only a recorded write can tie a change to it."""
         conn = cues._open(self.config)
         try:
             with conn:
@@ -83,13 +84,28 @@ class WatchTestCase(CueTestCase):
                     "insert into queue(cue_id, fire_at, state, chain_id, depth, created_at) values(?,?,'done',?,?,?)",
                     (cue_id, self.base - 500 - depth, chain_id, depth, self.base),
                 ).lastrowid
-                return conn.execute(
-                    "insert into runs(queue_id, mode, started_at, status) values(?, 'headless', ?, 'ok')", (queue_id, self.base)
+                run_id = conn.execute(
+                    "insert into runs(queue_id, mode, started_at, ended_at, status) values(?, 'headless', ?, ?, ?)",
+                    (queue_id, self.base - 1000, None if live else self.base - 900, "running" if live else "ok"),
                 ).lastrowid
+                if run_key:
+                    conn.execute("update runs set run_key=? where id=?", (run_key, run_id))
+                return run_id
         finally:
             conn.close()
 
-    def write_as(self, run_id: int, path: Path, text: str, **env: str) -> None:
+    def head(self, repo: Path, ref: str = "HEAD") -> str:
+        return subprocess.run(["git", "-C", str(repo), "rev-parse", ref], capture_output=True, text=True, check=True).stdout.strip()
+
+    def bash_as(self, run_id: int | str, argv: list[str], cwd: Path) -> list:
+        """A Bash call inside a run, between the PreToolUse and PostToolUse hooks the run would fire."""
+        env = {"AGENT_WORKBENCH_RUN_ID": str(run_id)}
+        payload = {"tool_name": "Bash", "tool_input": {"command": " ".join(argv)}, "cwd": str(cwd)}
+        watches.record_write(self.config, {**payload, "hook_event_name": "PreToolUse"}, env)
+        subprocess.run(argv, cwd=cwd, check=True, capture_output=True)
+        return watches.record_write(self.config, {**payload, "hook_event_name": "PostToolUse"}, env)["recorded"]
+
+    def write_as(self, run_id: int | str, path: Path, text: str, **env: str) -> None:
         path.write_text(text)
         payload = {"tool_name": "Write", "tool_input": {"file_path": str(path)}}
         watches.record_write(self.config, payload, {"AGENT_WORKBENCH_RUN_ID": str(run_id), **env})
@@ -187,7 +203,7 @@ class LoopTests(WatchTestCase):
         self.tick(300)
         item = self.wake_items(watch["cue_id"])[0]
         self.assertEqual((item["depth"], item["chain_id"]), (2, "chain-a"))
-        self.assertEqual(self.sql("select run_id, depth from changes")[0][:], (run_id, 1))
+        self.assertEqual(self.sql("select run_key, depth from changes")[0][:], (str(run_id), 1))
 
     def test_the_chain_depth_cap_holds_across_watches(self) -> None:
         watch = self.watch()
@@ -209,7 +225,7 @@ class LoopTests(WatchTestCase):
     def test_a_run_unknown_to_the_store_falls_back_to_the_depth_in_its_env(self) -> None:
         watch = self.watch("push", {"source": "tracker", "item_key": "T-1"})
         env = {"AGENT_WORKBENCH_RUN_ID": "999", "AGENT_WORKBENCH_CUE_DEPTH": "2", "AGENT_WORKBENCH_CHAIN_ID": "remote-chain"}
-        watches.change_emit(self.config, "tracker", "T-1", "v2", "h2", "status moved", run_id=999, env=env)
+        watches.change_emit(self.config, "tracker", "T-1", "v2", "h2", "status moved", run_key="999", env=env)
         self.tick(300)
         item = self.wake_items(watch["cue_id"])[0]
         self.assertEqual((item["depth"], item["chain_id"]), (3, "remote-chain"))
@@ -219,7 +235,7 @@ class LoopTests(WatchTestCase):
         upstream = self.add()
         run_id = self.run_for(upstream["id"], depth=0, chain_id="real")
         env = {"AGENT_WORKBENCH_CUE_DEPTH": "3", "AGENT_WORKBENCH_CHAIN_ID": "claimed"}
-        watches.change_emit(self.config, "tracker", "T-1", "v2", "h2", "status moved", run_id=run_id, env=env)
+        watches.change_emit(self.config, "tracker", "T-1", "v2", "h2", "status moved", run_key=str(run_id), env=env)
         self.tick(300)
         item = self.wake_items(watch["cue_id"])[0]
         self.assertEqual((item["depth"], item["chain_id"]), (1, "real"))
@@ -233,10 +249,8 @@ class LoopTests(WatchTestCase):
         watch = self.watch("git", {"repo": str(repo), "ref": "main"})
         self.tick(0)
         run_id = self.run_for(watch["cue_id"])
-        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "two"], check=True)
-        payload = {"tool_name": "Bash", "tool_input": {"command": "git commit -m two"}, "cwd": str(repo)}
-        recorded = watches.record_write(self.config, payload, {"AGENT_WORKBENCH_RUN_ID": str(run_id)})
-        self.assertEqual(recorded["kind"], "commit")
+        recorded = self.bash_as(run_id, [*git, "commit", "-q", "--allow-empty", "-m", "two"], repo)
+        self.assertEqual(recorded, [("commit", self.head(repo))])
         self.tick(60)
         self.tick(300)
         self.assertEqual(self.changes(watch["id"]), [("suppressed", "own run")])
@@ -253,8 +267,8 @@ class LoopTests(WatchTestCase):
         for env in (base_env, {**base_env, "AGENT_WORKBENCH_RUN_ID": "41", "AGENT_WORKBENCH_CUE_DEPTH": "1"}):
             proc = subprocess.run(["bash", str(hook)], input=payload, capture_output=True, text=True, env=env, timeout=30)
             self.assertEqual((proc.returncode, proc.stdout), (0, ""))
-        rows = [tuple(row) for row in self.sql("select run_id, kind, value, depth from run_writes")]
-        self.assertEqual(rows, [(41, "path", os.path.realpath(self.target / "a.py"), 1)])
+        rows = [tuple(row) for row in self.sql("select run_key, kind, value, depth from run_writes")]
+        self.assertEqual(rows, [("41", "path", os.path.realpath(self.target / "a.py"), 1)])
 
 
 class PushAndShadowTests(WatchTestCase):
@@ -414,4 +428,211 @@ class GhAndCommandTests(WatchTestCase):
         reply.write_text(json.dumps({"out": {"retry_after": 5000}, "exit": watches.EXIT_BACKOFF}))
         self.tick(120)
         row = self.sql("select failures, backoff_until, cursor from watches")[0]
-        self.assertEqual((row[0], row[1] - self.base - 120, row[2]), (0, 5000, "c2"))
+        self.assertEqual((row[0], row[1] - self.base - 120, row[2]), (1, 5000, "c2"))
+
+
+class ReviewFixTests(WatchTestCase):
+    def git_repo(self, name: str = "gitrepo") -> tuple[Path, list[str]]:
+        repo = self.root / name
+        repo.mkdir()
+        git = ["git", "-C", str(repo), "-c", "user.name=Run", "-c", "user.email=run@example.invalid"]
+        subprocess.run([*git, "init", "-q", "-b", "main"], check=True)
+        (repo / "f").write_text("1")
+        subprocess.run([*git, "add", "f"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "one"], check=True)
+        return repo, git
+
+    def test_an_unseen_write_while_the_owners_run_is_live_is_its_own(self) -> None:
+        watch = self.watch()
+        self.tick(0)
+        self.run_for(watch["cue_id"], depth=2, chain_id="c", live=True)
+        with open(self.file, "a") as handle:
+            handle.write("appended by the run's shell")
+        self.tick(60)
+        self.tick(300)
+        self.assertEqual(self.changes(watch["id"]), [("suppressed", "own run")])
+        self.assertEqual(self.wake_items(watch["cue_id"]), [])
+
+    def test_an_unseen_write_while_another_chain_is_live_takes_its_depth(self) -> None:
+        watch = self.watch()
+        upstream = self.add()
+        self.tick(0)
+        self.run_for(upstream["id"], depth=1, chain_id="shallow", live=True)
+        self.run_for(upstream["id"], depth=2, chain_id="deep", live=True)
+        with open(self.file, "a") as handle:
+            handle.write("written by some live run")
+        self.tick(60)
+        self.tick(300)
+        item = self.wake_items(watch["cue_id"])[0]
+        self.assertEqual((item["depth"], item["chain_id"]), (3, "deep"))
+
+    def test_any_git_command_that_moves_a_watched_ref_is_the_runs_own(self) -> None:
+        repo, git = self.git_repo()
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        watch = self.watch("git", {"repo": str(repo), "ref": "main"})
+        self.tick(0)
+        run_id = self.run_for(watch["cue_id"])
+        self.assertEqual(self.bash_as(run_id, [*git, "commit", "-q", "--allow-empty", "-m", "via -C"], elsewhere), [("commit", self.head(repo))])
+        self.tick(60)
+        self.assertEqual(self.bash_as(run_id, [*git, "revert", "--no-edit", "HEAD~1"], repo), [("commit", self.head(repo))])
+        self.tick(120)
+        self.assertEqual(self.bash_as(run_id, ["ls"], repo), [], "a call that moved no ref recorded a commit")
+        self.tick(400)
+        self.assertEqual(self.changes(watch["id"]), [("suppressed", "own run"), ("suppressed", "own run")])
+        self.assertEqual(self.wake_items(watch["cue_id"]), [])
+
+    def test_the_hook_snapshots_before_bash_and_records_after(self) -> None:
+        repo, git = self.git_repo()
+        self.watch("git", {"repo": str(repo), "ref": "main"})
+        hook = REPO / "harness" / "hooks" / "run-writes.sh"
+        env = {**os.environ, "AGENT_WORKBENCH_RUN_ID": "9f8e7d6c5b4a39281706f5e4d3c2b1a0"}
+        payload = {"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "git merge"}, "cwd": str(repo)}
+        for event in ("PreToolUse", "PostToolUse"):
+            if event == "PostToolUse":
+                subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "merged"], check=True)
+            proc = subprocess.run(
+                ["bash", str(hook)], input=json.dumps({**payload, "hook_event_name": event}), capture_output=True, text=True,
+                env=env, timeout=30,
+            )
+            self.assertEqual((proc.returncode, proc.stdout), (0, ""))
+        rows = [tuple(row) for row in self.sql("select run_key, kind, value from run_writes")]
+        self.assertEqual(rows, [("9f8e7d6c5b4a39281706f5e4d3c2b1a0", "commit", self.head(repo))])
+
+    def test_a_uuid_run_key_is_recorded_and_found(self) -> None:
+        conn = cues._open(self.config)
+        try:
+            if "run_key" not in {row[1] for row in conn.execute("pragma table_info(runs)")}:
+                conn.execute("alter table runs add column run_key text")
+        finally:
+            conn.close()
+        watch = self.watch()
+        self.tick(0)
+        key = "3f2a9c0d4b6e4e1f9a0b1c2d3e4f5a6b"
+        self.run_for(watch["cue_id"], run_key=key)
+        self.write_as(key, self.file, "written under a uuid run key")
+        self.tick(60)
+        self.tick(300)
+        self.assertEqual(self.changes(watch["id"]), [("suppressed", "own run")])
+        self.assertEqual(self.sql("select run_key from changes")[0][0], key)
+
+    def test_a_uuid_run_unknown_to_the_store_keeps_its_env_depth(self) -> None:
+        watch = self.watch()
+        self.tick(0)
+        self.write_as("0123456789abcdef0123456789abcdef", self.file, "from elsewhere", AGENT_WORKBENCH_CUE_DEPTH="2")
+        self.tick(60)
+        self.tick(300)
+        self.assertEqual(self.wake_items(watch["cue_id"])[0]["depth"], 3)
+
+    def test_an_absurd_retry_after_is_clamped_and_never_breaks_the_pass(self) -> None:
+        self.write("dispatcher.json", {"mode": "server"})
+        script, reply = self.root / "cmd.py", self.root / "reply.json"
+        script.write_text(STUB_COMMAND)
+        reply.write_text(json.dumps({"out": {"retry_after": 10**20}, "exit": watches.EXIT_BACKOFF}))
+        self.watch("command", {"argv": [sys.executable, str(script), str(reply)], "name": "inbox"})
+        self.tick(0)
+        self.assertEqual(self.sql("select backoff_until from watches")[0][0] - self.base, watches.BACKOFF_CAP_S)
+        self.assertEqual(watches._retry_after({"retry-after": "9" * 30}), watches.BACKOFF_CAP_S)
+
+    def test_a_faulty_watch_marks_only_itself_and_dispatch_goes_on(self) -> None:
+        cue = self.add()
+        watch = self.watch()
+        self.due_now(cue["id"])
+        self.sql("update cues set next_fire_at=? where id=?", (self.base, cue["id"]))
+        with mock.patch.dict(watches.POLLERS, {"file": mock.Mock(side_effect=RuntimeError("adapter bug"))}):
+            report = self.tick(0)
+        self.assertEqual(report["fired"], [cue["id"]])
+        self.assertIn(f"watch {watch['id']}: RuntimeError: adapter bug", report["errors"])
+        self.assertEqual(self.sql("select failures from watches")[0][0], 1)
+        with mock.patch.object(watches, "poll", side_effect=RuntimeError("store bug")):
+            report = self.tick(10)
+        self.assertIn("watches: RuntimeError: store bug", report["errors"])
+        with mock.patch.dict(watches.POLLERS, {"file": mock.Mock(side_effect=TimeoutError("pass timed out"))}):
+            self.sql("update watches set next_poll_at=0, backoff_until=null")
+            with self.assertRaises(TimeoutError):
+                self.tick(20)
+
+    def test_a_fifo_is_refused_and_never_read(self) -> None:
+        fifo = self.target / "fifo"
+        os.mkfifo(fifo)
+        with self.assertRaises(cues.CueError):
+            self.watch(params={"path": str(fifo)})
+        later = self.target / "later"
+        watch = self.watch(params={"path": str(later)})
+        self.tick(0)
+        os.mkfifo(later)
+        started = time.monotonic()
+        self.tick(60)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertIn("not a regular file", self.sql("select last_error from watches where id=?", (watch["id"],))[0][0])
+
+    def test_a_ref_that_moves_back_and_forth_reports_every_move(self) -> None:
+        repo, git = self.git_repo()
+        first = self.head(repo)
+        watch = self.watch("git", {"repo": str(repo), "ref": "main"})
+        self.tick(0)
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "B"], check=True)
+        second = self.head(repo)
+        for offset, sha in ((60, None), (120, first), (180, second)):
+            if sha:
+                subprocess.run([*git, "reset", "-q", "--hard", sha], check=True)
+            self.tick(offset)
+        self.assertEqual(len(self.changes(watch["id"])), 3)
+
+    def test_a_reopened_pr_no_longer_expires(self) -> None:
+        bin_dir, gh_dir = self.root / "bin", self.root / "gh"
+        bin_dir.mkdir()
+        gh_dir.mkdir()
+        (bin_dir / "gh").write_text(STUB_GH)
+        (bin_dir / "gh").chmod(0o755)
+        self.write("dispatcher.json", {"mode": "server"})
+        with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "STUB_GH_DIR": str(gh_dir)}):
+            (gh_dir / "body.json").write_text(json.dumps({"rev": 1, "title": "t", "state": "open", "closed_at": None}))
+            closed = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.base))
+            self.watch("gh", {"endpoint": "repos/o/r/pulls/1"})
+            self.tick(0)
+            (gh_dir / "body.json").write_text(json.dumps({"rev": 2, "title": "t", "state": "closed", "closed_at": closed}))
+            self.tick(60)
+            self.assertIsNotNone(self.sql("select expires_at from watches")[0][0])
+            (gh_dir / "body.json").write_text(json.dumps({"rev": 3, "title": "t", "state": "open", "closed_at": None}))
+            self.tick(120)
+        self.assertEqual(tuple(self.sql("select expires_at, status from watches")[0]), (None, "active"))
+
+    def test_git_url_credentials_are_refused_and_never_shown(self) -> None:
+        secret = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef0123"
+        with self.assertRaises(cues.CueError):
+            self.watch("git", {"url": f"https://user:{secret}@example.invalid/o/r.git", "ref": "main"})
+        watch = self.watch("git", {"url": "https://example.invalid/o/r.git", "ref": "main"})
+        leaked = f"https://user:{secret}@example.invalid/o/r.git"
+        self.sql(
+            "update watches set item_key=?, source=?, params_json=?, failures=4, next_poll_at=0 where id=?",
+            (f"{leaked}#main", leaked, json.dumps({"url": leaked, "ref": "main"}), watch["id"]),
+        )
+        with mock.patch.dict(os.environ, {"GIT_TERMINAL_PROMPT": "0"}):
+            self.tick(0)
+        self.assertNotIn(secret, json.dumps(watches.list_watches(self.config)))
+        self.assertTrue(self.alerts)
+        self.assertNotIn(secret, " ".join(self.alerts))
+
+    def test_repeated_back_offs_count_toward_unreadable(self) -> None:
+        self.write("dispatcher.json", {"mode": "server"})
+        script, reply = self.root / "cmd.py", self.root / "reply.json"
+        script.write_text(STUB_COMMAND)
+        reply.write_text(json.dumps({"out": {"retry_after": 10**9}, "exit": watches.EXIT_BACKOFF}))
+        watch = self.watch("command", {"argv": [sys.executable, str(script), str(reply)], "name": "inbox"})
+        for _ in range(watches.MAX_FAILURES):
+            due = self.sql("select next_poll_at from watches")[0][0]
+            self.assertLessEqual(due - self.base, watches.MAX_FAILURES * watches.BACKOFF_CAP_S)
+            cues.tick(self.config, due)
+        self.assertEqual(self.sql("select status from watches")[0][0], "unreadable")
+        self.assertEqual(watches.list_watches(self.config)["needs_you"], [watch["id"]])
+
+
+class RunEnvTests(CueTestCase):
+    def test_a_run_carries_its_chain_and_depth_in_its_env(self) -> None:
+        cue = self.add()
+        self.sql("update cues set depth=2, chain_id='chain-x' where id=?", (cue["id"],))
+        run_id = cues.tick(self.config, self.due_now(cue["id"]))["started"][0]
+        self.wait_exit(run_id)
+        env = json.loads((self.target / "env.json").read_text())
+        self.assertEqual((env.get("AGENT_WORKBENCH_CUE_DEPTH"), env.get("AGENT_WORKBENCH_CHAIN_ID")), ("2", "chain-x"))

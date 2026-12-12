@@ -13,11 +13,13 @@ import os
 import random
 import re
 import sqlite3
+import stat
 import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping
+from urllib.parse import urlsplit
 
 from . import cues
 from .config import WorkbenchConfig, default_config
@@ -49,7 +51,6 @@ DEPTH_ENV = "AGENT_WORKBENCH_CUE_DEPTH"
 # Fields a source bumps without a real change, left out of the content hash.
 VOLATILE = ("updated_at", "pushed_at", "etag", "node_id")
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-GIT_COMMIT = re.compile(r"\bgit\b[^|;&]*\bcommit\b")
 
 SCHEMA = """
 create table if not exists watches(
@@ -62,14 +63,16 @@ create table if not exists watches(
   expires_at integer, unique(source, item_key, owner_member));
 create table if not exists changes(
   id integer primary key, watch_id integer not null, dedupe_key text not null unique, observed_at integer not null,
-  since_at integer, version text, old_hash text, new_hash text, actor text, summary text, url text,
-  run_id integer, chain_id text, depth integer, state text not null, cue_id integer, fire_at integer,
+  since_at integer, item text, version text, old_hash text, new_hash text, actor text, summary text, url text,
+  run_key text, chain_id text, depth integer, state text not null, cue_id integer, fire_at integer,
   queue_id integer, acked_at integer, outcome text);
 create index if not exists changes_state on changes(state, watch_id);
 create table if not exists run_writes(
-  id integer primary key, run_id integer not null, kind text not null, value text not null, chain_id text,
+  id integer primary key, run_key text not null, kind text not null, value text not null, chain_id text,
   depth integer, at integer not null);
 create index if not exists run_writes_value on run_writes(kind, value, at);
+create table if not exists ref_snapshots(
+  run_key text not null, repo_ref text not null, sha text, at integer not null, primary key(run_key, repo_ref));
 """
 
 
@@ -117,8 +120,8 @@ def _identity(adapter: str, params: dict[str, Any]) -> tuple[str, str, dict[str,
     """(source, item_key, params as stored) for a watch, refusing what an adapter cannot follow."""
     if adapter == "file":
         path = os.path.realpath(Path(str(params.get("path") or "")).expanduser())
-        if not params.get("path") or Path(path).is_dir():
-            raise cues.CueError("a file watch needs path, a file")
+        if not params.get("path") or (os.path.exists(path) and not stat.S_ISREG(os.stat(path).st_mode)):
+            raise cues.CueError("a file watch needs path, a regular file")
         return "file", path, {"path": path}
     if adapter == "git":
         ref = str(params.get("ref") or "HEAD")
@@ -132,6 +135,9 @@ def _identity(adapter: str, params: dict[str, Any]) -> tuple[str, str, dict[str,
         url = str(params.get("url") or "")
         if not url or url.startswith("-"):
             raise cues.CueError("a git watch needs repo (a local folder) or url")
+        parts = urlsplit(url)
+        if parts.password or (parts.scheme in ("http", "https") and parts.username):
+            raise cues.CueError("a git url must not carry credentials; let git's credential helper supply them")
         return "git", f"{url}#{ref}", {"url": url, "ref": ref}
     if adapter == "gh":
         endpoint = str(params.get("endpoint") or "")
@@ -254,11 +260,17 @@ def _poll_file(watch: sqlite3.Row, params: dict[str, Any]) -> dict[str, Any]:
     except FileNotFoundError:
         stamp, digest = "absent", "absent"
     else:
+        if not stat.S_ISREG(info.st_mode):
+            raise PollError(f"{Path(path).name} is not a regular file")
         stamp = f"{info.st_mtime_ns}:{info.st_size}:{info.st_ino}"
         if stamp == watch["cursor"]:
             return {"cursor": stamp, "items": []}
-        sha = hashlib.sha256()
-        with open(path, "rb") as handle:
+        # O_NONBLOCK and fstat, so a FIFO swapped in after the stat cannot block the pass.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise PollError(f"{Path(path).name} is not a regular file")
+            sha = hashlib.sha256()
             for block in iter(lambda: handle.read(1 << 20), b""):
                 sha.update(block)
         digest = sha.hexdigest()
@@ -312,7 +324,14 @@ def _http(output: str) -> tuple[int, dict[str, str], str]:
 
 def _retry_after(headers: dict[str, str]) -> int | None:
     value = headers.get("retry-after", "")
-    return int(value) if value.isdigit() else None
+    return _clamp(int(value)) if value.isdigit() else None
+
+
+def _clamp(seconds: Any) -> int | None:
+    """A source's wait as whole seconds, at most BACKOFF_CAP_S; anything else is no wait."""
+    if isinstance(seconds, bool) or not isinstance(seconds, int) or seconds < 0:
+        return None
+    return min(seconds, BACKOFF_CAP_S)
 
 
 def _poll_gh(watch: sqlite3.Row, params: dict[str, Any]) -> dict[str, Any]:
@@ -334,8 +353,7 @@ def _poll_gh(watch: sqlite3.Row, params: dict[str, Any]) -> dict[str, Any]:
     result: dict[str, Any] = {"etag": headers.get("etag"), "hash": digest, "retry_after": retry_after, "items": []}
     if isinstance(data, dict):
         closed = data.get("closed_at")
-        if isinstance(closed, str) and closed:
-            result["closed_at"] = closed
+        result["closed_at"] = closed if isinstance(closed, str) and closed else None
     if digest != watch["content_hash"]:
         fields = data if isinstance(data, dict) else {}
         title = " ".join(str(fields[key]) for key in ("title", "name", "state") if isinstance(fields.get(key), (str, int))) or "changed"
@@ -356,7 +374,7 @@ def _poll_command(watch: sqlite3.Row, params: dict[str, Any]) -> dict[str, Any]:
             retry = json.loads(proc.stdout).get("retry_after")
         except (ValueError, AttributeError):
             pass  # a back-off needs no body
-        return {"backoff": True, "retry_after": retry if isinstance(retry, int) else None}
+        raise PollError("the source asked to back off", _clamp(retry))
     if proc.returncode != 0:
         raise PollError(f"watch command exited {proc.returncode}: {(proc.stderr or '').strip()[:200]}")
     data = json.loads(proc.stdout)
@@ -368,7 +386,7 @@ def _poll_command(watch: sqlite3.Row, params: dict[str, Any]) -> dict[str, Any]:
     retry = data.get("retry_after")
     return {
         "cursor": data.get("cursor"), "etag": data.get("etag"), "items": items,
-        "retry_after": retry if isinstance(retry, int) else None,
+        "retry_after": _clamp(retry),
     }
 
 
@@ -402,7 +420,13 @@ def poll(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: int, 
     for watch in due:
         if time.monotonic() - started > POLL_BUDGET_S:
             break
-        _poll_one(conn, config, st, watch, now)
+        try:
+            _poll_one(conn, config, st, watch, now)
+        except TimeoutError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - recorded on the watch and reported; one watch never stops the pass
+            report["errors"].append(f"watch {watch['id']}: {type(exc).__name__}: {exc}")
+            _failed(conn, st, watch, now, f"{type(exc).__name__}: {exc}", None)
     _wake(conn, st, now, report)
 
 
@@ -422,19 +446,12 @@ def _poll_one(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, watch
     except PollError as exc:
         _failed(conn, st, watch, now, str(exc), exc.retry_after)
         return
+    except TimeoutError:
+        raise
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         _failed(conn, st, watch, now, f"{type(exc).__name__}: {exc}", None)
         return
     retry = result.get("retry_after") or 0
-    if result.get("backoff"):
-        until = now + max(retry, watch["interval_s"])
-        with conn:
-            conn.execute(
-                "update watches set last_polled_at=?, backoff_until=?, next_poll_at=?, last_error='the source asked to back off' "
-                "where id=?",
-                (now, until, until, watch["id"]),
-            )
-        return
     baseline = watch["last_pass_at"] is None
     with conn:
         conn.execute(
@@ -442,10 +459,10 @@ def _poll_one(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, watch
             "last_polled_at=?, last_pass_at=?, failures=0, backoff_until=null, last_error=null, next_poll_at=? where id=?",
             (result.get("cursor"), result.get("etag"), result.get("hash"), now, now, now + max(watch["interval_s"], retry), watch["id"]),
         )
-        if result.get("closed_at") and not watch["expires_at"]:
-            closed = _epoch(result["closed_at"])
-            if closed:
-                conn.execute("update watches set expires_at=? where id=?", (closed + EXPIRE_AFTER_CLOSE_S, watch["id"]))
+        if "closed_at" in result:
+            closed = _epoch(result["closed_at"]) if result["closed_at"] else None
+            expires = closed + EXPIRE_AFTER_CLOSE_S if closed else None
+            conn.execute("update watches set expires_at=? where id=?", (expires, watch["id"]))
         if not baseline:
             for item in result.get("items") or []:
                 _record(conn, watch, item, now, since=watch["last_pass_at"], old_hash=watch["content_hash"])
@@ -463,7 +480,7 @@ def _failed(conn: sqlite3.Connection, st: dict, watch: sqlite3.Row, now: int, er
     """Back off min(interval * 2^failures, 6 h) with 10% jitter, never under Retry-After; 5 in a row is unreadable."""
     failures = watch["failures"] + 1
     wait = int(min(watch["interval_s"] * 2 ** failures, BACKOFF_CAP_S) * random.uniform(0.9, 1.1))
-    wait = max(wait, retry_after or 0)
+    wait = min(max(wait, retry_after or 0), BACKOFF_CAP_S)
     status = "unreadable" if failures >= MAX_FAILURES else watch["status"]
     with conn:
         conn.execute(
@@ -471,7 +488,8 @@ def _failed(conn: sqlite3.Connection, st: dict, watch: sqlite3.Row, now: int, er
             (failures, now, now + wait, now + wait, redact(error)[:500], status, watch["id"]),
         )
     if status == "unreadable":
-        cues._alert(conn, st, f"watch:{watch['id']}", f"watch {watch['id']} ({watch['source']} {watch['item_key']}) is unreadable: {redact(error)[:200]}", now)
+        text = redact(f"watch {watch['id']} ({watch['source']} {watch['item_key']}) is unreadable: {error}")
+        cues._alert(conn, st, f"watch:{watch['id']}", text[:400], now)
 
 
 def _flap(conn: sqlite3.Connection, watch_id: int, now: int) -> None:
@@ -494,8 +512,15 @@ def _record(
     old_hash: str | None = None,
     origin: dict[str, Any] | None = None,
 ) -> int | None:
-    """One observed change, deduped on sha256(watch|version|hash); returns its id, or None for a repeat."""
+    """One observed change, deduped on the item's previous change as well as its version and hash; None for a repeat."""
     version, digest = str(item["version"]), str(item["hash"])
+    key = str(item.get("key") or watch["item_key"])
+    prior = conn.execute(
+        "select id, new_hash from changes where watch_id=? and item=? order by id desc limit 1", (watch["id"], key)
+    ).fetchall()
+    prior_id, prior_hash = (prior[0]["id"], prior[0]["new_hash"]) if prior else (0, old_hash)
+    if prior_hash == digest:
+        return None
     state, outcome = "new", None
     actor = item.get("actor") if isinstance(item.get("actor"), str) else None
     if actor and actor in json.loads(watch["ignore_actors"] or "[]"):
@@ -506,12 +531,13 @@ def _record(
         state, outcome = "suppressed", "shadow"
     origin = origin or {}
     inserted = conn.execute(
-        "insert into changes(watch_id, dedupe_key, observed_at, since_at, version, old_hash, new_hash, actor, summary, url, "
-        "run_id, chain_id, depth, state, outcome) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) on conflict(dedupe_key) do nothing",
+        "insert into changes(watch_id, dedupe_key, observed_at, since_at, item, version, old_hash, new_hash, actor, summary, "
+        "url, run_key, chain_id, depth, state, outcome) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) on conflict(dedupe_key) do nothing",
         (
-            watch["id"], _hash(f"{watch['id']}|{version}|{digest}"), now, since, version, old_hash, digest, actor,
-            _title(item.get("title") or item.get("summary") or "changed"), item.get("url") if isinstance(item.get("url"), str) else None,
-            origin.get("run_id"), origin.get("chain_id"), origin.get("depth"), state, outcome,
+            watch["id"], _hash(f"{watch['id']}|{key}|{prior_id}|{prior_hash}|{version}|{digest}"), now, since, key, version,
+            prior_hash, digest, actor, _title(item.get("title") or item.get("summary") or "changed"),
+            item.get("url") if isinstance(item.get("url"), str) else None,
+            origin.get("run_key"), origin.get("chain_id"), origin.get("depth"), state, outcome,
         ),
     )
     if not inserted.rowcount:
@@ -524,18 +550,29 @@ def _title(text: Any) -> str:
     return CONTROL.sub(" ", str(text)).strip()[:TITLE_CHARS]
 
 
-def _run_origin(conn: sqlite3.Connection, run_id: int, env: Mapping[str, str] | None = None) -> dict[str, Any]:
+def _run_columns(conn: sqlite3.Connection) -> tuple[str, bool]:
+    """The run key expression, and whether runs has run_key; older stores key a run on its integer id."""
+    if "run_key" in {row[1] for row in conn.execute("pragma table_info(runs)")}:
+        return "coalesce(r.run_key, cast(r.id as text))", True
+    return "cast(r.id as text)", False
+
+
+def _run_origin(conn: sqlite3.Connection, run_key: str, env: Mapping[str, str] | None = None) -> dict[str, Any]:
     """The cue, chain and depth of a run: its queue item when the dispatcher knows it, else what the run's env said."""
+    key_expr, has_key = _run_columns(conn)
+    number = int(run_key) if run_key.isdigit() else -1
     rows = conn.execute(
-        "select q.cue_id, q.chain_id, q.depth from runs r join queue q on q.id=r.queue_id where r.id=?", (run_id,)
+        f"select {key_expr} as run_key, q.cue_id, q.chain_id, q.depth from runs r join queue q on q.id=r.queue_id "
+        + ("where r.run_key=? or r.id=?" if has_key else "where r.id=?"),
+        (run_key, number) if has_key else (number,),
     ).fetchall()
     if rows:
-        return {"run_id": run_id, "cue_id": rows[0]["cue_id"], "chain_id": rows[0]["chain_id"], "depth": rows[0]["depth"]}
-    rows = conn.execute("select chain_id, depth from run_writes where run_id=? order by id desc limit 1", (run_id,)).fetchall()
+        return dict(rows[0])
+    rows = conn.execute("select chain_id, depth from run_writes where run_key=? order by id desc limit 1", (run_key,)).fetchall()
     if rows:
-        return {"run_id": run_id, "cue_id": None, "chain_id": rows[0]["chain_id"], "depth": rows[0]["depth"]}
+        return {"run_key": run_key, "cue_id": None, "chain_id": rows[0]["chain_id"], "depth": rows[0]["depth"]}
     env = env or {}
-    return {"run_id": run_id, "cue_id": None, "chain_id": env.get(cues.RUN_ENV["chain_id"]) or None, "depth": _env_depth(env)}
+    return {"run_key": run_key, "cue_id": None, "chain_id": env.get(cues.RUN_ENV["chain_id"]) or None, "depth": _env_depth(env)}
 
 
 def _env_depth(env: Mapping[str, str]) -> int | None:
@@ -543,20 +580,35 @@ def _env_depth(env: Mapping[str, str]) -> int | None:
     return int(value) if value.isdigit() else None
 
 
-def _attribute(conn: sqlite3.Connection, change: sqlite3.Row) -> dict[str, Any] | None:
-    """The run whose recorded write made a file or git change, if any."""
+def _attribute(conn: sqlite3.Connection, change: dict[str, Any]) -> dict[str, Any] | None:
+    """The run that made a change: by its recorded write or commit, else the runs that were live while it happened.
+
+    A run of the owner's own cue that was live wins, so a write the hooks could not see still never wakes its own watch;
+    otherwise the deepest live chain is taken, so an unseen write cannot reset the depth to 0.
+    """
+    rows: list = []
     if change["adapter"] == "file":
         rows = conn.execute(
-            "select run_id from run_writes where kind='path' and value=? and at >= ? and at <= ? order by at desc limit 1",
+            "select run_key from run_writes where kind='path' and value=? and at >= ? and at <= ? order by at desc limit 1",
             (change["item_key"], (change["since_at"] or 0) - WRITE_SLACK_S, change["observed_at"] + WRITE_SLACK_S),
         ).fetchall()
     elif change["adapter"] == "git":
         rows = conn.execute(
-            "select run_id from run_writes where kind='commit' and value=? order by at desc limit 1", (change["version"],)
+            "select run_key from run_writes where kind='commit' and value=? order by at desc limit 1", (change["version"],)
         ).fetchall()
-    else:
-        return None
-    return _run_origin(conn, rows[0]["run_id"]) if rows else None
+    if rows:
+        return _run_origin(conn, rows[0]["run_key"])
+    key_expr, _has_key = _run_columns(conn)
+    live = conn.execute(
+        f"select {key_expr} as run_key, q.cue_id, q.chain_id, q.depth from runs r join queue q on q.id=r.queue_id "
+        "where r.mode != 'upkeep' and r.status not in ('missed', 'skipped') and r.started_at <= ? "
+        "and coalesce(r.ended_at, ?) >= ? order by q.depth desc",
+        (change["observed_at"], change["observed_at"], change["since_at"] or change["observed_at"]),
+    ).fetchall()
+    for run in live:
+        if run["cue_id"] == change["owner_cue"]:
+            return dict(run)
+    return dict(live[0]) if live else None
 
 
 def _wake(conn: sqlite3.Connection, st: dict, now: int, report: dict) -> None:
@@ -568,15 +620,15 @@ def _wake(conn: sqlite3.Connection, st: dict, now: int, report: dict) -> None:
     groups: dict[int, list[dict[str, Any]]] = {}
     for row in pending:
         change = dict(row)
-        if change["run_id"] is None:
-            origin = _attribute(conn, row)
+        if change["run_key"] is None and change["depth"] is None:
+            origin = _attribute(conn, change)
             if origin:
-                change.update(run_id=origin["run_id"], chain_id=origin["chain_id"], depth=origin["depth"])
+                change.update(run_key=origin["run_key"], chain_id=origin["chain_id"], depth=origin["depth"] or 0)
                 own = origin["cue_id"] == change["owner_cue"]
                 with conn:
                     conn.execute(
-                        "update changes set run_id=?, chain_id=?, depth=?, state=?, outcome=? where id=?",
-                        (origin["run_id"], origin["chain_id"], origin["depth"], "suppressed" if own else "new",
+                        "update changes set run_key=?, chain_id=?, depth=?, state=?, outcome=? where id=?",
+                        (origin["run_key"], origin["chain_id"], change["depth"], "suppressed" if own else "new",
                          "own run" if own else None, change["id"]),
                     )
                 if own:
@@ -619,7 +671,7 @@ def _fire(conn: sqlite3.Connection, cue_id: int, ready: list[dict[str, Any]], no
     parents = [c for c in ready if c["depth"] is not None]
     parent = max(parents, key=lambda c: c["depth"]) if parents else None
     depth = parent["depth"] + 1 if parent else 0
-    chain = (parent["chain_id"] or f"run:{parent['run_id']}") if parent else None
+    chain = (parent["chain_id"] or f"run:{parent['run_key']}") if parent else None
     lines = [f"watch#{watch_id} {json.dumps(c['summary'], ensure_ascii=False)}" for watch_id, c in list(latest.items())[:PROMPT_WATCHES]]
     if len(latest) > PROMPT_WATCHES:
         lines.append(f"and {len(latest) - PROMPT_WATCHES} more watches")
@@ -652,7 +704,7 @@ def change_emit(
     summary: str,
     url: str | None = None,
     actor: str | None = None,
-    run_id: int | None = None,
+    run_key: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """A change pushed by a member that already reads the source; recorded on every push watch of that item."""
@@ -661,7 +713,7 @@ def change_emit(
     now = int(time.time())
     conn = _open(config)
     try:
-        origin = _run_origin(conn, run_id, env) if run_id is not None else None
+        origin = _run_origin(conn, str(run_key), env) if run_key else None
         recorded = []
         with conn:
             for watch in conn.execute(
@@ -680,37 +732,69 @@ def change_emit(
     return {"recorded": recorded}
 
 
-def record_write(config: WorkbenchConfig, payload: dict[str, Any], env: Mapping[str, str] | None = None) -> dict[str, Any] | None:
-    """From a cue run's PostToolUse payload: the file it wrote, or the commit it made, so its own watches skip them."""
-    env = os.environ if env is None else env
-    run_id = env.get(cues.RUN_ENV["run_id"], "")
-    if not run_id.isdigit():
+def _ref_sha(repo: str, ref: str) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+    except subprocess.TimeoutExpired:
         return None
-    tool_input = payload.get("tool_input") or {}
-    if payload.get("tool_name") == "Bash":
-        command = tool_input.get("command")
-        cwd = payload.get("cwd")
-        if not isinstance(command, str) or not GIT_COMMIT.search(command) or not isinstance(cwd, str):
-            return None
-        proc = subprocess.run(["git", "-C", cwd, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10, check=False)
-        if proc.returncode != 0:
-            return None
-        kind, value = "commit", proc.stdout.strip()
-    else:
-        path = tool_input.get("file_path") or tool_input.get("notebook_path")
-        if not isinstance(path, str) or not path:
-            return None
-        kind, value = "path", os.path.realpath(path)
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+def record_write(config: WorkbenchConfig, payload: dict[str, Any], env: Mapping[str, str] | None = None) -> dict[str, Any] | None:
+    """From a cue run's hook payload: the file it edited, or every watched ref a Bash call moved, so its own watches skip them.
+
+    Before a Bash call the watched local refs are snapshotted; after it, any ref that moved is the run's commit,
+    whatever git command moved it.
+    """
+    env = os.environ if env is None else env
+    run_key = env.get(cues.RUN_ENV["run_id"], "")
+    if not run_key:
+        return None
+    now = int(time.time())
+    recorded: list[tuple[str, str]] = []
     conn = _open(config)
     try:
+        if payload.get("tool_name") == "Bash":
+            refs = set()
+            for (params,) in conn.execute("select params_json from watches where adapter='git'").fetchall():
+                stored = json.loads(params)
+                if "repo" in stored:
+                    refs.add((stored["repo"], stored["ref"]))
+            pre = payload.get("hook_event_name") == "PreToolUse"
+            for repo, ref in sorted(refs):
+                sha = _ref_sha(repo, ref)
+                with conn:
+                    if pre:
+                        conn.execute(
+                            "insert or replace into ref_snapshots(run_key, repo_ref, sha, at) values(?,?,?,?)",
+                            (run_key, f"{repo}#{ref}", sha, now),
+                        )
+                        continue
+                    before = conn.execute(
+                        "select sha from ref_snapshots where run_key=? and repo_ref=?", (run_key, f"{repo}#{ref}")
+                    ).fetchall()
+                    conn.execute("delete from ref_snapshots where run_key=? and repo_ref=?", (run_key, f"{repo}#{ref}"))
+                    if before and sha and sha != before[0]["sha"]:
+                        recorded.append(("commit", sha))
+        else:
+            path = (payload.get("tool_input") or {}).get("file_path") or (payload.get("tool_input") or {}).get("notebook_path")
+            if isinstance(path, str) and path:
+                recorded.append(("path", os.path.realpath(path)))
         with conn:
-            conn.execute(
-                "insert into run_writes(run_id, kind, value, chain_id, depth, at) values(?,?,?,?,?,?)",
-                (int(run_id), kind, value, env.get(cues.RUN_ENV["chain_id"]) or None, _env_depth(env), int(time.time())),
-            )
+            conn.execute("delete from ref_snapshots where at < ?", (now - WRITES_KEEP_S,))
+            for kind, value in recorded:
+                conn.execute(
+                    "insert into run_writes(run_key, kind, value, chain_id, depth, at) values(?,?,?,?,?,?)",
+                    (run_key, kind, value, env.get(cues.RUN_ENV["chain_id"]) or None, _env_depth(env), now),
+                )
     finally:
         conn.close()
-    return {"run_id": int(run_id), "kind": kind, "value": value}
+    return {"run_key": run_key, "recorded": recorded}
 
 
 def change_ack(config: WorkbenchConfig, outcome: str, cue_id: int | None = None, change_ids: list[int] | None = None) -> dict[str, Any]:
@@ -758,7 +842,8 @@ def list_watches(config: WorkbenchConfig | None = None) -> dict[str, Any]:
     finally:
         conn.close()
     for row in rows:
-        row["last_error"] = redact(row["last_error"]) if row["last_error"] else row["last_error"]
+        for field in ("source", "item_key", "params_json", "last_error"):
+            row[field] = redact(row[field]) if row[field] else row[field]
     return {"available": True, "items": rows, "needs_you": [row["id"] for row in rows if row["status"] == "unreadable"]}
 
 
@@ -781,7 +866,8 @@ def change_list(
     finally:
         conn.close()
     for row in rows:
-        row["summary"] = redact(row["summary"]) if row["summary"] else row["summary"]
+        for field in ("summary", "url"):
+            row[field] = redact(row[field]) if row[field] else row[field]
     return {"available": True, "items": rows}
 
 

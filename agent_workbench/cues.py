@@ -713,6 +713,7 @@ def _start(
             )
             argv = _memory_capped(argv, profile, st)
         env.update({name: identity[key] for key, name in RUN_ENV.items() if identity[key]})
+        env["AGENT_WORKBENCH_CUE_DEPTH"] = str(item["depth"] or 0)
         base = runs_dir(config) / str(run_id)
         base.parent.mkdir(parents=True, exist_ok=True)
         proc = subprocess.Popen(
@@ -1172,7 +1173,12 @@ def _pass(config: WorkbenchConfig, now: int | None = None) -> dict[str, Any]:
         # Imported here because watches builds on this module.
         from . import watches
 
-        watches.poll(conn, config, st, now, report)
+        try:
+            watches.poll(conn, config, st, now, report)
+        except TimeoutError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - reported; a watch fault never stops reaping or dispatch
+            report["errors"].append(f"watches: {type(exc).__name__}: {exc}")
         _fire_due(conn, config, st, now, report)
         _dispatch(conn, config, st, now, report)
         with conn:
