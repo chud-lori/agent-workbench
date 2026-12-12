@@ -48,7 +48,7 @@ capabilities: a searchable code/product index, a persistent cross-tool memory
         |  knowledge.py    doc search, brief_task, brain health, stores |
         |  graph.py        note links from inline refs (read-only)      |
         |  graph_server.py graph HTML export, shared page assets        |
-        |  bench_server.py loopback read-only console (web/, web/bench/)|
+        |  bench_server.py loopback operator console (web/, web/bench/)|
         |  cues.py         cue dispatcher: queue, runs, upkeep, kill switch|
         |  scanners.py     doctor: secrets/MCP/permissions/stale docs   |
         |  work_sources.py sidecar connector health (no secrets)        |
@@ -417,3 +417,26 @@ cap) and `max_search_results` (50 — default `search_knowledge` limit).
   offline. The one exception is opt-in: the server cue dispatcher (`cue run`, installed
   only by `setup.sh --crew`) is a separate process that only launches the user's own
   CLI. Network access happens only inside commands the user declares.
+
+## Bench: self-started work and writes
+
+`bench_crew.py` serves the Overview, Cues, Crew, Asks and Watches pages. It reads through
+`cues.list_cues`, `cues.queue_view`, `cues.list_runs`, `ledger.session_states`,
+`guards.guard_report` and the `note_due` table, and opens any store it queries itself with
+`mode=ro`; a test fails if a read opens SQLite any other way. Asks and watches are reached
+through a narrow contract, so a workbench without those modules shows "not installed":
+
+| Module | Read | Write |
+|---|---|---|
+| `agent_workbench.asks` | `list_asks(config)` → `{available, items}` | `answer_ask(id, answer, answered_by=, via=, config=)` |
+| `agent_workbench.watches` | `list_watches(config)` → `{available, items}`, `watch_metrics(config)` → dict | none |
+
+Until the asks module exists, guard asks come from the unattended guard's `asks_pending`
+table and are answered with `unattended.answer_ask`.
+
+`bench_actions.py` holds the writes. The handler checks, in order: `Host`, session cookie,
+`Origin`, the `X-Bench-CSRF` token, a JSON content type and a body of at most 16 KB. Stop
+(`cues.pause(hard=True)`) needs nothing more; every other action needs `--allow-writes`.
+Each authenticated attempt, done or refused, is one `guard_events` row with hook `bench`
+and rule `bench:<action>`, written by the hooks' own `guard_log.log_event`. The row has no
+session id, because `guard_report` lists a session id it never saw register as unguarded.
