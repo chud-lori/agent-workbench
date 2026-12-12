@@ -194,7 +194,10 @@ class DispatchTests(CueTestCase):
             env={**os.environ, "AGENT_WORKBENCH_STATE_DIR": str(self.state)},
         )
         self.assertEqual(proc.returncode, 1, proc.stderr)
-        self.assertIn("unattended guard not installed (#61)", proc.stdout)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["started"], [])
+        # Without #61 the module is missing; with it, its hooks are not installed in this temp state.
+        self.assertTrue(any(e.startswith(("unattended guard not installed", "unattended guard not ready")) for e in report["errors"]), report["errors"])
 
     def test_a_usage_limit_holds_items_until_it_resets(self) -> None:
         cue = self.add()
