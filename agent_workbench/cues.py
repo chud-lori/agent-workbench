@@ -1162,13 +1162,17 @@ def _pass(config: WorkbenchConfig, now: int | None = None) -> dict[str, Any]:
     st = settings(config)
     report: dict[str, Any] = {
         "mode": st["mode"], "errors": list(st["errors"]), "fired": [], "missed": [], "started": [], "reaped": [],
-        "upkeep": [], "paused": [],
+        "upkeep": [], "paused": [], "woke": [],
     }
     conn = _open(config)
     try:
         _seed_upkeep(conn, now)
         _sync_commands(conn, config, now, report["errors"])
         _reap(conn, config, st, now, report)
+        # Imported here because watches builds on this module.
+        from . import watches
+
+        watches.poll(conn, config, st, now, report)
         _fire_due(conn, config, st, now, report)
         _dispatch(conn, config, st, now, report)
         with conn:

@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 
 from .activity import recent_activity
-from . import bench_server, cues
+from . import bench_server, cues, watches
 from .brain import amend, export, forget, promote, recall, remember, resolve, snooze
 from .code_index import code_search, codebase_overview, index_status, rebuild_index, refresh_index
 from .config import WorkbenchConfig, default_config
@@ -222,6 +222,46 @@ def main(argv: list[str] | None = None) -> int:
     cue_exec = cue_sub.add_parser("exec", help="Internal: the process-group leader the dispatcher starts for a run")
     cue_exec.add_argument("base")
     cue_exec.add_argument("argv", nargs=argparse.REMAINDER)
+    cue_watch = cue_sub.add_parser("watch", help="Watches: wake an owner only when a followed source really changed")
+    watch_sub = cue_watch.add_subparsers(dest="watch_command", required=True)
+    watch_add = watch_sub.add_parser("add", help="Follow one item; local mode allows file, git and push")
+    watch_add.add_argument("adapter", choices=watches.ADAPTERS)
+    watch_add.add_argument("--path", help="file: the file")
+    watch_add.add_argument("--repo", help="git: a local repository folder")
+    watch_add.add_argument("--url", help="git: a remote URL, read with ls-remote")
+    watch_add.add_argument("--ref", help="git: the ref to follow (default HEAD)")
+    watch_add.add_argument("--endpoint", help="gh: a gh api path, such as repos/OWNER/REPO/pulls/1")
+    watch_add.add_argument("--argv-json", help="command: the argv as a JSON list (server mode only)")
+    watch_add.add_argument("--name", help="command: the item the command follows")
+    watch_add.add_argument("--source", help="push: the source name change-emit will use")
+    watch_add.add_argument("--key", help="push: the item key change-emit will use")
+    watch_add.add_argument("--target", required=True, help="Folder the owner's run works in")
+    watch_add.add_argument("--profile", required=True, help="A profile from .state/crew/profiles.json")
+    watch_add.add_argument("--owner", default=None, help="Who is woken (default: profile@target); one wake per owner")
+    watch_add.add_argument("--interval", type=int, default=watches.DEFAULT_INTERVAL_S, help="Seconds between polls, at least 60")
+    watch_add.add_argument("--ignore-actor", action="append", default=[], help="An actor whose changes never wake (repeatable)")
+    watch_add.add_argument("--shadow", action="store_true", help="Record changes but wake nobody")
+    watch_list = watch_sub.add_parser("list", help="Watches, their state, and which need you")
+    watch_list.add_argument("--json", action="store_true")
+    watch_rm = watch_sub.add_parser("rm", help="Stop a watch; its undelivered changes are dropped")
+    watch_rm.add_argument("id", type=int)
+    watch_sub.add_parser("metrics", help="wake_precision and change counts over the last 7 days")
+    cue_changes = cue_sub.add_parser("changes", help="Changes watches observed, newest first")
+    cue_changes.add_argument("--cue", type=int, default=None)
+    cue_changes.add_argument("--watch", type=int, default=None)
+    cue_changes.add_argument("--limit", type=int, default=100)
+    emit = cue_sub.add_parser("change-emit", help="Push a change you saw to every push watch on that item")
+    for name in ("source", "key", "version", "hash", "summary"):
+        emit.add_argument(f"--{name}", required=True)
+    emit.add_argument("--url", default=None)
+    emit.add_argument("--actor", default=None)
+    emit.add_argument("--run-id", type=int, default=None, help="The run that made the change (default: this run's own)")
+    ack = cue_sub.add_parser("change-ack", help="Say what a wake led to")
+    ack_target = ack.add_mutually_exclusive_group(required=True)
+    ack_target.add_argument("--cue", type=int)
+    ack_target.add_argument("--ids", type=int, nargs="+")
+    ack.add_argument("--outcome", choices=("acted", "noop"), required=True)
+    cue_sub.add_parser("record-write", help="Internal: record a cue run's write from a PostToolUse payload on stdin")
     claim_cmd = sub.add_parser(
         "claim-edit", help="Claim the file in a PostToolUse edit payload on stdin for a session (used by the claim hook)"
     )
@@ -549,11 +589,70 @@ def _cue(args: argparse.Namespace, config: WorkbenchConfig) -> int:
         if not report["ok"]:
             print(dump_json(report))
         return 0 if report["ok"] else 1
+    elif command == "watch":
+        return _watch(args, config)
+    elif command == "changes":
+        print(dump_json(watches.change_list(config, cue_id=args.cue, watch_id=args.watch, limit=args.limit)))
+    elif command == "change-emit":
+        import os
+
+        run_id = args.run_id
+        if run_id is None and os.environ.get(cues.RUN_ENV["run_id"], "").isdigit():
+            run_id = int(os.environ[cues.RUN_ENV["run_id"]])
+        print(dump_json(watches.change_emit(
+            config, args.source, args.key, args.version, args.hash, args.summary, args.url, args.actor, run_id, os.environ,
+        )))
+    elif command == "change-ack":
+        print(dump_json(watches.change_ack(config, args.outcome, cue_id=args.cue, change_ids=args.ids)))
+    elif command == "record-write":
+        import json
+        import sys
+
+        watches.record_write(config, json.loads(sys.stdin.read()))
     elif command == "os-diff":
         report = cues.os_diff(config, apply=args.apply)
         print(dump_json(report))
         return 1 if any(report[key] for key in ("missing", "changed", "unmanaged", "both")) and not args.apply else 0
     return 0
+
+
+def _watch(args: argparse.Namespace, config: WorkbenchConfig) -> int:
+    import json
+
+    command = args.watch_command
+    if command == "add":
+        fields = ("path", "repo", "url", "ref", "endpoint", "name", "source")
+        params = {name: getattr(args, name) for name in fields if getattr(args, name)}
+        if args.key:
+            params["item_key"] = args.key
+        if args.argv_json:
+            try:
+                params["argv"] = json.loads(args.argv_json)
+            except ValueError as exc:
+                raise cues.CueError(f"--argv-json is not JSON: {exc}") from None
+        print(dump_json(watches.add_watch(
+            config, args.adapter, params, args.target, args.profile, owner=args.owner, interval_s=args.interval,
+            ignore_actors=args.ignore_actor, shadow=args.shadow,
+        )))
+    elif command == "list":
+        report = watches.list_watches(config)
+        print(dump_json(report) if args.json else _format_watches(report))
+    elif command == "rm":
+        print(dump_json(watches.remove_watch(config, args.id)))
+    elif command == "metrics":
+        print(dump_json(watches.watch_metrics(config)))
+    return 0
+
+
+def _format_watches(report: dict) -> str:
+    if not report["available"]:
+        return report["reason"]
+    lines = [
+        f"{watch['id']:>4}  {watch['adapter']:<7} {watch['status']:<10} cue {watch['cue_id']}  {watch['source']} {watch['item_key']}"
+        + (f"  ({watch['last_error'][:80]})" if watch["last_error"] else "")
+        for watch in report["items"]
+    ]
+    return "\n".join(lines) or "No watches."
 
 
 def _when(epoch: int | None) -> str:

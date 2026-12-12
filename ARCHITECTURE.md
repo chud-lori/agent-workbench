@@ -417,3 +417,22 @@ cap) and `max_search_results` (50 — default `search_knowledge` limit).
   offline. The one exception is opt-in: the server cue dispatcher (`cue run`, installed
   only by `setup.sh --crew`) is a separate process that only launches the user's own
   CLI. Network access happens only inside commands the user declares.
+
+## 8. Watch cues (`watches.py` → `.state/crew.sqlite`)
+
+A watch follows one source item for one owner and wakes the owner only when the item really changed.
+Polling runs inside the dispatcher pass, before due cues fire, so `cue tick` and `cue run` drive it and no
+other process exists.
+
+| Part | How |
+|---|---|
+| Store | `watches` (`unique(source, item_key, owner_member)`), `changes` (`dedupe_key = sha256(watch\|version\|hash)`, unique), `run_writes` (a cue run's written paths and commits) |
+| Adapters | `file`: `stat`, sha256 only when the stat moved. `git`: `rev-parse` on a local repo or `ls-remote` on a URL. `gh`: the user's `gh api --include` with `If-None-Match`; a 304 is no change and resets failures. `command`: a user-declared argv, `{watch, cursor, etag}` on stdin, `{cursor, etag, items, retry_after}` on stdout, exit 75 backs off. `push`: `cue change-emit`. All are list argv, never a shell |
+| Local vs server | local mode runs `file`, `git` and `push`; `gh` only with `"watch_gh": true` in `dispatcher.json`; `command` fails with "server mode only" |
+| No-op touches | the gh body is hashed without `updated_at`, `pushed_at`, `etag` and `node_id`; a file touched with the same content is no change. The first poll is a baseline |
+| Wake | one cue of kind `watch` per owner (`source_ref watch:<owner>`). Changes settle for 2 min of quiet, or 10 min at most, then the cue's spec becomes `{"at": now}` with the prompt `[cue:<id>] N changes: watch#<id> "<title>"; ...; details: change_list cue=<id>`, and the pass's own firing step enqueues it. Titles are cut to 120 characters, stripped of control characters and quoted as JSON strings. The latest change per watch is `delivered`; earlier ones are `coalesced` |
+| Suppressed | an actor in `ignore_actors`; a change a run of the same watch cue made (its recorded write or commit); shadow watches. More than 6 changes an hour marks a watch `noisy`, which wakes at most hourly |
+| Chain depth | a change attributed to a run carries that run's `chain_id` and `depth` from its queue item; when the dispatcher does not know the run, from `AGENT_WORKBENCH_CHAIN_ID` and `AGENT_WORKBENCH_CUE_DEPTH`. The wake gets `depth + 1`, and a change whose wake would pass the cap (`cues.MAX_CHAIN_DEPTH` when defined, else 3) is dropped and reported |
+| Run writes | `harness/hooks/run-writes.sh` (`PostToolUse` on edits and Bash) exits at once outside a cue run; inside one it records the edited file, or `HEAD` after a `git commit`, keyed by `AGENT_WORKBENCH_RUN_ID` |
+| Failures | wait `min(interval * 2^failures, 6 h)` with ±10% jitter, never under `Retry-After`; 5 in a row make the watch `unreadable`, raise an alert and list it under `needs_you`. A gh item with `closed_at` expires 7 days after it |
+| CLI and readers | `cue watch add\|list\|rm\|metrics`, `cue changes`, `cue change-emit`, `cue change-ack --outcome acted\|noop`. `list_watches`, `change_list` and `watch_metrics` (`wake_precision`) are read-only and return plain dicts |
