@@ -418,12 +418,11 @@ cap) and `max_search_results` (50 — default `search_knowledge` limit).
   only by `setup.sh --crew`) is a separate process that only launches the user's own
   CLI. Network access happens only inside commands the user declares.
 
-<<<<<<< HEAD
 ## 8. Remote access (`remote.py`, server mode only)
 
 `bench_server.make_server` asks `remote.gate_for` about any non-loopback bind. In local mode that is "server mode only"; in server mode only the exact `tailscale ip -4` address passes, and `0.0.0.0`/`::` never do. A tailnet-bound server carries a `Gate`, and the handler's one hook (`_admitted`) sends every request through it before the bench's own `Host`, token and cookie checks. The gate trusts no identity header: it checks the peer range, refuses the node itself, asks `tailscale whois`, then counts the per-principal rate and checks `Host` (never `localhost` on this bind) and `Origin`, and writes exactly one `remote_audit` row per request before anything runs; if the row cannot be written the request gets 503. A rate-limited principal is the exception: only its first 429 is audited, the rest are counted in memory and written as one `rate_limited: N suppressed` row before its next admitted request. Malformed or unexpected input still gets a row and a 400, and `_Handler.timeout` (30 s) frees a stalled connection's thread, with a stalled `/mcp` body answered 408. Identity is the source address plus whois, so server mode assumes tailscaled's netfilter rules are on and no other network on the host uses `100.64.0.0/10`. `POST /mcp` reuses `mcp_server._handle_request` with a handler set built per principal from `remote.REMOTE_TOOLS` and `.state/remote-allow.txt`, and answers `tools/list` from the same set. `remote_send` only inserts into `remote_inbox` (state `held`); delivering a released message through the start primitive's wake is left to that primitive. Both tables live in `crew.sqlite`, created by `remote.py`.
-=======
-## 8. Watch cues (`watches.py` → `.state/crew.sqlite`)
+
+## 9. Watch cues (`watches.py` → `.state/crew.sqlite`)
 
 A watch follows one source item for one owner and wakes the owner only when the item really changed.
 Polling runs inside the dispatcher pass, before due cues fire, so `cue tick` and `cue run` drive it and no
@@ -441,4 +440,3 @@ other process exists.
 | Run writes | `harness/hooks/run-writes.sh` exits at once outside a cue run. Inside one, `PostToolUse` on an edit records the file; around a Bash call, `PreToolUse` snapshots every watched local ref and `PostToolUse` records each ref that moved, whatever git command moved it. Keyed by `AGENT_WORKBENCH_RUN_ID` as text, matched to `runs.run_key` when that column exists, else to `runs.id` |
 | Failures | wait `min(interval * 2^failures, 6 h)` with ±10% jitter, never under `Retry-After`, and every wait is capped at 6 h. A command's exit 75 counts as a failure. A watch that raises anything unexpected is marked failed and the pass goes on; a `TimeoutError` still propagates. 5 in a row make the watch `unreadable`, raise an alert and list it under `needs_you`. A gh item expires 7 days after its `closed_at`, recomputed on every 200, so a reopened item stops expiring |
 | CLI and readers | `cue watch add\|list\|rm\|metrics`, `cue changes`, `cue change-emit`, `cue change-ack --outcome acted\|noop`. `list_watches`, `change_list` and `watch_metrics` (`wake_precision`) are read-only, return plain dicts, and redact the source, item key, params, URL and errors |
->>>>>>> origin/feat/62-watch-cues-v2
