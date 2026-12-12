@@ -7,8 +7,10 @@ The guard hooks file asks through unattended.file_ask, so the top level stays st
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
+import secrets
 import sqlite3
 import sys
 import time
@@ -48,6 +50,7 @@ DAILY_HOUR = 9
 PRE_DEADLINE_S = 1800
 QUIET_FROM, QUIET_UNTIL = 20, 8
 RETRY_S = 300
+MEMBERS_FILE = "members.json"
 ASK_TITLE = "agent-workbench ask"
 DB_TIMEOUT_S = 2
 
@@ -188,6 +191,8 @@ def file(
         if outward is not False or external is not False:
             raise AskError("proceed needs outward=false and external=false stated; otherwise use do_not_run or do_not_send")
         text = unicodedata.normalize("NFKC", f"{question}\n{context or ''}")
+        # Format characters such as a soft hyphen are invisible and would split a word like "send".
+        text = "".join(char for char in text if unicodedata.category(char) != "Cf")
         if OUTWARD.search(text) or MIXED_SCRIPT.search(text):
             raise AskError(
                 "proceed cannot be the default for an action that reaches other people or came from outside; "
@@ -198,6 +203,8 @@ def file(
     if durable and not refs:
         raise AskError("a durable ask needs refs (a ticket key, file path, doc or channel) to cite in the decision note")
     on_kind, on_whom = ("human", None) if on in ("", "human") else ("member", on)
+    if on_kind == "member" and on_whom not in _members(config):
+        raise AskError(f"{on_whom!r} is not a declared crew member; ask a human (on=human) instead")
     prior = [] if ask_anyway else _prior(question, repo, config)
     if prior:
         return {
@@ -208,15 +215,16 @@ def file(
     asker = asked_by or session_id or ""
     conn = _open(config)
     try:
+        run_item = _continuation(conn, run_id) if blocking and run_id else None
         ask_id, filed = _insert(conn, {
             "question": redact(question), "context": redact(context) if context else None, "refs": json.dumps(refs),
             "why_human": why_human, "default_action": default_action, "deadline_at": deadline_at, "on_kind": on_kind,
-            "on_whom": on_whom, "asked_by": asked_by, "asked_session_id": session_id, "repo": repo,
+            "on_whom": on_whom, "asked_by": asked_by, "asked_session_id": session_id, "repo": repo, "run_id": run_id,
             "blocking": int(blocking), "durable": int(durable), "source": "agent", "created_at": now,
             "next_remind_at": now if on_kind == "human" else None, "status": "open",
             "dedupe_key": "\0".join(("agent", asker, hashlib.sha256(question.encode()).hexdigest())),
         })
-        wake_item = _queue_wake(conn, run_id, ask_id, now) if blocking and filed and run_id else None
+        wake_item = _queue_wake(conn, run_item, ask_id, now) if run_item is not None and filed else None
     finally:
         conn.close()
     result: dict[str, Any] = {
@@ -233,28 +241,56 @@ def file(
     return result
 
 
-def _queue_wake(conn: sqlite3.Connection, run_id: str, ask_id: int, now: int) -> int | None:
-    """Queue the continuation of cue run run_id to start when ask_id settles; None when the run is not a cue run."""
-    from .cues import SCHEMA as CUES_SCHEMA
+def _members(config: WorkbenchConfig) -> set[str]:
+    """Crew member names declared in .state/crew/members.json (an object keyed by name); none when it is absent."""
+    from .cues import _declared
 
-    if not run_id.isdigit():
-        return None
+    data, error = _declared(config.workbench_home / "crew" / MEMBERS_FILE)
+    if error:
+        raise AskError(error)
+    return set(data) if isinstance(data, dict) else set()
+
+
+def _continuation(conn: sqlite3.Connection, run_id: str) -> sqlite3.Row | None:
+    """The queue item cue run run_id came from, or None when it is no cue run; refused past the chain cap."""
+    from .cues import SCHEMA as CUES_SCHEMA
+    from .watches import depth_cap
+
     conn.executescript(CUES_SCHEMA)
+    if "run_key" in {row[1] for row in conn.execute("pragma table_info(runs)")}:
+        where, key = "r.run_key=?", run_id
+    else:
+        try:
+            where, key = "r.id=?", int(run_id)
+        except ValueError:
+            return None
     rows = conn.execute(
         "select q.cue_id, q.target, q.profile, q.prompt, q.prompt_hash, q.priority, q.chain_id, q.depth, q.refs "
-        "from runs r join queue q on q.id = r.queue_id where r.id=?",
-        (int(run_id),),
+        f"from runs r join queue q on q.id = r.queue_id where {where}",
+        (key,),
     ).fetchall()
     if not rows:
         return None
-    item = rows[0]
+    waiting = conn.execute(
+        "select a.id from asks a join queue q on q.id = a.wake_queue_id where a.run_id=? and q.state='waiting'",
+        (run_id,),
+    ).fetchall()
+    if waiting:
+        raise AskError(f"this run already waits on ask {waiting[0][0]}; file this one with blocking=false")
+    if rows[0]["depth"] + 1 > depth_cap():
+        raise AskError(f"a continuation would pass the chain depth cap of {depth_cap()}; file with blocking=false")
+    return rows[0]
+
+
+def _queue_wake(conn: sqlite3.Connection, item: sqlite3.Row, ask_id: int, now: int) -> int:
+    """Queue the continuation of a cue run's item, one level deeper, to start when ask_id settles."""
     with conn:
         # fire_at stays null, so unique(cue_id, fire_at) never merges a continuation with a scheduled fire.
         queue_id = conn.execute(
             "insert into queue(cue_id, target, profile, prompt, prompt_hash, priority, not_before, when_json, state, "
             "origin, chain_id, depth, refs, max_attempts, created_at) values(?,?,?,?,?,?,?,?,'waiting','ask',?,?,?,1,?)",
             (item["cue_id"], item["target"], item["profile"], item["prompt"], item["prompt_hash"], item["priority"], now,
-             json.dumps({"ask": ask_id}), item["chain_id"], item["depth"], item["refs"], now),
+             json.dumps({"ask": ask_id}), item["chain_id"], item["depth"] + 1, item["refs"], now),
         ).lastrowid
         conn.execute("update asks set wake_queue_id=? where id=?", (queue_id, ask_id))
     return queue_id
@@ -337,23 +373,31 @@ def file_guard(
 def _dict(row: sqlite3.Row) -> dict[str, Any]:
     ask = dict(row)
     # The guarded command stays in the store for the resume; readers see the redacted question instead.
-    ask.pop("action_json", None)
+    # Who asked and the dedupe key would let a reader withdraw another session's ask or file over it.
+    for key in ("action_json", "asked_by", "asked_session_id", "dedupe_key"):
+        ask.pop(key, None)
     ask["refs"] = json.loads(ask["refs"] or "[]")
     ask["deadline"] = _label(ask["deadline_at"])
     ask["if_no_answer"] = f"If no answer by {ask['deadline']}: {ask['default_action']}"
     return ask
 
 
-def get(ask_id: int, config: WorkbenchConfig | None = None) -> dict[str, Any] | None:
-    """One ask as a plain dict, or None; read-only."""
-    conn = _read(config or default_config())
+def _stored(ask_id: int, config: WorkbenchConfig) -> sqlite3.Row | None:
+    """The whole row, for this package only; readers get _dict's subset."""
+    conn = _read(config)
     if conn is None:
         return None
     try:
         rows = conn.execute("select * from asks where id=?", (ask_id,)).fetchall()
     finally:
         conn.close()
-    return _dict(rows[0]) if rows else None
+    return rows[0] if rows else None
+
+
+def get(ask_id: int, config: WorkbenchConfig | None = None) -> dict[str, Any] | None:
+    """One ask as a plain dict, or None; read-only."""
+    row = _stored(ask_id, config or default_config())
+    return _dict(row) if row is not None else None
 
 
 def status(ask_id: int, config: WorkbenchConfig | None = None) -> dict[str, Any]:
@@ -412,10 +456,21 @@ def settled(ask: dict[str, Any]) -> bool:
     return ask["status"] == "resolved" or (ask["status"] == "unconfirmed" and ask["resolution"] == "defaulted")
 
 
+_bench_secret: str | None = None
+
+
+def bench_secret() -> str:
+    """This process's bench secret, made on first use and held only in memory; the bench server passes it to answer."""
+    global _bench_secret
+    if _bench_secret is None:
+        _bench_secret = secrets.token_urlsafe(32)
+    return _bench_secret
+
+
 def _at_terminal(ask_id: int, approve: bool | None) -> None:
-    """A CLI answer comes from a person at a terminal; an approval also needs the ask id typed back."""
+    """A CLI answer needs an interactive terminal, and an approval the ask id typed back; a pty passes both."""
     if not sys.stdin.isatty():
-        raise AskError("answering from the CLI needs a terminal; an agent does not answer asks")
+        raise AskError("answering from the CLI needs an interactive terminal")
     if approve:
         typed = input(f"Approve ask {ask_id} for exactly the action it holds, once? Type {ask_id} to confirm: ")
         if typed.strip() != str(ask_id):
@@ -431,10 +486,12 @@ def answer(
     approve: bool | None = None,
     config: WorkbenchConfig | None = None,
     now: int | None = None,
+    bench_secret: str | None = None,
 ) -> dict[str, Any]:
     """Answer an ask. A guard ask takes approve from the bench or a terminal; a relayed chat answer stays unconfirmed.
 
-    Only bench and cli are human channels. A cli answer needs a terminal, so a script or an agent cannot give one.
+    bench needs the bench server's in-memory secret and cli an interactive terminal. Both stop an agent's
+    accidental answer, not a deliberate one: any process of this user can write crew.sqlite directly.
     """
     from .redaction import redact
 
@@ -445,6 +502,8 @@ def answer(
     by = (by or "").strip()
     if not by:
         raise AskError("say who answered (by)")
+    if via == "bench" and (_bench_secret is None or not hmac.compare_digest(bench_secret or "", _bench_secret)):
+        raise AskError("a bench answer comes only from the bench server")
     conn = _open(config)
     try:
         rows = conn.execute("select * from asks where id=?", (ask_id,)).fetchall()
@@ -529,9 +588,10 @@ def answer_ask(
     via: str,
     approve: bool | None = None,
     config: WorkbenchConfig | None = None,
+    bench_secret: str | None = None,
 ) -> dict[str, Any]:
     """answer() under the name and keywords the bench calls."""
-    return answer(ask_id, text, by=answered_by, via=via, approve=approve, config=config)
+    return answer(ask_id, text, by=answered_by, via=via, approve=approve, config=config, bench_secret=bench_secret)
 
 
 def withdraw(ask_id: int, by: str, config: WorkbenchConfig | None = None) -> dict[str, Any]:
@@ -559,6 +619,8 @@ def wake_line(ask: dict[str, Any] | sqlite3.Row) -> str:
         return f"[ask:{ask['id']}] no answer by {_label(ask['deadline_at'])}: apply default \"{ask['default_action']}\""
     if ask["resolution"] == "withdrawn":
         return f"[ask:{ask['id']}] withdrawn"
+    if ask["answered_via"] == "member":
+        return f"[ask:{ask['id']}] answered by member {ask['answered_by']}: {ask['answer']}"
     return f"[ask:{ask['id']}] answered by {ask['answered_by']}: {ask['answer']}"
 
 
@@ -611,9 +673,10 @@ def wake(conn: sqlite3.Connection, ask_id: int, queue_id: int) -> str:
     with conn:
         conn.execute("update asks set wake_queue_id=? where id=?", (queue_id, ask_id))
     rows = conn.execute(
-        "select id, status, resolution, answer, answered_by, deadline_at, default_action from asks where id=?", (ask_id,)
+        "select id, status, resolution, answer, answered_by, answered_via, deadline_at, default_action from asks where id=?",
+        (ask_id,),
     ).fetchall()
-    keys = ("id", "status", "resolution", "answer", "answered_by", "deadline_at", "default_action")
+    keys = ("id", "status", "resolution", "answer", "answered_by", "answered_via", "deadline_at", "default_action")
     return wake_line(_effective(dict(zip(keys, rows[0])), int(time.time())))
 
 

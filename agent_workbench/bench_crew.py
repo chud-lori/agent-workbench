@@ -395,6 +395,8 @@ def ask_rows(config: WorkbenchConfig, tabs: tuple[str, ...] = ASK_TABS) -> tuple
             return None, f"this workbench's asks module has no {ASKS_READER}()"
         for tab in tabs:
             listed = reader(config, tab=tab, limit=ROW_LIMIT)
+            if listed.get("available") is False:
+                return None, listed.get("reason") or "no asks yet"
             rows.extend(
                 {**scrub(item), "store": "asks", "guard": bool(item.get("approval_hash")), "tab": tab}
                 for item in listed.get("items", [])

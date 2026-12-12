@@ -37,7 +37,7 @@ if ! . "$WORKBENCH/harness/hooks/lib/hook-input.sh"; then
 fi
 read_hook_input
 if [ -z "${AGENT_WORKBENCH_UNATTENDED:-}${AGENT_WORKBENCH_CREW:-}" ]; then
-    case "$HOOK_PAYLOAD" in *commit*|*ask*answer*|*answer_ask*) ;; *) [ -s "$PATTERNS_FILE" ] || exit 0 ;; esac
+    case "$HOOK_PAYLOAD" in *commit*|*ask*answer*|*answer_ask*|*bench_secret*) ;; *) [ -s "$PATTERNS_FILE" ] || exit 0 ;; esac
 fi
 
 # A heredoc inside $(...) trips old bash parsers, so the program lives in a function.
@@ -53,8 +53,8 @@ import subprocess
 import sys
 
 UNATTENDED = os.environ.get("AGENT_WORKBENCH_UNATTENDED") == "1"
-# An agent answering an ask. Defence in depth only: text is easy to disguise, so a CLI answer also needs a terminal.
-ASK_ANSWER = re.compile(r"((run_cli\.py|agent[_-]workbench|\baw\b|\$\{?AW\b)[^;&|\n]*?\bask\s+answer\b)|\basks\.answer\b|\banswer_ask\b")
+# An agent answering an ask. A speed bump only: text is easy to disguise, and the store is the user's to write.
+ASK_ANSWER = re.compile(r"((run_cli\.py|agent[_-]workbench|\baw\b|\$\{?AW\b)[^;&|\n]*?\bask\s+answer\b)|\basks\.answer\b|\banswer_ask\b|\bbench_secret\b")
 SERVER = UNATTENDED or bool(os.environ.get("AGENT_WORKBENCH_CREW"))
 EVENT = "PreToolUse"
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"

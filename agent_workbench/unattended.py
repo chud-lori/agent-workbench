@@ -710,7 +710,7 @@ def verify_approval(ask_id: int, action: dict, config: WorkbenchConfig | None = 
         return True, ask_id
     if verdict in ("open", "rejected"):
         return False, ask_id
-    ask = asks.get(ask_id, config)
+    ask = asks._stored(ask_id, config)
     new_id = file_ask(
         ask["question"], ask["why_human"], ask["default_action"], digest, action=action, source=ask["source"],
         rule=ask["rule"], cmd_sha256=ask["cmd_sha256"], run_id=ask["run_id"], session_id=ask["asked_session_id"],

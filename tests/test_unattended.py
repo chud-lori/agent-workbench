@@ -1045,7 +1045,8 @@ class GapFixTest(UnattendedCase):
                                                 run_id="r", cue_id=None, chain_id=None, target_dir=self.project,
                                                 config=self.config)
         self.assertFalse(result["ok"])
-        self.assertEqual(unattended.get_ask(ask_id, self.config)["status"], "approved")
+        ask = unattended.get_ask(ask_id, self.config)
+        self.assertEqual((ask["consumed_at"], ask["approved"]), (None, 1))
 
     def test_a_substituted_command_word_is_unknown(self) -> None:
         for command in ("$(echo rm) -rf /", "`echo rm` -rf /", '"$(echo rm)" -rf /', "<(echo rm) -rf /", ">(cat) x"):

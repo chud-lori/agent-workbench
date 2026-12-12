@@ -378,12 +378,12 @@ TOOLS: dict[str, dict[str, Any]] = {
                 "deadline": {"type": "string", "description": "Absolute ISO datetime (local unless it has an offset) or a date (09:00 local); resolve relative phrases yourself"},
                 "context": {"type": "string"},
                 "refs": {"type": "array", "items": {"type": "string"}, "description": "Sources: ticket keys, file paths, docs, channel + date. Required when durable"},
-                "on": {"type": "string", "description": "human (default) or a crew member's name"},
+                "on": {"type": "string", "description": "human (default) or a crew member declared in .state/crew/members.json"},
                 "blocking": {"type": "boolean"},
                 "durable": {"type": "boolean", "description": "Store the answer as a decision note"},
                 "outward": {"type": "boolean", "description": "The action reaches other people. proceed needs false, stated"},
                 "external": {"type": "boolean", "description": "The action was prompted by outside content. proceed needs false, stated"},
-                "session_id": {"type": "string", "description": "This session's id, printed at session start, so the prompt hook can show you the answer"},
+                "session_id": {"type": "string", "description": "This session's id; recorded as unverified, so check ask_status for the answer"},
                 "repo": {"type": "string"},
                 "ask_anyway": {"type": "boolean", "description": "File even though `prior` came back"},
             },
@@ -410,9 +410,10 @@ TOOLS: dict[str, dict[str, Any]] = {
     },
     "ask_answer": {
         "description": (
-            "Answer an ask as a crew member it is addressed to (via=member, by=your member name), or relay a chat "
-            "answer (via=chat, by=the sender). A relayed chat answer stays unconfirmed until a human confirms it on "
-            "the bench or the CLI. Asks for a human and guard approvals cannot be answered as a member."
+            "Answer an ask addressed to this session's crew member (via=member; the member is the one this server "
+            "was started for, not an argument), or relay a chat answer (via=chat, by=the sender). A relayed chat "
+            "answer stays unconfirmed until a human confirms it on the bench or the CLI. Asks for a human and guard "
+            "approvals cannot be answered as a member."
         ),
         "inputSchema": {
             "type": "object",
@@ -420,17 +421,17 @@ TOOLS: dict[str, dict[str, Any]] = {
                 "id": {"type": "integer"},
                 "answer": {"type": "string"},
                 "via": {"type": "string", "enum": ["member", "chat"]},
-                "by": {"type": "string"},
+                "by": {"type": "string", "description": "via=chat: who sent the answer; ignored for via=member"},
             },
-            "required": ["id", "answer", "via", "by"],
+            "required": ["id", "answer", "via"],
             "additionalProperties": False,
         },
     },
     "ask_withdraw": {
-        "description": "Withdraw an open ask this run or session filed and no longer needs; a guard ask cannot be withdrawn.",
+        "description": "Withdraw an open ask this cue run filed and no longer needs; a guard ask cannot be withdrawn.",
         "inputSchema": {
             "type": "object",
-            "properties": {"id": {"type": "integer"}, "session_id": {"type": "string", "description": "This session's id, as given to ask_file"}},
+            "properties": {"id": {"type": "integer"}},
             "required": ["id"],
             "additionalProperties": False,
         },
@@ -586,26 +587,36 @@ def _ask_file(args: dict[str, Any]) -> dict[str, Any]:
         args.get("question", ""), args.get("why_human", ""), args.get("default_action", ""), args.get("deadline", ""),
         context=args.get("context"), refs=args.get("refs"), on=args.get("on", "human"),
         blocking=bool(args.get("blocking")), durable=bool(args.get("durable")), outward=args.get("outward"),
-        external=args.get("external"), asked_by=_asker(args), session_id=args.get("session_id"),
-        run_id=os.environ.get("AGENT_WORKBENCH_RUN_ID"), repo=args.get("repo"), ask_anyway=bool(args.get("ask_anyway")),
-        config=default_config(),
+        external=args.get("external"), asked_by=_asker(args), run_id=os.environ.get("AGENT_WORKBENCH_RUN_ID"),
+        repo=args.get("repo"), ask_anyway=bool(args.get("ask_anyway")), config=default_config(),
     )
 
 
 def _ask_withdraw(args: dict[str, Any]) -> dict[str, Any]:
-    return asks.withdraw(args.get("id", 0), _asker(args), default_config())
+    run_id = os.environ.get("AGENT_WORKBENCH_RUN_ID")
+    if not run_id:
+        return {"error": "over MCP only a cue run withdraws its own asks; outside one, let the deadline apply the default"}
+    return asks.withdraw(args.get("id", 0), run_id, default_config())
 
 
-def _asker(args: dict[str, Any]) -> str:
-    """Who is asking: the cue run this server was launched in, else the session id the caller gives."""
-    return os.environ.get("AGENT_WORKBENCH_RUN_ID") or args.get("session_id") or ""
+def _asker(args: dict[str, Any]) -> str | None:
+    """The cue run this server was launched in; else the caller's session id, marked unverified and never briefed."""
+    if os.environ.get("AGENT_WORKBENCH_RUN_ID"):
+        return os.environ["AGENT_WORKBENCH_RUN_ID"]
+    return f"unverified:{args['session_id']}" if args.get("session_id") else None
 
 
 def _ask_answer(args: dict[str, Any]) -> dict[str, Any]:
-    # The bench and the CLI are the human channels; an agent cannot claim them.
+    # The bench and the CLI are the human channels, and MCP does not offer them.
     if args.get("via") not in ("member", "chat"):
         return {"error": "over MCP an ask is answered via member or chat"}
-    return asks.answer(args.get("id", 0), args.get("answer", ""), by=args.get("by", ""), via=args["via"], config=default_config())
+    if args["via"] == "member":
+        by = os.environ.get("AGENT_WORKBENCH_MEMBER", "")
+        if not by:
+            return {"error": "this session was not started as a crew member, so it cannot answer as one"}
+    else:
+        by = args.get("by", "")
+    return asks.answer(args.get("id", 0), args.get("answer", ""), by=by, via=args["via"], config=default_config())
 
 
 def _brain_recall(args: dict[str, Any]) -> dict[str, Any]:

@@ -93,8 +93,8 @@ def cancel(config: WorkbenchConfig, body: dict[str, Any]) -> tuple[str, dict[str
     return target, cues.kill(config, item_id=item_id, cue_id=cue_id)
 
 
-def answer(config: WorkbenchConfig, body: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    """A text answer, or approve true/false for an ask the guard filed."""
+def answer(config: WorkbenchConfig, body: dict[str, Any], ask_secret: str | None = None) -> tuple[str, dict[str, Any]]:
+    """A text answer, or approve true/false for an ask the guard filed; ask_secret is the server's, for asks.answer."""
     ask_id, text, store, approve = _id(body, "id"), _text(body, "answer"), body.get("store"), body.get("approve")
     if ask_id is None:
         raise ActionError(400, "id is required")
@@ -119,7 +119,9 @@ def answer(config: WorkbenchConfig, body: dict[str, Any]) -> tuple[str, dict[str
     if module is None:
         raise ActionError(501, "the asks feature is not installed in this workbench")
     try:
-        result = getattr(module, ASKS_ANSWER)(ask_id, text, by=ACTOR, via="bench", approve=approve, config=config)
+        result = getattr(module, ASKS_ANSWER)(
+            ask_id, text, by=ACTOR, via="bench", approve=approve, config=config, bench_secret=ask_secret
+        )
     except module.AskError as exc:
         raise ActionError(409, str(exc)) from None
     return target, {"answered": ask_id, "result": result}
@@ -188,7 +190,9 @@ def _depth(value: Any) -> int:
     return deepest
 
 
-def run(config: WorkbenchConfig, path: str, body: Any, remote: str, allow_writes: bool) -> tuple[int, dict[str, Any]]:
+def run(
+    config: WorkbenchConfig, path: str, body: Any, remote: str, allow_writes: bool, ask_secret: str | None = None
+) -> tuple[int, dict[str, Any]]:
     """Audit, check, act and audit again; returns the HTTP status and reply."""
     name = path.rsplit("/", 1)[1]
     action, needs_writes = ACTIONS[path]
@@ -213,7 +217,7 @@ def run(config: WorkbenchConfig, path: str, body: Any, remote: str, allow_writes
         audited = finish(path, f"refused: the body is not a JSON object nested at most {MAX_DEPTH} deep", "deny")
         return 400, {"error": f"the body must be a JSON object nested at most {MAX_DEPTH} deep", "audited": audited}
     try:
-        target, result = action(config, body)
+        target, result = answer(config, body, ask_secret) if action is answer else action(config, body)
     except ActionError as exc:
         audited = finish(path, f"refused: {exc}", "deny")
         return exc.status, {"error": str(exc), "audited": audited}

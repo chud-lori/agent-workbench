@@ -39,6 +39,7 @@ class AskCase(unittest.TestCase):
         terminal = mock.patch.object(asks, "_at_terminal")
         self.terminal = terminal.start()
         self.addCleanup(terminal.stop)
+        cues.write_declared(self.state / "crew" / asks.MEMBERS_FILE, {"reviewer": {}})
 
     def file(self, question: str = "Which release branch should the hotfix target?", **kwargs) -> dict:
         defaults = {"why_human": "a missing fact: the release plan is not written down", "default_action": "hold",
@@ -159,7 +160,7 @@ class AnswerTests(AskCase):
         self.assertEqual((status["answer"], status["line"]), (None, ""))
         self.assertEqual(asks.brief(SID, self.config), "")
         # A human confirms it, and only then does the asker see it.
-        confirmed = asks.answer(ask_id, "yes delete it", by="op", via="bench", config=self.config)
+        confirmed = asks.answer(ask_id, "yes delete it", by="op", via="bench", bench_secret=asks.bench_secret(), config=self.config)
         self.assertEqual(confirmed["status"], "resolved")
         self.assertIn("decision_note", confirmed)
         self.assertIn("answered by op", asks.brief(SID, self.config))
@@ -177,7 +178,7 @@ class AnswerTests(AskCase):
 
     def test_the_bench_contract_wrapper(self) -> None:
         ask_id = self.file()["id"]
-        result = asks.answer_ask(ask_id, "release-2", answered_by="op", via="bench", config=self.config)
+        result = asks.answer_ask(ask_id, "release-2", answered_by="op", via="bench", bench_secret=asks.bench_secret(), config=self.config)
         self.assertEqual((result["status"], self.row(ask_id)["answered_by"]), ("resolved", "op"))
 
     def test_a_durable_answer_becomes_a_decision_note_citing_the_refs(self) -> None:
@@ -230,13 +231,13 @@ class GuardAskTests(AskCase):
         with self.assertRaisesRegex(asks.AskError, "bench or the CLI"):
             asks.answer(ask_id, "yes", by="operator", via="chat", config=self.config)
         with self.assertRaisesRegex(asks.AskError, "approve or reject"):
-            asks.answer(ask_id, "yes", by="op", via="bench", config=self.config)
+            asks.answer(ask_id, "yes", by="op", via="bench", bench_secret=asks.bench_secret(), config=self.config)
         with self.assertRaisesRegex(asks.AskError, "proceed"):
             unattended.file_ask("q", "why", "proceed", "h", config=self.config)
 
     def test_an_approval_is_used_once(self) -> None:
         ask_id = self.filed()
-        asks.answer(ask_id, None, by="op", via="bench", approve=True, config=self.config)
+        asks.answer(ask_id, None, by="op", via="bench", approve=True, bench_secret=asks.bench_secret(), config=self.config)
         self.assertEqual(unattended.verify_approval(ask_id, self.ACTION, self.config), (True, ask_id))
         ok, next_id = unattended.verify_approval(ask_id, self.ACTION, self.config)
         self.assertFalse(ok)
@@ -297,7 +298,7 @@ class TerminalTests(AskCase):
         ask_id = self.file()["id"]
         with self.real_terminal(), mock.patch("sys.stdin") as stdin:
             stdin.isatty.return_value = False
-            with self.assertRaisesRegex(asks.AskError, "needs a terminal"):
+            with self.assertRaisesRegex(asks.AskError, "needs an interactive terminal"):
                 asks.answer(ask_id, "release-2", by="op", via="cli", config=self.config)
         self.assertEqual(self.row(ask_id)["status"], "open")
 
@@ -462,11 +463,91 @@ class SurfaceTests(AskCase):
 
         for command in ("python3 run_cli.py ask answer 3 --approve", 'aw ask answer 3 "yes"',
                         "python3 -c 'from agent_workbench import unattended; unattended.answer_ask(3, True)'",
-                        "python3 -c 'from agent_workbench import asks; asks.answer(3, None, by=\"x\", via=\"cli\", approve=True)'"):
+                        "python3 -c 'from agent_workbench import asks; asks.answer(3, None, by=\"x\", via=\"cli\", approve=True)'",
+                        "python3 -c 'from agent_workbench import asks as a; k = a.bench_secret()'"):
             with self.subTest(command=command):
                 self.assertIn('"deny"', hook(command))
         self.assertEqual(hook("python3 run_cli.py ask list"), "")
 
+
+class IdentityTests(AskCase):
+    def mcp(self, call, args: dict, **env: str) -> dict:
+        clean = {k: v for k, v in os.environ.items() if k not in ("AGENT_WORKBENCH_RUN_ID", "AGENT_WORKBENCH_MEMBER")}
+        with mock.patch.object(mcp_server, "default_config", return_value=self.config), \
+                mock.patch.dict(os.environ, {**clean, **env}, clear=True):
+            return mcp_server._asks(call, args)
+
+    def test_an_ask_is_only_on_a_declared_member(self) -> None:
+        with self.assertRaisesRegex(asks.AskError, "not a declared crew member"):
+            self.file(on="lori")
+        (self.state / "crew" / asks.MEMBERS_FILE).chmod(0o644)
+        with self.assertRaisesRegex(asks.AskError, "mode 0600"):
+            self.file(on="reviewer")
+        (self.state / "crew" / asks.MEMBERS_FILE).unlink()
+        with self.assertRaisesRegex(asks.AskError, "not a declared crew member"):
+            self.file(on="reviewer")
+
+    def test_a_member_answers_only_as_the_member_its_server_was_started_for(self) -> None:
+        ask_id = self.file(on="reviewer")["id"]
+        answer = {"id": ask_id, "answer": "ship it", "via": "member", "by": "reviewer"}
+        self.assertIn("error", self.mcp(mcp_server._ask_answer, answer))
+        self.assertIn("error", self.mcp(mcp_server._ask_answer, answer, AGENT_WORKBENCH_MEMBER="builder"))
+        self.assertEqual(self.row(ask_id)["status"], "open")
+        self.assertEqual(self.mcp(mcp_server._ask_answer, {**answer, "by": "x"}, AGENT_WORKBENCH_MEMBER="reviewer")["status"], "resolved")
+        self.assertEqual(self.row(ask_id)["answered_by"], "reviewer")
+
+    def test_a_member_answer_never_reads_as_a_human(self) -> None:
+        ask_id = self.file(on="reviewer")["id"]
+        asks.answer(ask_id, "ship it", by="reviewer", via="member", config=self.config)
+        self.assertIn("answered by member reviewer:", asks.status(ask_id, self.config)["line"])
+        self.assertIn("answered by member reviewer:", asks.brief(SID, self.config))
+
+    def test_a_session_id_given_over_mcp_is_never_briefed(self) -> None:
+        filed = self.mcp(mcp_server._ask_file, {
+            "question": "Ship the new pricing page copy?", "why_human": "authority", "default_action": "hold",
+            "deadline": "2099-01-01T09:00", "session_id": "victim-session", "ask_anyway": True,
+        })
+        stored = asks._stored(filed["id"], self.config)
+        self.assertEqual((stored["asked_session_id"], stored["asked_by"]), (None, "unverified:victim-session"))
+        asks.answer(filed["id"], "yes ship it", by="op", via="cli", config=self.config)
+        self.assertEqual(asks.brief("victim-session", self.config), "")
+
+    def test_a_bench_answer_needs_the_bench_servers_secret(self) -> None:
+        ask_id = self.file()["id"]
+        for secret in (None, "guessed"):
+            with self.subTest(secret=secret), self.assertRaisesRegex(asks.AskError, "bench server"):
+                asks.answer(ask_id, "release-2", by="bench", via="bench", bench_secret=secret, config=self.config)
+        self.assertEqual(self.row(ask_id)["status"], "open")
+        result = asks.answer(ask_id, "release-2", by="bench", via="bench", bench_secret=asks.bench_secret(), config=self.config)
+        self.assertEqual(result["status"], "resolved")
+
+    def test_the_bench_server_holds_the_secret_in_memory_only(self) -> None:
+        from agent_workbench import bench_server
+
+        server = bench_server.make_server(self.config)
+        self.addCleanup(server.server_close)
+        self.assertEqual(server.ask_secret, asks.bench_secret())
+        for path in self.state.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(server.ask_secret.encode(), path.read_bytes(), path)
+
+    def test_readers_leave_out_who_asked_and_the_dedupe_key(self) -> None:
+        ask_id = self.file()["id"]
+        for ask in (self.row(ask_id), asks.list_asks(self.config)["items"][0]):
+            for key in ("asked_by", "asked_session_id", "dedupe_key", "action_json"):
+                self.assertNotIn(key, ask)
+
+    def test_mcp_withdraw_needs_a_cue_run(self) -> None:
+        ask_id = self.file(asked_by="run-mine")["id"]
+        self.assertIn("error", self.mcp(mcp_server._ask_withdraw, {"id": ask_id, "session_id": "run-mine"}))
+        self.assertEqual(self.row(ask_id)["status"], "open")
+        withdrawn = self.mcp(mcp_server._ask_withdraw, {"id": ask_id}, AGENT_WORKBENCH_RUN_ID="run-mine")
+        self.assertEqual(withdrawn["resolution"], "withdrawn")
+
+    def test_a_soft_hyphen_does_not_hide_an_outward_word(self) -> None:
+        with self.assertRaisesRegex(asks.AskError, "reaches other people"):
+            self.file("Should I se\u00adnd the summary to the vendor list?", default_action="proceed", outward=False,
+                      external=False)
 
 class QueueWaitTests(CueTestCase):
     def setUp(self) -> None:
@@ -530,10 +611,11 @@ class QueueWaitTests(CueTestCase):
         self.sql("insert into queue(cue_id, target, profile, prompt, state, created_at) values(?,?,?,?,'done',?)",
                  (cue["id"], str(self.target), "default", "tidy the changelog", now))
         queue_id = self.sql("select max(id) from queue")[0][0]
-        self.sql("insert into runs(queue_id, mode, started_at, status) values(?, 'headless', ?, 'ok')", (queue_id, now))
-        run_id = self.sql("select max(id) from runs")[0][0]
+        run_key = "a3f9c0d2e1b84f0aa1b2c3d4e5f60718"
+        self.sql("insert into runs(queue_id, mode, started_at, status, run_key) values(?, 'headless', ?, 'ok', ?)",
+                 (queue_id, now, run_key))
         result = asks.file("Which heading for the breaking change?", "taste", "hold", now + 3600, blocking=True,
-                           run_id=str(run_id), ask_anyway=True, config=self.config)
+                           run_id=run_key, ask_anyway=True, config=self.config)
         item = self.sql("select * from queue where id=?", (result["wake_queue_id"],))[0]
         self.assertEqual((item["prompt"], json.loads(item["when_json"]), item["state"]),
                          ("tidy the changelog", {"ask": result["id"]}, "waiting"))
@@ -542,6 +624,35 @@ class QueueWaitTests(CueTestCase):
                                 session_id="s", ask_anyway=True, config=self.config)
         self.assertNotIn("End your turn", interactive["next"])
         self.assertNotIn("wake_queue_id", interactive)
+
+    def run_item(self, depth: int = 0) -> str:
+        cue = self.add()
+        now = int(time.time())
+        self.sql("insert into queue(cue_id, target, profile, prompt, state, depth, created_at) values(?,?,?,?,'running',?,?)",
+                 (cue["id"], str(self.target), "default", "tidy the changelog", depth, now))
+        run_key = f"{depth:032x}"
+        self.sql("insert into runs(queue_id, mode, started_at, status, run_key) values(?, 'headless', ?, 'running', ?)",
+                 (self.sql("select max(id) from queue")[0][0], now, run_key))
+        return run_key
+
+    def test_a_run_gets_one_waiting_continuation_one_level_deeper(self) -> None:
+        run_key = self.run_item(depth=1)
+        first = asks.file("Which heading for the breaking change?", "taste", "hold", int(time.time()) + 3600,
+                          blocking=True, run_id=run_key, ask_anyway=True, config=self.config)
+        self.assertEqual(self.sql("select depth from queue where id=?", (first["wake_queue_id"],))[0][0], 2)
+        with self.assertRaisesRegex(asks.AskError, "already waits on ask"):
+            asks.file("Which heading for the deprecations?", "taste", "hold", int(time.time()) + 3600, blocking=True,
+                      run_id=run_key, ask_anyway=True, config=self.config)
+        self.assertEqual(self.sql("select count(*) from queue where origin='ask'")[0][0], 1)
+
+    def test_no_continuation_past_the_chain_depth_cap(self) -> None:
+        from agent_workbench.watches import depth_cap
+
+        run_key = self.run_item(depth=depth_cap())
+        with self.assertRaisesRegex(asks.AskError, "depth cap"):
+            asks.file("Which heading for the breaking change?", "taste", "hold", int(time.time()) + 3600,
+                      blocking=True, run_id=run_key, ask_anyway=True, config=self.config)
+        self.assertEqual(self.sql("select count(*) from queue where origin='ask'")[0][0], 0)
 
     def test_an_item_on_a_missing_ask_fails(self) -> None:
         item = self.queue_on(999)
