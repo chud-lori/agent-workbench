@@ -2,8 +2,9 @@
 # PreToolUse(Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob), for crew and unattended sessions only.
 # - In a crew (AGENT_WORKBENCH_CREW), denies an edit to a file another live member claimed in the last
 #   30 min. Outside a crew nothing blocks: claim-edit.sh records the claim and brief_task warns.
-# - In an unattended run (AGENT_WORKBENCH_UNATTENDED=1), counts Read, Grep and Glob calls per minute,
-#   warns at unattended.READ_RATE_N and denies from twice that. A deny there files an ask.
+# - In an unattended run (AGENT_WORKBENCH_UNATTENDED=1), denies an edit inside the workbench clone or its
+#   state dir, and counts Read, Grep and Glob calls per minute: a warning at unattended.READ_RATE_N, a deny
+#   from twice that. A deny there files an ask.
 # A failure refuses the call in an unattended run and lets it through elsewhere. Always exits 0.
 
 [ -n "${AGENT_WORKBENCH_UNATTENDED:-}${AGENT_WORKBENCH_CREW:-}" ] || exit 0
@@ -33,8 +34,12 @@ except OSError:
     pass  # nowhere left to report to, and the decision below must still print
 
 
+class GuardTimeout(BaseException):
+    """Not an OSError, unlike TimeoutError, so no handler for a missing file can swallow it."""
+
+
 def timed_out(signum, frame):
-    raise TimeoutError("guard ran past its budget")
+    raise GuardTimeout("guard ran past its budget")
 
 
 if UNATTENDED:
@@ -57,6 +62,16 @@ def decide():
     session = payload.get("session_id") if isinstance(payload.get("session_id"), str) else ""
     from agent_workbench import unattended
 
+    if tool in EDITS and UNATTENDED:
+        tool_input = payload.get("tool_input") or {}
+        path = tool_input.get("file_path") or tool_input.get("notebook_path")
+        if isinstance(path, str) and path:
+            target = os.path.realpath(os.path.join(payload.get("cwd") or os.getcwd(), path))
+            for root in unattended.guarded_roots():
+                if target == str(root) or target.startswith(str(root) + os.sep):
+                    return deny(unattended, "guard:self-edit", (
+                        "agent-workbench guard: an unattended run may not edit the workbench or its state."
+                    )), "guard:self-edit", "deny", path
     if tool in EDITS and CREW and session:
         tool_input = payload.get("tool_input") or {}
         path = tool_input.get("file_path") or tool_input.get("notebook_path")
@@ -83,7 +98,7 @@ def decide():
 
 try:
     output, rule, decision, detail = decide()
-except Exception as exc:
+except (Exception, GuardTimeout) as exc:
     if not UNATTENDED:
         raise
     signal.alarm(0)

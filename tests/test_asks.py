@@ -4,10 +4,11 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -16,9 +17,12 @@ from agent_workbench.config import WorkbenchConfig
 from test_cues import CueTestCase
 
 REPO = Path(__file__).resolve().parents[1]
+REAL_AT_TERMINAL = asks._at_terminal
 SID = "5c0ffee0-1111-4222-8333-444455556666"
-# A weekday morning, local time, outside the quiet hours.
-MORNING = int(datetime(2026, 12, 14, 10, 0).timestamp())
+# A morning a week ahead, local time, outside the quiet hours; ahead so a deadline read against the clock is open.
+WEEK_AHEAD = datetime.now() + timedelta(days=7)
+MORNING = int(WEEK_AHEAD.replace(hour=10, minute=0, second=0, microsecond=0).timestamp())
+EVENING = int(WEEK_AHEAD.replace(hour=21, minute=0, second=0, microsecond=0).timestamp())
 HOUR = 3600
 
 
@@ -31,6 +35,10 @@ class AskCase(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"AGENT_WORKBENCH_STATE_DIR": str(self.state)})
         env.start()
         self.addCleanup(env.stop)
+        # Stands in for a person at a terminal; TerminalTests drive the real check.
+        terminal = mock.patch.object(asks, "_at_terminal")
+        self.terminal = terminal.start()
+        self.addCleanup(terminal.stop)
 
     def file(self, question: str = "Which release branch should the hotfix target?", **kwargs) -> dict:
         defaults = {"why_human": "a missing fact: the release plan is not written down", "default_action": "hold",
@@ -47,15 +55,24 @@ class FilingTests(AskCase):
             self.file(why_human=" ")
 
     def test_proceed_is_refused_for_an_outward_or_external_action(self) -> None:
+        stated = {"outward": False, "external": False}
         for question, flags in (
-            ("Should I send the summary to the vendor list?", {}),
-            ("Can I merge the dependency bump?", {}),
-            ("Archive the old dashboards?", {"outward": True}),
-            ("Archive the old dashboards?", {"external": True}),
+            ("Should I send the summary to the vendor list?", stated),
+            ("Can I merge the dependency bump?", stated),
+            ("Resend the invoice?", stated),
+            ("Push the fix and deploy it?", stated),
+            ("Comment on the open PR?", stated),
+            ("Share the notes on the team channel?", stated),
+            ("Forward the thread to the vendor?", stated),
+            ("S\u0435nd the summary?", stated),
+            ("Archive the old dashboards?", {"outward": True, "external": False}),
+            ("Archive the old dashboards?", {"outward": False, "external": True}),
+            ("Archive the old dashboards?", {}),
+            ("Archive the old dashboards?", {"outward": False}),
         ):
             with self.subTest(question=question, flags=flags), self.assertRaisesRegex(asks.AskError, "do_not_send"):
                 self.file(question, default_action="proceed", **flags)
-        self.assertTrue(self.file("Archive the old dashboards?", default_action="proceed")["filed"])
+        self.assertTrue(self.file("Archive the old dashboards?", default_action="proceed", **stated)["filed"])
 
     def test_default_action_is_the_enum_and_the_guard_values_map_onto_it(self) -> None:
         with self.assertRaises(asks.AskError):
@@ -86,6 +103,13 @@ class FilingTests(AskCase):
         self.assertIn(f"brain#{stored['id']}", [prior["ref"] for prior in result["prior"]])
         self.assertFalse(asks.list_asks(self.config)["available"])
         self.assertTrue(self.file("Which release branch should the hotfix target?", ask_anyway=True)["filed"])
+
+    def test_a_decision_on_another_subject_is_no_prior(self) -> None:
+        for topic in ("lunch orders", "printer queue", "desk moves"):
+            brain.remember(f"Office note about {topic}.", "note", config=self.config)
+        brain.remember("Run the database migration on staging first, then wait a day.", "decision", config=self.config)
+        result = self.file("Should I run the database migration on production now?")
+        self.assertTrue(result["filed"], result)
 
     def test_a_durable_ask_needs_refs(self) -> None:
         with self.assertRaisesRegex(asks.AskError, "refs"):
@@ -125,14 +149,36 @@ class AnswerTests(AskCase):
             asks.answer(ask_id, "release-2", by="builder", via="member", config=self.config)
         self.assertEqual(asks.answer(ask_id, "release-2", by="reviewer", via="member", config=self.config)["status"], "resolved")
 
-    def test_a_chat_sender_off_the_allowlist_lands_unconfirmed(self) -> None:
-        cues.write_declared(cues.crew_dir(self.config) / "answerers.json", ["operator"])
-        stranger, listed = self.file("Rotate the staging key?")["id"], self.file("Rotate the dev key?")["id"]
-        self.assertEqual(asks.answer(stranger, "yes", by="visitor", via="chat", config=self.config)["status"], "unconfirmed")
-        self.assertEqual(asks.answer(listed, "yes", by="operator", via="chat", config=self.config)["status"], "resolved")
-        self.assertIn("unconfirmed", asks.wake_line(self.row(stranger)))
-        # A human can still confirm it.
-        self.assertEqual(asks.answer(stranger, "yes", by="op", via="bench", config=self.config)["status"], "resolved")
+    def test_a_relayed_chat_answer_never_settles_an_ask(self) -> None:
+        ask_id = self.file("Delete the old staging bucket?", durable=True, refs=["PROJ-7"])["id"]
+        with mock.patch.object(mcp_server, "default_config", return_value=self.config):
+            relayed = mcp_server._ask_answer({"id": ask_id, "answer": "yes delete it", "via": "chat", "by": "operator"})
+        self.assertEqual(relayed["status"], "unconfirmed")
+        self.assertNotIn("decision_note", relayed)
+        status = asks.status(ask_id, self.config)
+        self.assertEqual((status["answer"], status["line"]), (None, ""))
+        self.assertEqual(asks.brief(SID, self.config), "")
+        # A human confirms it, and only then does the asker see it.
+        confirmed = asks.answer(ask_id, "yes delete it", by="op", via="bench", config=self.config)
+        self.assertEqual(confirmed["status"], "resolved")
+        self.assertIn("decision_note", confirmed)
+        self.assertIn("answered by op", asks.brief(SID, self.config))
+
+    def test_chat_cannot_answer_an_ask_for_a_member(self) -> None:
+        ask_id = self.file(on="reviewer")["id"]
+        with self.assertRaisesRegex(asks.AskError, "as a member"):
+            asks.answer(ask_id, "yes", by="reviewer", via="chat", config=self.config)
+
+    def test_a_member_answer_writes_no_decision_note(self) -> None:
+        ask_id = self.file(on="reviewer", durable=True, refs=["PROJ-8"])["id"]
+        result = asks.answer(ask_id, "release-2", by="reviewer", via="member", config=self.config)
+        self.assertNotIn("decision_note", result)
+        self.assertIsNone(self.row(ask_id)["brain_note_id"])
+
+    def test_the_bench_contract_wrapper(self) -> None:
+        ask_id = self.file()["id"]
+        result = asks.answer_ask(ask_id, "release-2", answered_by="op", via="bench", config=self.config)
+        self.assertEqual((result["status"], self.row(ask_id)["answered_by"]), ("resolved", "op"))
 
     def test_a_durable_answer_becomes_a_decision_note_citing_the_refs(self) -> None:
         ask_id = self.file(durable=True, refs=["PROJ-12", "docs/release.md"])["id"]
@@ -154,6 +200,21 @@ class AnswerTests(AskCase):
         with self.assertRaises(asks.AskError):
             asks.withdraw(ask_id, "someone-else", self.config)
         self.assertEqual(asks.withdraw(ask_id, SID, self.config)["resolution"], "withdrawn")
+
+    def test_mcp_withdraw_names_the_asker_from_the_caller_not_an_argument(self) -> None:
+        ask_id = self.file(asked_by="run-other")["id"]
+        with mock.patch.object(mcp_server, "default_config", return_value=self.config), \
+                mock.patch.dict(os.environ, {"AGENT_WORKBENCH_RUN_ID": "run-mine"}):
+            refused = mcp_server._asks(mcp_server._ask_withdraw, {"id": ask_id, "by": "run-other"})
+        self.assertIn("error", refused)
+        self.assertNotIn("by", mcp_server.TOOLS["ask_withdraw"]["inputSchema"]["properties"])
+        self.assertEqual(self.row(ask_id)["status"], "open")
+
+    def test_a_guard_ask_cannot_be_withdrawn(self) -> None:
+        ask_id = unattended.file_ask("Bash: terraform destroy", "destroys infrastructure", "skip", "h", run_id="run-1",
+                                     config=self.config)
+        with self.assertRaises(asks.AskError):
+            asks.withdraw(ask_id, "run-1", self.config)
 
 
 class GuardAskTests(AskCase):
@@ -182,10 +243,78 @@ class GuardAskTests(AskCase):
         self.assertNotEqual(next_id, ask_id)
         self.assertEqual(self.row(next_id)["status"], "open")
 
+    def test_only_a_bash_action_is_stored_and_a_long_one_is_refused(self) -> None:
+        write = {"tool": "Write", "input": {"file_path": "/etc/app.env", "content": "AWS_SECRET_ACCESS_KEY=" + "k" * 40}}
+        ask_id = unattended.file_ask("Write: /etc/app.env", "writes a secret file", "skip", unattended.approval_hash(write),
+                                     action=write, rule="w", run_id="run-1", config=self.config)
+        self.assertNotIn("k" * 40, json.dumps(self.sql_row(ask_id)))
+        with self.assertRaisesRegex(ValueError, "too long"):
+            long = dict(self.ACTION, command="echo " + "x" * 5000)
+            unattended.file_ask("Bash: echo", "long", "skip", unattended.approval_hash(long), action=long, run_id="run-2",
+                                config=self.config)
+
+    def test_readers_never_return_the_stored_command(self) -> None:
+        curl = dict(self.ACTION, command="curl -H 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123' https://api.example")
+        ask_id = unattended.file_ask("Bash: curl", "calls an API", "skip", unattended.approval_hash(curl), action=curl,
+                                     run_id="run-3", config=self.config)
+        self.assertIsNotNone(self.sql_row(ask_id)["action_json"])
+        listed = asks.list_asks(self.config)["items"][0]
+        with mock.patch.object(mcp_server, "default_config", return_value=self.config):
+            over_mcp = mcp_server._asks(lambda a: asks.list_asks(self.config), {})
+        for found in (self.row(ask_id), listed, over_mcp["items"][0]):
+            self.assertNotIn("action_json", found)
+            self.assertNotIn("abcdefghijklmnopqrstuvwxyz0123", json.dumps(found))
+
+    def test_the_store_is_owner_only(self) -> None:
+        self.filed()
+        self.assertEqual(os.stat(cues.crew_path(self.config)).st_mode & 0o777, 0o600)
+        # The dispatcher may be the first to create it.
+        dispatcher_first = WorkbenchConfig(workbench_home=self.state.parent / "other")
+        cues._open(dispatcher_first).close()
+        for config in (self.config, dispatcher_first):
+            for path in config.workbench_home.glob("crew.sqlite*"):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600, path)
+
+    def sql_row(self, ask_id: int) -> dict:
+        conn = sqlite3.connect(cues.crew_path(self.config))
+        conn.row_factory = sqlite3.Row
+        try:
+            return dict(conn.execute("select * from asks where id=?", (ask_id,)).fetchall()[0])
+        finally:
+            conn.close()
+
     def test_a_rejection_never_approves(self) -> None:
         ask_id = self.filed()
         asks.answer(ask_id, None, by="op", via="cli", approve=False, config=self.config)
         self.assertEqual(unattended.verify_approval(ask_id, self.ACTION, self.config), (False, ask_id))
+
+
+class TerminalTests(AskCase):
+    def real_terminal(self):
+        return mock.patch.object(asks, "_at_terminal", REAL_AT_TERMINAL)
+
+    def test_a_cli_answer_needs_a_terminal(self) -> None:
+        ask_id = self.file()["id"]
+        with self.real_terminal(), mock.patch("sys.stdin") as stdin:
+            stdin.isatty.return_value = False
+            with self.assertRaisesRegex(asks.AskError, "needs a terminal"):
+                asks.answer(ask_id, "release-2", by="op", via="cli", config=self.config)
+        self.assertEqual(self.row(ask_id)["status"], "open")
+
+    def test_a_cli_approval_needs_the_id_typed_back(self) -> None:
+        action = {"tool": "Bash", "command": "terraform destroy"}
+        ask_id = unattended.file_ask("Bash: terraform destroy", "destroys", "skip", unattended.approval_hash(action),
+                                     action=action, run_id="run-1", config=self.config)
+        with self.real_terminal(), mock.patch("sys.stdin") as stdin:
+            stdin.isatty.return_value = False
+            self.assertFalse(unattended.answer_ask(ask_id, True, self.config))
+            stdin.isatty.return_value = True
+            with mock.patch("builtins.input", return_value="999"):
+                self.assertFalse(unattended.answer_ask(ask_id, True, self.config))
+            self.assertEqual(self.row(ask_id)["status"], "open")
+            with mock.patch("builtins.input", return_value=str(ask_id)):
+                self.assertTrue(unattended.answer_ask(ask_id, True, self.config))
+        self.assertEqual(self.row(ask_id)["approved"], 1)
 
 
 class DeadlineAndReminderTests(AskCase):
@@ -197,6 +326,24 @@ class DeadlineAndReminderTests(AskCase):
         self.assertEqual((ask["status"], ask["resolution"]), ("unconfirmed", "defaulted"))
         self.assertIn('apply default "hold"', asks.brief(SID, self.config))
 
+    def test_a_passed_deadline_reads_as_defaulted_before_any_sweep(self) -> None:
+        ask_id = self.file(deadline=MORNING + HOUR)["id"]
+        with mock.patch.object(asks.time, "time", return_value=MORNING + 2 * HOUR):
+            status = asks.status(ask_id, self.config)
+            self.assertEqual((status["status"], status["resolution"]), ("unconfirmed", "defaulted"))
+            self.assertIn('apply default "hold"', status["line"])
+        self.assertEqual(self.row(ask_id)["status"], "open", "a read must not write")
+
+    def test_reminders_stay_an_hour_apart_after_the_quiet_hours(self) -> None:
+        ask_id = self.file(now=EVENING, deadline=EVENING + 3 * 86400)["id"]
+        sent: list[str] = []
+        asks.sweep(self.config, EVENING, sent.append)
+        eight = self.row(ask_id)["next_remind_at"]
+        asks.sweep(self.config, eight, sent.append)
+        asks.sweep(self.config, eight + 300, sent.append)
+        self.assertEqual(len(sent), 1)
+        self.assertGreaterEqual(self.row(ask_id)["next_remind_at"], eight + HOUR)
+
     def test_the_reminder_schedule(self) -> None:
         created, deadline = MORNING, MORNING + 3 * 86400
         self.assertEqual(asks.next_remind(created, 0, None, deadline), created)
@@ -205,8 +352,8 @@ class DeadlineAndReminderTests(AskCase):
         daily = asks.next_remind(created, 3, created + 4 * HOUR, deadline)
         self.assertEqual((datetime.fromtimestamp(daily).hour, daily - created < 86400), (9, True))
         # 30 min before the deadline comes before the next daily one, then nothing is left.
-        self.assertEqual(asks.next_remind(created, 3, created + 4 * HOUR, created + 5 * HOUR), created + 5 * HOUR - 1800)
-        self.assertIsNone(asks.next_remind(created, 4, created + 5 * HOUR - 1800, created + 5 * HOUR))
+        self.assertEqual(asks.next_remind(created, 3, created + 4 * HOUR, created + 6 * HOUR), created + 6 * HOUR - 1800)
+        self.assertIsNone(asks.next_remind(created, 4, created + 6 * HOUR - 1800, created + 6 * HOUR))
 
     def test_each_reminder_goes_out_once(self) -> None:
         ask_id = self.file()["id"]
@@ -237,7 +384,7 @@ class DeadlineAndReminderTests(AskCase):
         self.assertEqual(asks.sweep(self.config, MORNING + asks.RETRY_S, lambda text: None)["reminded"], [ask_id])
 
     def test_no_reminders_in_the_quiet_hours(self) -> None:
-        evening = int(datetime(2026, 12, 14, 21, 0).timestamp())
+        evening = EVENING
         ask_id = self.file(now=evening, deadline=evening + 2 * 86400)["id"]
         sent: list[str] = []
         self.assertEqual(asks.sweep(self.config, evening, sent.append)["reminded"], [])
@@ -265,6 +412,20 @@ class DeadlineAndReminderTests(AskCase):
 
 
 class ReaderTests(AskCase):
+    def test_the_prompt_hook_path_imports_little_and_never_writes(self) -> None:
+        ask_id = self.file()["id"]
+        store = cues.crew_path(self.config)
+        before = store.stat().st_mtime_ns
+        probe = (
+            "import sys; sys.path.insert(0, sys.argv[1]); from agent_workbench.asks import brief; "
+            "print(repr(brief(sys.argv[2])), 'agent_workbench.cues' in sys.modules, 'agent_workbench.brain' in sys.modules)"
+        )
+        out = subprocess.run([sys.executable, "-c", probe, str(REPO), SID], capture_output=True, text=True, timeout=30,
+                             env=dict(os.environ, AGENT_WORKBENCH_STATE_DIR=str(self.state)))
+        self.assertEqual(out.stdout.split(), ["''", "False", "False"], out.stderr)
+        self.assertEqual(store.stat().st_mtime_ns, before)
+        self.assertEqual(self.row(ask_id)["status"], "open")
+
     def test_readers_never_create_the_store(self) -> None:
         self.assertEqual(asks.list_asks(self.config)["items"], [])
         self.assertIsNone(asks.get(1, self.config))
@@ -300,6 +461,7 @@ class SurfaceTests(AskCase):
                                   capture_output=True, text=True, env=env, timeout=60).stdout
 
         for command in ("python3 run_cli.py ask answer 3 --approve", 'aw ask answer 3 "yes"',
+                        "python3 -c 'from agent_workbench import unattended; unattended.answer_ask(3, True)'",
                         "python3 -c 'from agent_workbench import asks; asks.answer(3, None, by=\"x\", via=\"cli\", approve=True)'"):
             with self.subTest(command=command):
                 self.assertIn('"deny"', hook(command))
@@ -312,6 +474,9 @@ class QueueWaitTests(CueTestCase):
         notify = mock.patch.object(reminders, "desktop_notify", side_effect=lambda text, title=None, **kwargs: self.alerts.append(text))
         notify.start()
         self.addCleanup(notify.stop)
+        terminal = mock.patch.object(asks, "_at_terminal")
+        terminal.start()
+        self.addCleanup(terminal.stop)
 
     def queue_on(self, ask_id: int) -> int:
         cue = self.add()
@@ -337,6 +502,46 @@ class QueueWaitTests(CueTestCase):
         argv = json.loads((self.target / "argv.json").read_text())
         self.assertTrue(argv[-1].startswith(f"[ask:{ask_id}] answered by op: release-2\n\n"), argv[-1])
         self.assertEqual(asks.get(ask_id, self.config)["wake_queue_id"], item)
+
+    def test_a_relayed_chat_answer_does_not_wake_the_item(self) -> None:
+        ask_id = asks.file("Which release branch?", "a missing fact", "hold", int(time.time()) + 3600, ask_anyway=True,
+                           config=self.config)["id"]
+        item = self.queue_on(ask_id)
+        asks.answer(ask_id, "release-2", by="operator", via="chat", config=self.config)
+        cues.tick(self.config)
+        self.assertEqual(tuple(self.sql("select state, wait_reason from queue where id=?", (item,))[0]), ("waiting", "ask"))
+
+    def test_an_item_wakes_with_the_default_once_the_deadline_passes_without_a_sweep(self) -> None:
+        ask_id = asks.file("Which release branch?", "a missing fact", "hold", int(time.time()) + 3600, ask_anyway=True,
+                           config=self.config)["id"]
+        item = self.queue_on(ask_id)
+        real = time.time
+        with mock.patch.object(asks.time, "time", side_effect=lambda: real() + 2 * 3600):
+            conn = cues._open(self.config)
+            try:
+                self.assertEqual(asks.state_of(conn, ask_id), "settled")
+                self.assertIn('apply default "hold"', asks.wake(conn, ask_id, item))
+            finally:
+                conn.close()
+
+    def test_a_blocking_ask_from_a_cue_run_queues_its_continuation(self) -> None:
+        cue = self.add()
+        now = int(time.time())
+        self.sql("insert into queue(cue_id, target, profile, prompt, state, created_at) values(?,?,?,?,'done',?)",
+                 (cue["id"], str(self.target), "default", "tidy the changelog", now))
+        queue_id = self.sql("select max(id) from queue")[0][0]
+        self.sql("insert into runs(queue_id, mode, started_at, status) values(?, 'headless', ?, 'ok')", (queue_id, now))
+        run_id = self.sql("select max(id) from runs")[0][0]
+        result = asks.file("Which heading for the breaking change?", "taste", "hold", now + 3600, blocking=True,
+                           run_id=str(run_id), ask_anyway=True, config=self.config)
+        item = self.sql("select * from queue where id=?", (result["wake_queue_id"],))[0]
+        self.assertEqual((item["prompt"], json.loads(item["when_json"]), item["state"]),
+                         ("tidy the changelog", {"ask": result["id"]}, "waiting"))
+        self.assertIn("End your turn", result["next"])
+        interactive = asks.file("Which heading for the deprecations?", "taste", "hold", now + 3600, blocking=True,
+                                session_id="s", ask_anyway=True, config=self.config)
+        self.assertNotIn("End your turn", interactive["next"])
+        self.assertNotIn("wake_queue_id", interactive)
 
     def test_an_item_on_a_missing_ask_fails(self) -> None:
         item = self.queue_on(999)

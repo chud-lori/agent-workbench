@@ -10,7 +10,9 @@ import hashlib
 import json
 import re
 import sqlite3
+import sys
 import time
+import unicodedata
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
@@ -24,12 +26,18 @@ STATUSES = ("open", "unconfirmed", "resolved")
 CHANNELS = ("bench", "cli", "chat", "member")
 HUMAN_CHANNELS = ("bench", "cli")
 TABS = ("on_you", "others", "unconfirmed", "resolved")
-# Words for an action that reaches other people; such an ask may not default to proceed.
+# Stems of actions that reach other people; matched anywhere in a word, so "resend" and "reposted" count too.
 OUTWARD = re.compile(
-    r"\b(send(s|ing)?|sent|post(s|ed|ing)?|merg(e|es|ed|ing)|invit(e|es|ed|ing)|publish(es|ed|ing)?|"
-    r"repl(y|ies|ied|ying)|e-?mail(s|ed|ing)?)\b",
+    r"(send|sent|post|merg|invit|publish|repl(y|ie)|e-?mail|push|deploy|comment|shar(e|ing)|forward|releas|upload|"
+    r"messag|notif)",
     re.IGNORECASE,
 )
+# A word mixing ASCII letters with other letters, as in a homoglyph spelling of "send".
+MIXED_SCRIPT = re.compile(r"(?=\w*[A-Za-z])(?=\w*[^\W\d_A-Za-z])\w+")
+# Question words that say nothing about what is being asked, left out of the prior-decision overlap.
+STOPWORDS = {"should", "which", "what", "when", "where", "this", "that", "with", "from", "have", "will", "would",
+             "could", "does", "into", "about", "them", "they", "there", "their", "before", "after", "okay"}
+PRIOR_COVERAGE = 0.8
 # An answer that tells agents how to behave next time, worth keeping as a rule.
 BEHAVIOUR = re.compile(r"\b(don'?t|do not|never|always|no need to|stop) (ask|check|wait|bother)|\bjust (do|go|run)\b", re.IGNORECASE)
 GUARD_DEADLINE_S = 24 * 3600
@@ -64,9 +72,8 @@ class AskError(ValueError):
 
 
 def _path(config: WorkbenchConfig) -> Path:
-    from .cues import crew_path
-
-    return crew_path(config)
+    # cues.crew_path, without importing cues: the prompt hook reads this on every turn.
+    return config.workbench_home / "crew.sqlite"
 
 
 def _open(config: WorkbenchConfig) -> sqlite3.Connection:
@@ -76,16 +83,23 @@ def _open(config: WorkbenchConfig) -> sqlite3.Connection:
     conn.execute("pragma journal_mode=wal")
     conn.execute("pragma busy_timeout=2000")
     conn.executescript(SCHEMA)
+    private(_path(config))
     return conn
 
 
-def _read(config: WorkbenchConfig) -> sqlite3.Connection | None:
-    """A read-only connection, or None before anything was filed."""
-    from .graph import connect_readonly
+def private(path: Path) -> None:
+    """Owner-only crew.sqlite and its WAL files: asks hold the commands a run tried."""
+    from .unattended import private as owner_only
 
-    if not _path(config).exists():
+    owner_only(path)
+
+
+def _read(config: WorkbenchConfig) -> sqlite3.Connection | None:
+    """A mode=ro connection, or None before anything was filed; it never creates or migrates the store."""
+    path = _path(config)
+    if not path.exists():
         return None
-    conn = connect_readonly(_path(config))
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=DB_TIMEOUT_S)
     conn.row_factory = sqlite3.Row
     if not conn.execute("select 1 from sqlite_master where name='asks'").fetchall():
         conn.close()
@@ -141,10 +155,11 @@ def file(
     on: str = "human",
     blocking: bool = False,
     durable: bool = False,
-    outward: bool = False,
-    external: bool = False,
+    outward: bool | None = None,
+    external: bool | None = None,
     asked_by: str | None = None,
     session_id: str | None = None,
+    run_id: str | None = None,
     repo: str | None = None,
     ask_anyway: bool = False,
     config: WorkbenchConfig | None = None,
@@ -152,8 +167,9 @@ def file(
 ) -> dict[str, Any]:
     """File an agent's ask, or return the prior decision that may already answer it.
 
-    on is "human" or a crew member's name. outward marks an action that reaches other people and external
-    one prompted by outside content; either refuses a proceed default.
+    on is "human" or a crew member's name. A proceed default needs outward=False and external=False said
+    explicitly: outward is an action that reaches other people, external one prompted by outside content.
+    run_id is the cue run filing it; a blocking ask from a run queues the run's continuation to wake on the answer.
     """
     from .redaction import redact
 
@@ -168,12 +184,15 @@ def file(
             "or something irreversible). If none applies, decide it yourself instead of asking."
         )
     default_action = _default(default_action)
-    text = f"{question}\n{context or ''}"
-    if default_action == "proceed" and (outward or external or OUTWARD.search(text)):
-        raise AskError(
-            "proceed cannot be the default for an action that reaches other people or came from outside; "
-            "use do_not_run or do_not_send"
-        )
+    if default_action == "proceed":
+        if outward is not False or external is not False:
+            raise AskError("proceed needs outward=false and external=false stated; otherwise use do_not_run or do_not_send")
+        text = unicodedata.normalize("NFKC", f"{question}\n{context or ''}")
+        if OUTWARD.search(text) or MIXED_SCRIPT.search(text):
+            raise AskError(
+                "proceed cannot be the default for an action that reaches other people or came from outside; "
+                "use do_not_run or do_not_send"
+            )
     deadline_at = _deadline(deadline, now)
     refs = [str(ref) for ref in refs or [] if str(ref).strip()]
     if durable and not refs:
@@ -197,6 +216,7 @@ def file(
             "next_remind_at": now if on_kind == "human" else None, "status": "open",
             "dedupe_key": "\0".join(("agent", asker, hashlib.sha256(question.encode()).hexdigest())),
         })
+        wake_item = _queue_wake(conn, run_id, ask_id, now) if blocking and filed and run_id else None
     finally:
         conn.close()
     result: dict[str, Any] = {
@@ -205,11 +225,39 @@ def file(
     }
     if not filed:
         result["note"] = "an open ask with the same question from the same asker already exists"
-    result["next"] = (
-        f"End your turn; a queue item with when={{\"ask\": {ask_id}}} wakes on the answer."
-        if blocking else f"Carry on with other work and check ask_status({ask_id}) later."
-    )
+    if wake_item is not None:
+        result["wake_queue_id"] = wake_item
+        result["next"] = f"End your turn; queue item {wake_item} continues this task once ask {ask_id} is answered."
+    else:
+        result["next"] = f"Carry on with other work and check ask_status({ask_id}) later."
     return result
+
+
+def _queue_wake(conn: sqlite3.Connection, run_id: str, ask_id: int, now: int) -> int | None:
+    """Queue the continuation of cue run run_id to start when ask_id settles; None when the run is not a cue run."""
+    from .cues import SCHEMA as CUES_SCHEMA
+
+    if not run_id.isdigit():
+        return None
+    conn.executescript(CUES_SCHEMA)
+    rows = conn.execute(
+        "select q.cue_id, q.target, q.profile, q.prompt, q.prompt_hash, q.priority, q.chain_id, q.depth, q.refs "
+        "from runs r join queue q on q.id = r.queue_id where r.id=?",
+        (int(run_id),),
+    ).fetchall()
+    if not rows:
+        return None
+    item = rows[0]
+    with conn:
+        # fire_at stays null, so unique(cue_id, fire_at) never merges a continuation with a scheduled fire.
+        queue_id = conn.execute(
+            "insert into queue(cue_id, target, profile, prompt, prompt_hash, priority, not_before, when_json, state, "
+            "origin, chain_id, depth, refs, max_attempts, created_at) values(?,?,?,?,?,?,?,?,'waiting','ask',?,?,?,1,?)",
+            (item["cue_id"], item["target"], item["profile"], item["prompt"], item["prompt_hash"], item["priority"], now,
+             json.dumps({"ask": ask_id}), item["chain_id"], item["depth"], item["refs"], now),
+        ).lastrowid
+        conn.execute("update asks set wake_queue_id=? where id=?", (queue_id, ask_id))
+    return queue_id
 
 
 def _prior(question: str, repo: str | None, config: WorkbenchConfig) -> list[dict[str, Any]]:
@@ -220,13 +268,23 @@ def _prior(question: str, repo: str | None, config: WorkbenchConfig) -> list[dic
     found = [
         {"ref": f"brain#{hit['id']}", "text": " ".join(hit["content"].split())[:200]}
         for hit in prompt_hits(question, limit=10, config=config)
-        if hit["kind"] == "decision"
+        if hit["kind"] == "decision" and _covers(hit["content"], question)
     ][:3]
     words = set(_tokens(question))
     for rule in rules_in_force(question, None, repo, 5, config, record=False).get("rules", []):
         if words & set(_tokens(rule.get("trigger"))):
             found.append({"ref": f"rule#{rule['id']}", "text": rule["statement"][:200]})
     return found
+
+
+def _terms(text: str) -> set[str]:
+    return {word[:5] for word in re.findall(r"[a-z0-9]{4,}", text.lower()) if word not in STOPWORDS}
+
+
+def _covers(note: str, question: str) -> bool:
+    """The note names most of what the question is about: a note on staging is no answer for production."""
+    wanted = _terms(question)
+    return bool(wanted) and len(wanted & _terms(note)) / len(wanted) >= PRIOR_COVERAGE
 
 
 def file_guard(
@@ -250,9 +308,15 @@ def file_guard(
 
     if not why_human.strip():
         raise AskError("an ask needs why_human")
+    from .unattended import ACTION_MAX_CHARS
+
     default_action = _default(default_action)
     if default_action == "proceed":
         raise AskError("a guarded action cannot default to proceed")
+    # Only a Bash command is kept whole, since a resume must name it; other tool inputs can carry file contents.
+    action_json = json.dumps(action, sort_keys=True) if action is not None and action.get("tool") == "Bash" else None
+    if action_json is not None and len(action_json) > ACTION_MAX_CHARS:
+        raise AskError(f"the action is over {ACTION_MAX_CHARS} characters, too long to file as an ask")
     now = int(time.time())
     conn = _open(config or default_config())
     try:
@@ -261,7 +325,7 @@ def file_guard(
             "deadline_at": now + GUARD_DEADLINE_S, "asked_by": run_id or session_id, "asked_session_id": session_id,
             "source": source, "rule": rule, "run_id": run_id, "cue_id": cue_id, "chain_id": chain_id,
             "cmd_sha256": cmd_sha256, "approval_hash": approval_hash,
-            "action_json": json.dumps(action, sort_keys=True) if action is not None else None,
+            "action_json": action_json,
             "created_at": now, "next_remind_at": now, "status": "open",
             "dedupe_key": "\0".join(("guard", run_id or session_id or "", rule or "", cmd_sha256 or approval_hash)),
         })
@@ -272,6 +336,8 @@ def file_guard(
 
 def _dict(row: sqlite3.Row) -> dict[str, Any]:
     ask = dict(row)
+    # The guarded command stays in the store for the resume; readers see the redacted question instead.
+    ask.pop("action_json", None)
     ask["refs"] = json.loads(ask["refs"] or "[]")
     ask["deadline"] = _label(ask["deadline_at"])
     ask["if_no_answer"] = f"If no answer by {ask['deadline']}: {ask['default_action']}"
@@ -295,9 +361,14 @@ def status(ask_id: int, config: WorkbenchConfig | None = None) -> dict[str, Any]
     ask = get(ask_id, config)
     if ask is None:
         raise AskError(f"no ask {ask_id}")
+    ask = _effective(ask, int(time.time()))
     keys = ("id", "status", "resolution", "answer", "approved", "answered_by", "answered_via", "default_action",
             "deadline", "if_no_answer", "brain_note_id")
-    return {**{key: ask[key] for key in keys}, "line": wake_line(ask)}
+    result = {key: ask[key] for key in keys}
+    if not settled(ask):
+        # A relayed chat answer is not an answer until a human confirms it.
+        result.update(answer=None, approved=None)
+    return {**result, "line": wake_line(ask)}
 
 
 def list_asks(config: WorkbenchConfig | None = None, tab: str | None = None, limit: int = 100) -> dict[str, Any]:
@@ -321,14 +392,34 @@ def list_asks(config: WorkbenchConfig | None = None, tab: str | None = None, lim
     return {"available": True, "items": [_dict(row) for row in rows]}
 
 
-def _answerers(config: WorkbenchConfig) -> list[str]:
-    """Chat senders whose answers count, from the human-declared .state/crew/answerers.json."""
-    from .cues import _declared, crew_dir
+# Waiting on a human: open, or holding only a relayed chat answer.
+PENDING_SQL = "(status='open' or (status='unconfirmed' and resolution='answered'))"
 
-    listed, error = _declared(crew_dir(config) / "answerers.json")
-    if error:
-        raise AskError(error)
-    return [name for name in listed or [] if isinstance(name, str)]
+
+def _pending(ask: dict[str, Any]) -> bool:
+    return ask["status"] == "open" or (ask["status"] == "unconfirmed" and ask["resolution"] == "answered")
+
+
+def _effective(ask: dict[str, Any], now: int) -> dict[str, Any]:
+    """The ask as it stands at now: past its deadline a pending ask has defaulted, even before a sweep wrote that."""
+    if _pending(ask) and ask["deadline_at"] <= now:
+        return {**ask, "status": "unconfirmed", "resolution": "defaulted"}
+    return ask
+
+
+def settled(ask: dict[str, Any]) -> bool:
+    """Answered by a human or the addressed member, withdrawn, or defaulted; a relayed chat answer is not."""
+    return ask["status"] == "resolved" or (ask["status"] == "unconfirmed" and ask["resolution"] == "defaulted")
+
+
+def _at_terminal(ask_id: int, approve: bool | None) -> None:
+    """A CLI answer comes from a person at a terminal; an approval also needs the ask id typed back."""
+    if not sys.stdin.isatty():
+        raise AskError("answering from the CLI needs a terminal; an agent does not answer asks")
+    if approve:
+        typed = input(f"Approve ask {ask_id} for exactly the action it holds, once? Type {ask_id} to confirm: ")
+        if typed.strip() != str(ask_id):
+            raise AskError("the id typed back did not match; nothing was approved")
 
 
 def answer(
@@ -341,7 +432,10 @@ def answer(
     config: WorkbenchConfig | None = None,
     now: int | None = None,
 ) -> dict[str, Any]:
-    """Answer an ask. A guard ask takes approve from a human channel; a chat sender off the allowlist lands unconfirmed."""
+    """Answer an ask. A guard ask takes approve from the bench or a terminal; a relayed chat answer stays unconfirmed.
+
+    Only bench and cli are human channels. A cli answer needs a terminal, so a script or an agent cannot give one.
+    """
     from .redaction import redact
 
     config = config or default_config()
@@ -358,8 +452,8 @@ def answer(
             raise AskError(f"no ask {ask_id}")
         ask = rows[0]
         # An unconfirmed ask is still open to a human, who can confirm or overrule it.
-        settled = ask["status"] == "resolved" or (ask["status"] == "unconfirmed" and via not in HUMAN_CHANNELS)
-        if settled:
+        closed = ask["status"] == "resolved" or (ask["status"] == "unconfirmed" and via not in HUMAN_CHANNELS)
+        if closed:
             raise AskError(f"ask {ask_id} is already {ask['status']}")
         if ask["approval_hash"]:
             if via not in HUMAN_CHANNELS:
@@ -377,20 +471,25 @@ def answer(
                 raise AskError("this ask is for a human; a member cannot answer it")
             if by != ask["on_whom"]:
                 raise AskError(f"only {ask['on_whom']} may answer this ask")
-        confirmed = via != "chat" or by in _answerers(config)
+        if via == "chat" and ask["on_kind"] == "member":
+            raise AskError(f"this ask is for {ask['on_whom']}, who answers it as a member")
+        if via == "cli":
+            _at_terminal(ask_id, approve)
+        confirmed = via != "chat"
         with conn:
             changed = conn.execute(
                 "update asks set status=?, resolution='answered', answer=?, approved=?, answered_by=?, answered_via=?, "
-                "answered_at=?, delivered_at=null, next_remind_at=null, dedupe_key=null where id=? and status=?",
+                "answered_at=?, delivered_at=null, next_remind_at=case when ? then null else next_remind_at end, "
+                "dedupe_key=case when ? then null else dedupe_key end where id=? and status=?",
                 ("resolved" if confirmed else "unconfirmed", redact(text), None if approve is None else int(approve),
-                 by, via, now, ask_id, ask["status"]),
+                 by, via, now, confirmed, confirmed, ask_id, ask["status"]),
             ).rowcount
         if not changed:
             raise AskError(f"ask {ask_id} changed while answering; read it again")
         result: dict[str, Any] = {"id": ask_id, "status": "resolved" if confirmed else "unconfirmed", "resolution": "answered"}
         if not confirmed:
-            result["note"] = f"{by} is not in .state/crew/answerers.json, so the answer waits for a human to confirm"
-        if confirmed and ask["durable"]:
+            result["note"] = "a relayed chat answer waits for a human to confirm it on the bench or the CLI"
+        if via in HUMAN_CHANNELS and ask["durable"]:
             note = _remember(ask, redact(text), by, via, now, config)
             if note.get("id"):
                 with conn:
@@ -422,63 +521,89 @@ def _remember(ask: sqlite3.Row, text: str, by: str, via: str, now: int, config: 
     )
 
 
+def answer_ask(
+    ask_id: int,
+    text: str | None,
+    *,
+    answered_by: str,
+    via: str,
+    approve: bool | None = None,
+    config: WorkbenchConfig | None = None,
+) -> dict[str, Any]:
+    """answer() under the name and keywords the bench calls."""
+    return answer(ask_id, text, by=answered_by, via=via, approve=approve, config=config)
+
+
 def withdraw(ask_id: int, by: str, config: WorkbenchConfig | None = None) -> dict[str, Any]:
-    """The asker takes back an open ask it no longer needs."""
+    """The asker takes back an open ask it no longer needs; the guard's asks are not the run's to withdraw."""
     conn = _open(config or default_config())
     try:
         with conn:
             changed = conn.execute(
                 "update asks set status='resolved', resolution='withdrawn', answered_by=?, answered_at=?, "
-                "next_remind_at=null, dedupe_key=null where id=? and status='open' and asked_by=?",
+                "next_remind_at=null, dedupe_key=null where id=? and status='open' and source != 'guard' and asked_by=?",
                 (by, int(time.time()), ask_id, by),
             ).rowcount
     finally:
         conn.close()
     if not changed:
-        raise AskError(f"ask {ask_id} is not an open ask filed by {by!r}")
+        raise AskError(f"ask {ask_id} is not an open ask {by!r} filed, or the guard filed it")
     return {"id": ask_id, "status": "resolved", "resolution": "withdrawn"}
 
 
 def wake_line(ask: dict[str, Any] | sqlite3.Row) -> str:
-    """The line an asker gets once its ask settles; empty while it is open."""
-    if ask["status"] == "open":
+    """The line an asker gets once its ask settles; empty until then."""
+    if not settled(ask):
         return ""
     if ask["resolution"] == "defaulted":
         return f"[ask:{ask['id']}] no answer by {_label(ask['deadline_at'])}: apply default \"{ask['default_action']}\""
     if ask["resolution"] == "withdrawn":
         return f"[ask:{ask['id']}] withdrawn"
-    unconfirmed = " (unconfirmed: not from a listed answerer)" if ask["status"] == "unconfirmed" else ""
-    return f"[ask:{ask['id']}] answered{unconfirmed} by {ask['answered_by']}: {ask['answer']}"
+    return f"[ask:{ask['id']}] answered by {ask['answered_by']}: {ask['answer']}"
 
 
 def brief(session_id: str, config: WorkbenchConfig | None = None) -> str:
-    """Settled asks this session filed and has not been shown; each is shown once."""
+    """Settled asks this session filed and has not been shown; each is shown once.
+
+    The prompt hook runs this on every turn, so it reads with mode=ro and writes only when it has a line to show.
+    """
     config = config or default_config()
-    if not session_id or not _path(config).exists():
+    now = int(time.time())
+    conn = _read(config) if session_id else None
+    if conn is None:
+        return ""
+    try:
+        rows = conn.execute(
+            "select * from asks where asked_session_id=? and delivered_at is null and (status != 'open' or deadline_at <= ?) "
+            "order by id",
+            (session_id, now),
+        ).fetchall()
+    finally:
+        conn.close()
+    asks = [ask for ask in (_effective(dict(row), now) for row in rows) if settled(ask)]
+    if not asks:
         return ""
     conn = _open(config)
     try:
-        rows = conn.execute(
-            "select * from asks where asked_session_id=? and status != 'open' and delivered_at is null order by id",
-            (session_id,),
-        ).fetchall()
-        if rows:
-            with conn:
-                conn.executemany("update asks set delivered_at=? where id=?", [(int(time.time()), row["id"]) for row in rows])
+        with conn:
+            conn.executemany("update asks set delivered_at=? where id=?", [(now, ask["id"]) for ask in asks])
     finally:
         conn.close()
-    return "\n".join(wake_line(row) for row in rows)
+    return "\n".join(wake_line(ask) for ask in asks)
 
 
 # Called by the cue dispatcher on its own connection to crew.sqlite.
 
 
 def state_of(conn: sqlite3.Connection, ask_id: int) -> str | None:
-    """The ask's status, or None when there is no such ask."""
+    """'settled' once the asker may act on the ask, 'open' until then, None when there is no such ask."""
     if not conn.execute("select 1 from sqlite_master where name='asks'").fetchall():
         return None
-    rows = conn.execute("select status from asks where id=?", (ask_id,)).fetchall()
-    return rows[0][0] if rows else None
+    rows = conn.execute("select status, resolution, deadline_at from asks where id=?", (ask_id,)).fetchall()
+    if not rows:
+        return None
+    ask = _effective(dict(zip(("status", "resolution", "deadline_at"), rows[0])), int(time.time()))
+    return "settled" if settled(ask) else "open"
 
 
 def wake(conn: sqlite3.Connection, ask_id: int, queue_id: int) -> str:
@@ -489,7 +614,7 @@ def wake(conn: sqlite3.Connection, ask_id: int, queue_id: int) -> str:
         "select id, status, resolution, answer, answered_by, deadline_at, default_action from asks where id=?", (ask_id,)
     ).fetchall()
     keys = ("id", "status", "resolution", "answer", "answered_by", "deadline_at", "default_action")
-    return wake_line(dict(zip(keys, rows[0])))
+    return wake_line(_effective(dict(zip(keys, rows[0])), int(time.time())))
 
 
 # Approvals (the guard's asks) ----------------------------------------------------
@@ -536,6 +661,9 @@ def next_remind(created_at: int, sent: int, last: int | None, deadline_at: int) 
     before = deadline_at - PRE_DEADLINE_S
     if last is None or last < before:
         step = min(step, before)
+    if last is not None:
+        # After a quiet night the held reminders would all be due at 08:00; keep them an hour apart.
+        step = max(step, last + 3600)
     return step if step < deadline_at else None
 
 
@@ -568,22 +696,22 @@ def sweep(
     try:
         with conn:
             expired = [row[0] for row in conn.execute(
-                "select id from asks where status='open' and deadline_at <= ?", (now,)
+                f"select id from asks where {PENDING_SQL} and deadline_at <= ?", (now,)
             ).fetchall()]
             conn.executemany(
                 "update asks set status='unconfirmed', resolution='defaulted', answered_at=?, next_remind_at=null, "
-                "dedupe_key=null where id=? and status='open'",
+                f"dedupe_key=null where id=? and {PENDING_SQL}",
                 [(now, ask_id) for ask_id in expired],
             )
             conn.execute(
-                "delete from asks where status != 'open' and coalesce(answered_at, created_at) < ?", (now - RETENTION_S,)
+                f"delete from asks where not {PENDING_SQL} and coalesce(answered_at, created_at) < ?", (now - RETENTION_S,)
             )
         report["expired"] = expired
         if deliver is None:
             return report
         quiet = _quiet_until(now)
         due = conn.execute(
-            "select * from asks where status='open' and on_kind='human' and next_remind_at <= ? order by id", (now,)
+            f"select * from asks where {PENDING_SQL} and on_kind='human' and next_remind_at <= ? order by id", (now,)
         ).fetchall()
         for ask in due:
             if quiet is not None:

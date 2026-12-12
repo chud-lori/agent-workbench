@@ -265,15 +265,15 @@ When an agent needs a human it files an ask instead of stalling at a prompt: the
 
 ```bash
 python3 run_cli.py ask list --tab on_you      # waiting on you; each shows "If no answer by <time>: <default>"
-python3 run_cli.py ask answer 12 "use release-2"
-python3 run_cli.py ask answer 13 --approve    # a guard ask: approves that exact action, once
+python3 run_cli.py ask answer 12 "use release-2"   # needs a terminal
+python3 run_cli.py ask answer 13 --approve    # a guard ask: type 13 back to approve that exact action, once
 ```
 
-- MCP `ask_file` needs `why_human` (authority, a missing fact, taste, something irreversible); without it the agent is told to decide itself. The default is `do_not_run`, `do_not_send`, `hold` or `proceed`, and `proceed` is refused for anything that reaches other people or came from outside.
+- MCP `ask_file` needs `why_human` (authority, a missing fact, taste, something irreversible); without it the agent is told to decide itself. The default is `do_not_run`, `do_not_send`, `hold` or `proceed`. `proceed` needs `outward=false` and `external=false` stated, and is refused for anything that reads as reaching other people.
 - A stored decision that may already answer the question comes back as `prior` and nothing is filed.
-- At the deadline the default applies and the ask turns `unconfirmed`. The asking session sees the answer or the default on its next prompt, and a queue item with `when={"ask": N}` starts with it.
+- At the deadline the default applies and the ask turns `unconfirmed`. The asking session sees the answer or the default on its next prompt. A blocking ask filed from a cue run queues that task's continuation, which starts with the answer.
 - Reminders ride on `notify-due`: at filing, +1 h, +4 h, daily at 09:00 and 30 min before the deadline, never 20:00 to 08:00.
-- Over MCP, `ask_answer` is for a crew member the ask names, or for relaying chat; a sender not in `.state/crew/answerers.json` lands `unconfirmed`. The guard denies `ask answer` inside agent sessions.
+- Over MCP, `ask_answer` is for a crew member the ask names, or for relaying chat. A relayed chat answer stays `unconfirmed` until a human confirms it. A CLI answer needs a terminal; the guard also denies `ask answer` inside agent sessions, but anything that can write `.state/` can forge an answer, which is why unattended runs may not write there.
 
 ## Optional: connector sidecar
 

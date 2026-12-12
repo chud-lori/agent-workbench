@@ -37,7 +37,7 @@ if ! . "$WORKBENCH/harness/hooks/lib/hook-input.sh"; then
 fi
 read_hook_input
 if [ -z "${AGENT_WORKBENCH_UNATTENDED:-}${AGENT_WORKBENCH_CREW:-}" ]; then
-    case "$HOOK_PAYLOAD" in *commit*|*ask*answer*) ;; *) [ -s "$PATTERNS_FILE" ] || exit 0 ;; esac
+    case "$HOOK_PAYLOAD" in *commit*|*ask*answer*|*answer_ask*) ;; *) [ -s "$PATTERNS_FILE" ] || exit 0 ;; esac
 fi
 
 # A heredoc inside $(...) trips old bash parsers, so the program lives in a function.
@@ -53,14 +53,18 @@ import subprocess
 import sys
 
 UNATTENDED = os.environ.get("AGENT_WORKBENCH_UNATTENDED") == "1"
-# The workbench CLI answering an ask: only a human answers one, from the bench or their own terminal.
-ASK_ANSWER = re.compile(r"((run_cli\.py|agent[_-]workbench|\baw\b|\$\{?AW\b)[^;&|\n]*?\bask\s+answer\b)|\basks\.answer\b")
+# An agent answering an ask. Defence in depth only: text is easy to disguise, so a CLI answer also needs a terminal.
+ASK_ANSWER = re.compile(r"((run_cli\.py|agent[_-]workbench|\baw\b|\$\{?AW\b)[^;&|\n]*?\bask\s+answer\b)|\basks\.answer\b|\banswer_ask\b")
 SERVER = UNATTENDED or bool(os.environ.get("AGENT_WORKBENCH_CREW"))
 EVENT = "PreToolUse"
 
 
+class GuardTimeout(BaseException):
+    """Not an OSError, unlike TimeoutError, so no handler for a missing file can swallow it."""
+
+
 def timed_out(signum, frame):
-    raise TimeoutError("guard ran past its budget")
+    raise GuardTimeout("guard ran past its budget")
 
 
 if UNATTENDED:
@@ -133,12 +137,18 @@ def gate_findings(command, cwd):
         try:
             out = subprocess.run(
                 [sys.executable, os.environ["GATES"], "-C", repo, *target],
-                capture_output=True, text=True, timeout=8,
+                # Unattended, inside the 7 s alarm, so a hung gate is refused below rather than by the alarm.
+                capture_output=True, text=True, timeout=5 if UNATTENDED else 8,
             )
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            # Unattended, a gate that cannot answer refuses the commit instead of waving it through.
+            if UNATTENDED:
+                findings.append(f"{repo}: the commit gate did not run ({type(exc).__name__})")
             continue
         if out.returncode == 1:
             findings.extend(out.stdout.splitlines())
+        elif out.returncode != 0 and UNATTENDED:
+            findings.append(f"{repo}: the commit gate failed (exit {out.returncode})")
     return findings
 
 
@@ -173,9 +183,11 @@ def decide():
 
     approved = os.environ.get("AGENT_WORKBENCH_APPROVED_SHA256")
     if UNATTENDED and approved and approved == hashlib.sha256(command.encode()).hexdigest():
-        # One approved command, once; any reuse falls through to the checks below.
+        # One approved command, once; the allow rule outlives that use, so a repeat is denied here.
         if unattended().consume_approval(scope, approved):
             return None, "approved", "allow"
+        return deny("approved:reused", "agent-workbench guard: that approval was for one run of this command."), \
+            "approved:reused", "deny"
 
     findings = gate_findings(command, cwd)
     if findings:
@@ -230,7 +242,7 @@ def decide():
 
 try:
     output, rule, decision = decide()
-except Exception as exc:
+except (Exception, GuardTimeout) as exc:
     if not UNATTENDED:
         raise
     signal.alarm(0)

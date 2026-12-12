@@ -132,6 +132,7 @@ def _open(config: WorkbenchConfig) -> sqlite3.Connection:
     conn.execute("pragma journal_mode=wal")
     conn.execute("pragma busy_timeout=5000")
     conn.executescript(SCHEMA)
+    asks.private(crew_path(config))
     return conn
 
 

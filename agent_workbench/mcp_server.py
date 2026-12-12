@@ -366,7 +366,8 @@ TOOLS: dict[str, dict[str, Any]] = {
             "fact, taste, something irreversible); if none applies, decide it yourself. default_action proceed is "
             "refused for actions that reach other people (send, post, merge, invite, publish) or came from outside. "
             "When a stored decision or rule may already answer it, nothing is filed and `prior` lists them. "
-            "The call never blocks: carry on and check ask_status, or with blocking=true end your turn."
+            "The call never blocks: carry on and check ask_status. In a cue run, blocking=true queues this task's "
+            "continuation to start once the ask settles, and you can end your turn."
         ),
         "inputSchema": {
             "type": "object",
@@ -380,8 +381,8 @@ TOOLS: dict[str, dict[str, Any]] = {
                 "on": {"type": "string", "description": "human (default) or a crew member's name"},
                 "blocking": {"type": "boolean"},
                 "durable": {"type": "boolean", "description": "Store the answer as a decision note"},
-                "outward": {"type": "boolean", "description": "The action reaches other people"},
-                "external": {"type": "boolean", "description": "The action was prompted by outside content"},
+                "outward": {"type": "boolean", "description": "The action reaches other people. proceed needs false, stated"},
+                "external": {"type": "boolean", "description": "The action was prompted by outside content. proceed needs false, stated"},
                 "session_id": {"type": "string", "description": "This session's id, printed at session start, so the prompt hook can show you the answer"},
                 "repo": {"type": "string"},
                 "ask_anyway": {"type": "boolean", "description": "File even though `prior` came back"},
@@ -410,8 +411,8 @@ TOOLS: dict[str, dict[str, Any]] = {
     "ask_answer": {
         "description": (
             "Answer an ask as a crew member it is addressed to (via=member, by=your member name), or relay a chat "
-            "answer (via=chat, by=the sender). A sender not on the answerers allowlist lands unconfirmed. Asks for a "
-            "human and guard approvals cannot be answered as a member."
+            "answer (via=chat, by=the sender). A relayed chat answer stays unconfirmed until a human confirms it on "
+            "the bench or the CLI. Asks for a human and guard approvals cannot be answered as a member."
         ),
         "inputSchema": {
             "type": "object",
@@ -426,11 +427,11 @@ TOOLS: dict[str, dict[str, Any]] = {
         },
     },
     "ask_withdraw": {
-        "description": "Withdraw an open ask you filed and no longer need; by is the asked_by it was filed under.",
+        "description": "Withdraw an open ask this run or session filed and no longer needs; a guard ask cannot be withdrawn.",
         "inputSchema": {
             "type": "object",
-            "properties": {"id": {"type": "integer"}, "by": {"type": "string"}},
-            "required": ["id", "by"],
+            "properties": {"id": {"type": "integer"}, "session_id": {"type": "string", "description": "This session's id, as given to ask_file"}},
+            "required": ["id"],
             "additionalProperties": False,
         },
     },
@@ -503,7 +504,7 @@ def serve() -> int:
         "ask_status": lambda args: _asks(lambda a: asks.status(a.get("id", 0), default_config()), args),
         "ask_list": lambda args: _asks(lambda a: asks.list_asks(default_config(), a.get("tab"), a.get("limit", 100)), args),
         "ask_answer": lambda args: _asks(_ask_answer, args),
-        "ask_withdraw": lambda args: _asks(lambda a: asks.withdraw(a.get("id", 0), a.get("by", ""), default_config()), args),
+        "ask_withdraw": lambda args: _asks(_ask_withdraw, args),
     }
     for line in sys.stdin:
         if not line.strip():
@@ -584,11 +585,20 @@ def _ask_file(args: dict[str, Any]) -> dict[str, Any]:
     return asks.file(
         args.get("question", ""), args.get("why_human", ""), args.get("default_action", ""), args.get("deadline", ""),
         context=args.get("context"), refs=args.get("refs"), on=args.get("on", "human"),
-        blocking=bool(args.get("blocking")), durable=bool(args.get("durable")), outward=bool(args.get("outward")),
-        external=bool(args.get("external")), asked_by=os.environ.get("AGENT_WORKBENCH_RUN_ID") or args.get("session_id"),
-        session_id=args.get("session_id"), repo=args.get("repo"), ask_anyway=bool(args.get("ask_anyway")),
+        blocking=bool(args.get("blocking")), durable=bool(args.get("durable")), outward=args.get("outward"),
+        external=args.get("external"), asked_by=_asker(args), session_id=args.get("session_id"),
+        run_id=os.environ.get("AGENT_WORKBENCH_RUN_ID"), repo=args.get("repo"), ask_anyway=bool(args.get("ask_anyway")),
         config=default_config(),
     )
+
+
+def _ask_withdraw(args: dict[str, Any]) -> dict[str, Any]:
+    return asks.withdraw(args.get("id", 0), _asker(args), default_config())
+
+
+def _asker(args: dict[str, Any]) -> str:
+    """Who is asking: the cue run this server was launched in, else the session id the caller gives."""
+    return os.environ.get("AGENT_WORKBENCH_RUN_ID") or args.get("session_id") or ""
 
 
 def _ask_answer(args: dict[str, Any]) -> dict[str, Any]:
