@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 
 from .activity import recent_activity
-from . import bench_server, cues
+from . import bench_server, cues, remote
 from .brain import amend, export, forget, promote, recall, remember, resolve, snooze
 from .code_index import code_search, codebase_overview, index_status, rebuild_index, refresh_index
 from .config import WorkbenchConfig, default_config
@@ -288,7 +288,10 @@ def main(argv: list[str] | None = None) -> int:
 
     bench_cmd = sub.add_parser("bench", help="Serve the bench, a read-only console over the brain, on loopback")
     bench_cmd.add_argument("--port", type=int, default=bench_server.DEFAULT_PORT, help="Port (default: %(default)s)")
-    bench_cmd.add_argument("--bind", default="127.0.0.1", help="Loopback address to listen on (default: 127.0.0.1)")
+    bench_cmd.add_argument(
+        "--bind", default="127.0.0.1",
+        help="Loopback address, or in server mode this node's tailnet address, which adds /mcp (default: 127.0.0.1)",
+    )
     bench_cmd.add_argument(
         "--allowed-host", action="append", default=[], metavar="HOST",
         help="Also accept this Host header, e.g. a local alias for this machine; repeatable",
@@ -302,6 +305,15 @@ def main(argv: list[str] | None = None) -> int:
     graph_cmd.add_argument("--no-redact", action="store_true", help="With --export, keep secrets the redactor would mask")
 
     sub.add_parser("mcp-server", help="Run stdio MCP server")
+
+    remote_cmd = sub.add_parser("remote", help="Messages held from tailnet peers, and the audit log of their requests")
+    remote_sub = remote_cmd.add_subparsers(dest="remote_command", required=True)
+    remote_inbox = remote_sub.add_parser("inbox", help="Messages sent over /mcp, held until released or dropped here")
+    remote_inbox.add_argument("--all", action="store_true", help="Include released and dropped messages")
+    for verb in ("release", "drop"):
+        remote_sub.add_parser(verb, help=f"{verb.capitalize()} a held message").add_argument("id", type=int)
+    remote_audit = remote_sub.add_parser("audit", help="The newest audit rows, one per request to the tailnet bench")
+    remote_audit.add_argument("--limit", type=int, default=50)
 
     args = parser.parse_args(argv)
     config = WorkbenchConfig(repo_root=Path(args.repo_root).expanduser(), projects_root=Path(args.projects_root).expanduser())
@@ -473,6 +485,17 @@ def main(argv: list[str] | None = None) -> int:
         return bench_server.serve(
             config, args.port, args.bind, tuple(args.allowed_host), args.open, args.rotate_token
         )
+    elif args.command == "remote":
+        if args.remote_command == "inbox":
+            print(dump_json(remote.inbox(config, include_decided=args.all)))
+        elif args.remote_command == "audit":
+            print(dump_json(remote.audit_rows(config, args.limit)))
+        else:
+            try:
+                print(dump_json(remote.decide(config, args.id, "released" if args.remote_command == "release" else "dropped")))
+            except ValueError as exc:
+                print(f"Error: {exc}")
+                return 2
     elif args.command == "brain-health":
         report = brain_health(checks=args.check or (WEEKLY_CHECKS if args.weekly else None))
         print(dump_json(report) if args.json else _format_health(report))

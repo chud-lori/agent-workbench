@@ -20,7 +20,7 @@ from socket import AF_INET6
 from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
-from . import graph
+from . import graph, remote
 from .brain import _fts_query
 from .config import WorkbenchConfig
 from .graph_server import VENDOR_SCRIPT, VENDOR_STYLE_HASHES, WEB_DIR
@@ -104,13 +104,15 @@ def make_server(
     allowed_hosts: tuple[str, ...] = (),
     rotate_token: bool = False,
 ) -> ThreadingHTTPServer:
-    address = check_bind(bind)
+    gate = remote.gate_for(config, bind)
+    address = str(gate.own_ip) if gate else check_bind(bind)
     server_class = _IPv6Server if ":" in address else ThreadingHTTPServer
     server = server_class((address, port), _Handler)
     server.token = load_token(config.workbench_home, rotate=rotate_token)
     # The cookie carries this instead of the token: cookies ignore the port, so any loopback server receives it.
     server.session = secrets.token_urlsafe(32)
     server.config = config
+    server.remote = gate
     bound = server.server_address[1]
     host = f"[{address}]" if ":" in address else address
     extra = {name if re.fullmatch(r".+:\d+", name) else f"{name}:{bound}" for name in allowed_hosts}
@@ -515,13 +517,20 @@ class _Handler(BaseHTTPRequestHandler):
     sys_version = ""
 
     def do_GET(self) -> None:
-        self._respond(send_body=True)
+        if self._admitted(send_body=True):
+            self._respond(send_body=True)
 
     def do_HEAD(self) -> None:
-        self._respond(send_body=False)
+        if self._admitted(send_body=False):
+            self._respond(send_body=False)
+
+    def _admitted(self, send_body: bool = True) -> bool:
+        """On a tailnet bind the gate checks the peer, audits the request and serves POST /mcp itself."""
+        return self.server.remote is None or self.server.remote.handle(self, send_body)
 
     def _refuse_method(self) -> None:
-        self._send(405, b"method not allowed\n", "text/plain; charset=utf-8", extra={"Allow": "GET, HEAD"})
+        if self._admitted():
+            self._send(405, b"method not allowed\n", "text/plain; charset=utf-8", extra={"Allow": "GET, HEAD"})
 
     do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_TRACE = do_CONNECT = _refuse_method
 
