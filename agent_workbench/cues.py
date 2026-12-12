@@ -724,6 +724,12 @@ def _ask_of(item: sqlite3.Row) -> int | None:
     return when.get("ask") if isinstance(when, dict) else None
 
 
+def _resume_of(item: sqlite3.Row) -> str | None:
+    """The session an approved guard ask resumes, from when_json {"ask": id, "resume": session_id}."""
+    when = json.loads(item["when_json"] or "{}")
+    return when.get("resume") if isinstance(when, dict) else None
+
+
 def _over_budget(conn: sqlite3.Connection, item: sqlite3.Row, st: dict, spent: float, day_start: int) -> bool:
     if st["daily_budget_usd"] is not None and spent >= st["daily_budget_usd"]:
         return True
@@ -762,7 +768,7 @@ def _start(
 ) -> bool:
     """Start one ready item through the exec wrapper; a refusal fails the item with the reason and raises an alert."""
     command = item["cue_kind"] == "command"
-    session_id = None if command else str(uuid.uuid4())
+    session_id = None if command else _resume_of(item) or str(uuid.uuid4())
     if command:
         spec = json.loads(item["cue_spec"])
         argv, cwd, timeout = spec["argv"], spec["cwd"], spec["timeout_s"]
@@ -804,16 +810,28 @@ def _start(
             env = dict(os.environ)
         else:
             model = profile.get("model")
-            prompt = proofs.run_prompt(item["prompt"], f"cue {item['cue_id']}", bool(item["cue_proof"]))
             ask_id = _ask_of(item)
-            if ask_id is not None:
-                prompt = f"{asks.wake(conn, ask_id, item['id'])}\n\n{prompt}"
-            argv = guard.launch_argv(profile, prompt, model=model, session_id=session_id, claude=st["claude"])
+            if _resume_of(item):
+                action = json.loads(conn.execute("select action_json from asks where id=?", (ask_id,)).fetchall()[0][0])
+                # Spends the approval once every check has passed; the env carries the approved command's sha.
+                resumed = guard.approved_resume(
+                    ask_id, action, profile, model=model, session_id=session_id, base_env=dict(os.environ),
+                    run_id=run_key, cue_id=item["cue_id"], chain_id=item["chain_id"], target_dir=Path(cwd),
+                    claude=st["claude"], config=config,
+                )
+                if not resumed["ok"]:
+                    raise CueError(f"approved ask {ask_id} did not resume: {resumed['reason']}")
+                argv, env = resumed["argv"], resumed["env"]
+            else:
+                prompt = proofs.run_prompt(item["prompt"], f"cue {item['cue_id']}", bool(item["cue_proof"]))
+                if ask_id is not None:
+                    prompt = f"{asks.wake(conn, ask_id, item['id'])}\n\n{prompt}"
+                argv = guard.launch_argv(profile, prompt, model=model, session_id=session_id, claude=st["claude"])
+                env = guard.launch_env(
+                    dict(os.environ), run_id=run_key, cue_id=item["cue_id"], chain_id=item["chain_id"], profile=profile
+                )
             if "stream-json" not in argv:
                 raise CueError("launch_argv did not ask for stream-json output, so a stuck start could not be seen")
-            env = guard.launch_env(
-                dict(os.environ), run_id=run_key, cue_id=item["cue_id"], chain_id=item["chain_id"], profile=profile
-            )
             argv = _memory_capped(argv, profile, st)
         env.update({name: identity[key] for key, name in RUN_ENV.items() if identity[key]})
         env["AGENT_WORKBENCH_CUE_DEPTH"] = str(item["depth"] or 0)
@@ -1347,6 +1365,12 @@ def _pass(config: WorkbenchConfig, now: int | None = None) -> dict[str, Any]:
         except Exception as exc:  # noqa: BLE001 - reported; an agent cue fault never stops firing or dispatch
             report["errors"].append(f"agent cues: {type(exc).__name__}: {exc}")
         _fire_due(conn, config, st, now, report)
+        try:
+            _queue_resumes(conn, now, report)
+        except TimeoutError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - reported; a resume fault never stops dispatch
+            report["errors"].append(f"approved resumes: {type(exc).__name__}: {exc}")
         _dispatch(conn, config, st, now, report)
         with conn:
             conn.execute(
@@ -1357,6 +1381,33 @@ def _pass(config: WorkbenchConfig, now: int | None = None) -> dict[str, Any]:
     finally:
         conn.close()
     return report
+
+
+def _queue_resumes(conn: sqlite3.Connection, now: int, report: dict) -> None:
+    """Queue one resume per approved guard ask whose run has ended; wake_queue_id marks it queued, so never twice.
+
+    Only asks.answer from the bench or the CLI sets approved, so no agent can start this.
+    """
+    if not conn.execute("select 1 from sqlite_master where name='asks'").fetchall():
+        return
+    rows = conn.execute(
+        "select a.id, r.session_id, q.cue_id, q.target, q.profile, q.prompt, q.prompt_hash, q.priority, q.chain_id, "
+        "q.depth, q.refs from asks a join runs r on r.run_key = a.run_id join queue q on q.id = r.queue_id "
+        "where a.approval_hash is not null and a.action_json is not null and a.approved = 1 and a.status = 'resolved' "
+        "and a.consumed_at is null and a.wake_queue_id is null and r.mode = 'headless' and r.status != 'running' "
+        "and r.session_id is not null"
+    ).fetchall()
+    for row in rows:
+        with conn:
+            queue_id = conn.execute(
+                "insert into queue(cue_id, target, profile, prompt, prompt_hash, priority, not_before, when_json, state, "
+                "origin, chain_id, depth, refs, max_attempts, created_at) values(?,?,?,?,?,?,?,?,'waiting','ask',?,?,?,1,?)",
+                (row["cue_id"], row["target"], row["profile"], row["prompt"], row["prompt_hash"], row["priority"], now,
+                 json.dumps({"ask": row["id"], "resume": row["session_id"]}), row["chain_id"], row["depth"], row["refs"],
+                 now),
+            ).lastrowid
+            conn.execute("update asks set wake_queue_id=? where id=?", (queue_id, row["id"]))
+        report["woke"].append(f"ask {row['id']}")
 
 
 def _wake_agent_cues(conn: sqlite3.Connection, config: WorkbenchConfig, now: int, report: dict) -> None:
