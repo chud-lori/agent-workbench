@@ -20,7 +20,7 @@ from socket import AF_INET6
 from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
-from . import cues, graph
+from . import graph
 from .brain import _fts_query
 from .config import WorkbenchConfig
 from .graph_server import VENDOR_SCRIPT, VENDOR_STYLE_HASHES, WEB_DIR
@@ -544,7 +544,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(405, b"method not allowed\n", "text/plain; charset=utf-8", extra={"Allow": "GET, HEAD, POST"})
 
     def do_POST(self) -> None:
-        from .bench_actions import ACTIONS, ActionError, audit
+        from .bench_actions import ACTIONS, refuse, run
 
         plain = "text/plain; charset=utf-8"
         if self.headers.get("Host") not in self.server.allowed_hosts:
@@ -566,31 +566,17 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send_json(411, {"error": "Content-Length is required"}, True)
         if not 0 <= length <= MAX_BODY_BYTES:
             return self._send_json(413, {"error": f"the body is over {MAX_BODY_BYTES} bytes"}, True)
+        remote = self.client_address[0]
         try:
-            body = json.loads(self.rfile.read(length) or b"{}")
-        except ValueError:
+            raw = self.rfile.read(length)
+        except TimeoutError:
+            audited = refuse(self.server.config, path, remote, "timed out reading the body")
+            return self._send_json(408, {"error": "timed out reading the body", "audited": audited}, True)
+        try:
+            body = json.loads(raw or b"{}")
+        except (ValueError, RecursionError):
             return self._send_json(400, {"error": "the body is not valid JSON"}, True)
-        if not isinstance(body, dict):
-            return self._send_json(400, {"error": "the body must be a JSON object"}, True)
-        action, needs_writes = ACTIONS[path]
-        name = path.rsplit("/", 1)[1]
-        config = self.server.config
-        if needs_writes and not self.server.allow_writes:
-            audited = audit(config, name, "deny", path, "refused: started without --allow-writes")
-            return self._send_json(403, {"error": "this bench is read-only: restart it with --allow-writes", "audited": audited}, True)
-        try:
-            target, result = action(config, body)
-        except ActionError as exc:
-            audited = audit(config, name, "deny", path, f"refused: {exc}")
-            return self._send_json(exc.status, {"error": str(exc), "audited": audited}, True)
-        except cues.CueError as exc:
-            audited = audit(config, name, "deny", path, f"refused: {exc}")
-            return self._send_json(409, {"error": str(exc), "audited": audited}, True)
-        except (sqlite3.Error, OSError) as exc:
-            audited = audit(config, name, "log", path, f"failed: {exc}")
-            return self._send_json(500, {"error": f"the action failed: {exc}", "audited": audited}, True)
-        audited = audit(config, name, "log", target, "done")
-        self._send_json(200, {"ok": True, "action": name, "target": target, "result": result, "audited": audited}, True)
+        self._send_json(*run(self.server.config, path, body, remote, self.server.allow_writes), True)
 
     do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_TRACE = do_CONNECT = _refuse_method
 

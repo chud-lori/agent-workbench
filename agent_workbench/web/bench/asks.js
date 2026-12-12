@@ -30,13 +30,14 @@ function answerBox(row) {
     if (row.answer) done.append(el('small', '"' + row.answer + '"', 'muted block'));
     return done;
   }
-  const send = (answer) => () => postJSON('/api/actions/answer', { id: row.id, store: row.store, answer });
+  const decide = (approve) => () => postJSON('/api/actions/answer', { id: row.id, store: row.store, approve });
   const options = { needsWrites: true, done: () => page.reload() };
   const box = el('div', undefined, 'answer');
-  if (row.store === 'guard') {
+  if (row.guard) {
+    if (row.action_summary) box.append(el('small', 'Action: ' + row.action_summary, 'muted block'));
     box.append(
-      actionButton('Approve', send('approve'), { ...options, confirm: 'Approve this exact action once?' }),
-      actionButton('Reject', send('reject'), options),
+      actionButton('Approve', decide(true), { ...options, confirm: 'Approve this exact action once?' }),
+      actionButton('Reject', decide(false), options),
     );
     return box;
   }
@@ -58,7 +59,7 @@ function render(params, data) {
     return box;
   }
   box.append(table('Asks', [
-    { label: 'Ask', cell: (row) => (row.store === 'guard' ? 'guard#' : 'ask#') + row.id },
+    { label: 'Ask', cell: (row) => (row.guard ? 'guard ask #' : 'ask #') + row.id },
     { label: 'Question, and what happens without an answer', className: 'wide', cell: questionCell },
     { label: 'Waiting', cell: (row) => (row.created_at ? ago(row.created_at).replace(/ ago$/, '') : '—') },
     { label: 'For', cell: (row) => (row.on_kind === 'member' ? 'Crew member ' + (row.on_whom || '') : 'You') },

@@ -21,7 +21,7 @@ from .bench_server import STALE_AFTER_S, _facets, _has_table, _int
 from .config import WorkbenchConfig
 from .graph import _title, connect_readonly
 from .guards import guard_report
-from .redaction import redact
+from .redaction import REDACTED, redact
 
 # Overview polls every 15 s, so three missed polls make it stale.
 OVERVIEW_STALE_S = 45
@@ -32,11 +32,18 @@ ROW_LIMIT = 500
 # The chain depth cap the epic sets for self-cueing.
 CHAIN_LIMIT = 3
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+# Values under these keys, or after a flag naming one, are masked before a structure is shown.
+SECRET_NAME = re.compile(r"(?i)token|passw|secret|key|auth|credential|cookie")
+SECRET_FLAG = re.compile(r"(?i)^--?[\w-]*(?:token|passw|secret|key|auth|credential|cookie)[\w-]*$")
+# The dedupe key of a guard ask embeds its approval hash.
+HIDDEN_FIELDS = ("approval_hash", "dedupe_key")
+SUMMARY_CHARS = 200
 FAILED_RUNS = ("failed", "timeout", "stuck_start", "lost")
 OPEN_QUEUE = ("waiting", "ready", "running")
 STUCK_SESSIONS = ("at_prompt", "stuck")
 # The narrow contract the asks and watches modules are expected to offer the bench.
-ASKS_MODULE, ASKS_READER, ASKS_ANSWER = "agent_workbench.asks", "list_asks", "answer_ask"
+ASKS_MODULE, ASKS_READER, ASKS_ANSWER = "agent_workbench.asks", "list_asks", "answer"
+ASK_TABS = ("on_you", "others", "unconfirmed", "resolved")
 WATCHES_MODULE, WATCHES_READER, WATCHES_METRICS = "agent_workbench.watches", "list_watches", "watch_metrics"
 
 
@@ -85,6 +92,46 @@ def _module(name: str) -> Any:
         if exc.name != name:
             raise
         return None
+
+
+def redact_structure(value: Any) -> Any:
+    """A JSON value with secret-named keys masked, a value after a secret-named flag masked, and every string redacted."""
+    if isinstance(value, dict):
+        return {key: REDACTED if SECRET_NAME.search(str(key)) else redact_structure(item) for key, item in value.items()}
+    if isinstance(value, list):
+        masked, hide = [], False
+        for item in value:
+            masked.append(REDACTED if hide else redact_structure(item))
+            hide = isinstance(item, str) and bool(SECRET_FLAG.match(item))
+        return masked
+    return redact(value) if isinstance(value, str) else value
+
+
+def _summary(value: Any) -> str:
+    if isinstance(value, dict):
+        return ", ".join(f"{key}={_summary(item)}" for key, item in value.items())
+    if isinstance(value, list):
+        return " ".join(_summary(item) for item in value)
+    return str(value)
+
+
+def scrub(row: dict[str, Any]) -> dict[str, Any]:
+    """A row for the page: approval hash and dedupe key dropped, each `<name>_json` as a short redacted `<name>_summary`."""
+    clean: dict[str, Any] = {}
+    for key, value in row.items():
+        if key in HIDDEN_FIELDS:
+            continue
+        if not key.endswith("_json"):
+            clean[key] = value
+            continue
+        try:
+            parsed = json.loads(value) if isinstance(value, str) else value
+        except ValueError:
+            parsed = value
+        clean[key[: -len("_json")] + "_summary"] = (
+            None if value is None else redact(_summary(redact_structure(parsed)))[:SUMMARY_CHARS]
+        )
+    return clean
 
 
 def _filtered(
@@ -329,27 +376,33 @@ def _ask_tab(ask: dict[str, Any]) -> str:
     return "unconfirmed" if ask.get("status") == "unconfirmed" else "resolved"
 
 
-def ask_rows(config: WorkbenchConfig) -> tuple[list[dict[str, Any]] | None, str]:
-    """Every ask with its tab, from the asks module plus the interim guard asks; (None, why) when neither exists."""
-    rows: list[dict[str, Any]] = []
+def ask_rows(config: WorkbenchConfig, tabs: tuple[str, ...] = ASK_TABS) -> tuple[list[dict[str, Any]] | None, str]:
+    """Asks in the given tabs, read per tab so a long resolved history cannot crowd out an open ask.
+
+    Without the asks module, the unattended guard's interim asks; (None, why) when neither exists.
+    """
     module = _module(ASKS_MODULE)
-    reader = getattr(module, ASKS_READER, None) if module else None
-    if reader is not None:
-        listed = reader(config)
-        if listed.get("available", True):
-            rows.extend({**item, "store": "asks"} for item in listed.get("items", []))
-    interim = _interim_asks(config)
-    if interim:
-        rows.extend(interim)
-    if reader is None and interim is None:
-        why = "the asks feature is not installed in this workbench" if module is None else (
-            f"this workbench's asks module has no {ASKS_READER}()"
-        )
-        return None, why
-    for row in rows:
-        row["tab"] = _ask_tab(row)
+    rows: list[dict[str, Any]] = []
+    if module is None:
+        interim = _interim_asks(config)
+        if interim is None:
+            return None, "the asks feature is not installed in this workbench"
+        rows = [{**row, "guard": True, "tab": _ask_tab(row)} for row in interim]
+        note = "the asks feature is not installed; showing guard asks only"
+    else:
+        reader = getattr(module, ASKS_READER, None)
+        if reader is None:
+            return None, f"this workbench's asks module has no {ASKS_READER}()"
+        for tab in tabs:
+            listed = reader(config, tab=tab, limit=ROW_LIMIT)
+            rows.extend(
+                {**scrub(item), "store": "asks", "guard": bool(item.get("approval_hash")), "tab": tab}
+                for item in listed.get("items", [])
+            )
+        note = ""
+    rows = [row for row in rows if row["tab"] in tabs]
     rows.sort(key=lambda row: (row.get("deadline_at") is None, row.get("deadline_at") or 0, -(row.get("created_at") or 0)))
-    return rows, "" if reader else "the asks feature is not installed; showing guard asks only"
+    return rows, note
 
 
 def ask_list(config: WorkbenchConfig, query: dict[str, str]) -> tuple[int, Any]:
@@ -374,7 +427,7 @@ def watch_list(config: WorkbenchConfig, query: dict[str, str]) -> tuple[int, Any
         return 200, {"available": False, "reason": listed.get("reason") or "no watches yet"}
     since = int(time.time()) - RECENT_S
     rows = [
-        {**item, "changed_24h": "yes" if (item.get("last_change_at") or 0) >= since else "no"}
+        {**scrub(item), "changed_24h": "yes" if (item.get("last_change_at") or 0) >= since else "no"}
         for item in listed.get("items", [])
     ]
     kept, counts = _filtered(query, rows, {
@@ -431,7 +484,7 @@ def overview(config: WorkbenchConfig, query: dict[str, str]) -> tuple[int, Any]:
     needs: list[dict[str, Any]] = []
     cards: dict[str, Any] = {}
 
-    asks, _ = ask_rows(config)
+    asks, _ = ask_rows(config, ("on_you", "unconfirmed"))
     for ask in asks or []:
         if ask["tab"] in ("on_you", "unconfirmed"):
             needs.append(_need(

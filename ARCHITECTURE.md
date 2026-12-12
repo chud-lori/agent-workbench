@@ -428,15 +428,23 @@ through a narrow contract, so a workbench without those modules shows "not insta
 
 | Module | Read | Write |
 |---|---|---|
-| `agent_workbench.asks` | `list_asks(config)` → `{available, items}` | `answer_ask(id, answer, answered_by=, via=, config=)` |
+| `agent_workbench.asks` | `list_asks(config, tab=, limit=)` → `{available, items}`, read once per tab | `answer(id, text, by=, via=, approve=, config=)`; `AskError` becomes 409 |
 | `agent_workbench.watches` | `list_watches(config)` → `{available, items}`, `watch_metrics(config)` → dict | none |
 
 Until the asks module exists, guard asks come from the unattended guard's `asks_pending`
-table and are answered with `unattended.answer_ask`.
+table and are answered with `unattended.answer_ask`. A row with an `approval_hash` is a guard
+ask and is answered with `approve=True|False`. Rows reach the page through `bench_crew.scrub`:
+`approval_hash` and `dedupe_key` dropped, each `*_json` field replaced by a redacted summary
+in which values under secret-named keys, or after a secret-named flag, are masked.
 
 `bench_actions.py` holds the writes. The handler checks, in order: `Host`, session cookie,
-`Origin`, the `X-Bench-CSRF` token, a JSON content type and a body of at most 16 KB. Stop
-(`cues.pause(hard=True)`) needs nothing more; every other action needs `--allow-writes`.
-Each authenticated attempt, done or refused, is one `guard_events` row with hook `bench`
-and rule `bench:<action>`, written by the hooks' own `guard_log.log_event`. The row has no
-session id, because `guard_report` lists a session id it never saw register as unguarded.
+`Origin`, the `X-Bench-CSRF` token, a JSON content type and a body of at most 16 KB; a body
+that does not arrive within the handler's timeout gets 408. `bench_actions.run` then writes
+a `bench_audit` row (`.state/bench-audit.sqlite`, 0600, append-only: the bench never deletes)
+with result `attempted`, checks the body is an object nested at most 8 deep, runs the action
+and updates the row with `done`, `refused: …` or `failed: …`. Any unexpected exception is a
+500 with its row. If the attempt row cannot be written, every action but stop is refused;
+stop runs anyway, because stopping is the safe direction. `actor` is `bench` until remote
+access adds identities. Each attempt is also one `guard_events` row with hook `bench` and
+rule `bench:<action>`, with no session id, because `guard_report` lists a session id it never
+saw register as unguarded.

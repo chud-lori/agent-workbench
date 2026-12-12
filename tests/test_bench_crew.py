@@ -4,17 +4,20 @@ import hashlib
 import http.client
 import json
 import os
+import socket
 import sqlite3
+import stat
 import sys
 import tempfile
 import time
 import types
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 from urllib.parse import urlencode
 
-from agent_workbench import bench_crew, bench_server, brain, cues, guards, ledger, unattended
+from agent_workbench import bench_actions, bench_crew, bench_server, brain, cues, guards, ledger, unattended
 from agent_workbench.config import WorkbenchConfig
 
 from tests.test_bench import ENVELOPE, GH_TOKEN, _ServerCase
@@ -101,6 +104,29 @@ def _seed(config: WorkbenchConfig) -> dict[str, int]:
     ids["todo"] = brain.remember("todo: renew the test certificate", kind="todo", due="2020-01-01", config=config)["id"]
     ids["later"] = brain.remember("todo: plan the next sprint", kind="todo", due="2099-01-01", config=config)["id"]
     return ids
+
+
+def _fake_asks(rows: list[dict]) -> types.ModuleType:
+    """A stand-in with the asks module's API: list_asks(config, tab=None, limit=100), answer(...), AskError."""
+    asks = types.ModuleType(bench_crew.ASKS_MODULE)
+    where = {
+        None: lambda row: True,
+        "on_you": lambda row: row["status"] == "open" and row.get("on_kind", "human") == "human",
+        "others": lambda row: row["status"] == "open" and row.get("on_kind") == "member",
+        "unconfirmed": lambda row: row["status"] == "unconfirmed",
+        "resolved": lambda row: row["status"] == "resolved",
+    }
+
+    def list_asks(config, tab=None, limit=100):
+        kept = sorted((row for row in rows if where[tab](row)), key=lambda row: -row["id"])
+        return {"available": True, "items": kept[:limit]}
+
+    class AskError(ValueError):
+        pass
+
+    asks.list_asks, asks.AskError = list_asks, AskError
+    asks.answer = mock.Mock(return_value={"status": "resolved"})
+    return asks
 
 
 def _snapshot(state: Path) -> dict[str, str]:
@@ -280,12 +306,11 @@ class AdapterTests(_ServerCase):
         self.assertIsNone(overview["cards"]["asks_on_you"])
 
     def test_installed_asks_module_fills_the_tabs(self) -> None:
-        asks = types.ModuleType(bench_crew.ASKS_MODULE)
-        asks.list_asks = lambda config: {"available": True, "items": [
+        asks = _fake_asks([
             {"id": 1, "question": "ship it?", "default_action": "hold", "status": "open", "on_kind": "human", "deadline_at": 1},
             {"id": 2, "question": "which host?", "default_action": "hold", "status": "open", "on_kind": "member", "on_whom": "m1"},
             {"id": 3, "question": "merge?", "default_action": "do_not_run", "status": "unconfirmed"},
-        ]}
+        ])
         with mock.patch.dict(sys.modules, {bench_crew.ASKS_MODULE: asks}):
             data = self.get("/api/asks?tab=all")
             on_you = self.get("/api/asks")
@@ -293,12 +318,45 @@ class AdapterTests(_ServerCase):
         self.assertIsNone(data["note"])
         self.assertEqual([item["id"] for item in on_you["items"]], [1])
 
+    def test_an_open_ask_is_not_crowded_out_by_resolved_ones(self) -> None:
+        resolved = [{"id": n, "question": f"old {n}", "default_action": "hold", "status": "resolved"} for n in range(2, 160)]
+        asks = _fake_asks([{"id": 1, "question": "still open?", "default_action": "hold", "status": "open"}, *resolved])
+        with mock.patch.dict(sys.modules, {bench_crew.ASKS_MODULE: asks}):
+            on_you = self.get("/api/asks")
+            overview = self.get("/api/overview")
+        self.assertEqual([item["id"] for item in on_you["items"]], [1])
+        self.assertEqual(overview["cards"]["asks_on_you"], 1)
+        self.assertEqual([need["title"] for need in overview["items"]], ["still open?"])
+
+    def test_guard_asks_from_the_asks_store_are_marked_and_their_action_is_masked(self) -> None:
+        secret = "s3cr3tvalue123"
+        asks = _fake_asks([{
+            "id": 7, "question": "Run the deploy tool?", "default_action": "do_not_run", "status": "open",
+            "approval_hash": "ab" * 32, "dedupe_key": "guard\x007\x00purge\x00" + "ab" * 32, "action_json": json.dumps({"argv": ["mytool", "--token", secret, "--password=hunter2x"],
+                                                                   "env": {"API_KEY": "plainvalue99"}}),
+        }])
+        with mock.patch.dict(sys.modules, {bench_crew.ASKS_MODULE: asks}):
+            response, body = self.request("/api/asks")
+        text = body.decode()
+        for leaked in (secret, "hunter2x", "plainvalue99", "ab" * 32):
+            self.assertNotIn(leaked, text)
+        item = json.loads(body)["items"][0]
+        self.assertTrue(item["guard"])
+        self.assertNotIn("action_json", item)
+        self.assertNotIn("approval_hash", item)
+        self.assertIn("mytool --token [redacted]", item["action_summary"])
+
+    def test_redact_structure_masks_secret_keys_and_flags(self) -> None:
+        masked = bench_crew.redact_structure({"argv": ["tool", "-p", "x", "--api-key", "abc"], "Cookie": "a=b", "n": 1})
+        self.assertEqual(masked, {"argv": ["tool", "-p", "x", "--api-key", "[redacted]"], "Cookie": "[redacted]", "n": 1})
+
     def test_installed_watches_module_is_listed_with_metrics(self) -> None:
         watches = types.ModuleType(bench_crew.WATCHES_MODULE)
         now = int(time.time())
         watches.list_watches = lambda config: {"available": True, "items": [
             {"id": 4, "source": "git", "item_key": "main", "status": "active", "last_change_at": now},
-            {"id": 5, "source": "file", "item_key": "notes.txt", "status": "unreadable", "last_change_at": None},
+            {"id": 5, "source": "file", "item_key": "notes.txt", "status": "unreadable", "last_change_at": None,
+             "params_json": json.dumps({"path": "notes.txt", "password": "watchpass99"})},
         ]}
         watches.watch_metrics = lambda config: {"cued_share": 0.8, "wake_precision": 0.9}
         with mock.patch.dict(sys.modules, {bench_crew.WATCHES_MODULE: watches}):
@@ -307,6 +365,7 @@ class AdapterTests(_ServerCase):
         self.assertEqual(data["metrics"], {"cued_share": 0.8, "wake_precision": 0.9})
         self.assertEqual(data["counts"]["changed_24h"], {"yes": 1, "no": 1})
         self.assertEqual([item["id"] for item in unreadable["items"]], [5])
+        self.assertEqual(unreadable["items"][0]["params_summary"], "path=notes.txt, password=[redacted]")
 
 
 class _WriteCase(_ServerCase):
@@ -327,7 +386,7 @@ class _WriteCase(_ServerCase):
         cls.tmp.cleanup()
 
     def post(self, path: str, body: object = None, headers: dict[str, str] | None = None, cookie: bool = True):
-        data = json.dumps(body if body is not None else {}).encode()
+        data = body if isinstance(body, bytes) else json.dumps(body if body is not None else {}).encode()
         sent = {
             "Host": f"127.0.0.1:{self.port}", "Origin": f"http://127.0.0.1:{self.port}",
             "Content-Type": "application/json", bench_server.CSRF_HEADER: self.server.csrf,
@@ -350,12 +409,27 @@ class _WriteCase(_ServerCase):
             "select rule, decision, detail from guard_events where hook='bench' order by id"
         ).fetchall()
 
+    def bench_rows(self) -> list[tuple]:
+        path = self.config.workbench_home / bench_actions.AUDIT_FILE
+        if not path.exists():
+            return []
+        with closing(sqlite3.connect(path)) as conn:
+            return conn.execute(
+                "select actor, action, target, payload_redacted, result, remote, at, finished_at from bench_audit order by id"
+            ).fetchall()
+
     def assertOneAudit(self, act, rule: str, decision: str):
-        before = len(self.audit_rows())
+        """One bench_audit row, finished, and one guard event per write attempt."""
+        before, before_events = len(self.bench_rows()), len(self.audit_rows())
         result = act()
-        rows = self.audit_rows()
+        rows, events = self.bench_rows(), self.audit_rows()
         self.assertEqual(len(rows), before + 1)
-        self.assertEqual(rows[-1][:2], (rule, decision))
+        self.assertEqual(len(events), before_events + 1)
+        self.assertEqual(events[-1][:2], (rule, decision))
+        actor, action, _target, _payload, outcome, remote, _at, finished = rows[-1]
+        self.assertEqual((actor, action, remote), ("bench", rule.split(":", 1)[1], "127.0.0.1"))
+        self.assertIsNotNone(finished)
+        self.assertTrue(outcome.startswith({"deny": "refused", "log": ("done", "failed")}[decision]), outcome)
         return result
 
 
@@ -392,7 +466,7 @@ class WriteProtectionTests(_WriteCase):
             ("/api/actions/resume", {"confirm": "resume"}),
             ("/api/actions/pause", {}),
             ("/api/actions/cancel", {"item_id": self.ids["waiting"]}),
-            ("/api/actions/answer", {"id": self.ids["guard_ask"], "store": "guard", "answer": "approve"}),
+            ("/api/actions/answer", {"id": self.ids["guard_ask"], "store": "guard", "approve": True}),
         ):
             name = path.rsplit("/", 1)[1]
             response, data = self.assertOneAudit(lambda: self.post(path, body), f"bench:{name}", "deny")
@@ -451,12 +525,12 @@ class AllowedWriteTests(_WriteCase):
 
     def test_answer_a_guard_ask(self) -> None:
         response, data = self.assertOneAudit(
-            lambda: self.post("/api/actions/answer", {"id": self.ids["guard_ask"], "store": "guard", "answer": "reject"}),
+            lambda: self.post("/api/actions/answer", {"id": self.ids["guard_ask"], "store": "guard", "approve": False}),
             "bench:answer", "log",
         )
         self.assertEqual(response.status, 200, data)
         self.assertEqual(unattended.get_ask(self.ids["guard_ask"], self.config)["status"], "rejected")
-        again, _ = self.post("/api/actions/answer", {"id": self.ids["guard_ask"], "store": "guard", "answer": "approve"})
+        again, _ = self.post("/api/actions/answer", {"id": self.ids["guard_ask"], "store": "guard", "approve": True})
         self.assertEqual(again.status, 409)
 
     def test_answer_without_the_asks_module_is_501(self) -> None:
@@ -465,12 +539,88 @@ class AllowedWriteTests(_WriteCase):
         self.assertIn("not installed", data["error"])
 
     def test_answer_goes_through_the_asks_module(self) -> None:
-        asks = types.ModuleType(bench_crew.ASKS_MODULE)
-        asks.answer_ask = mock.Mock(return_value={"status": "resolved"})
+        asks = _fake_asks([])
         with mock.patch.dict(sys.modules, {bench_crew.ASKS_MODULE: asks}):
-            response, data = self.post("/api/actions/answer", {"id": 3, "store": "asks", "answer": "yes, ship it"})
+            response, data = self.assertOneAudit(
+                lambda: self.post("/api/actions/answer", {"id": 3, "store": "asks", "answer": "yes, ship it"}), "bench:answer", "log"
+            )
         self.assertEqual(response.status, 200, data)
-        asks.answer_ask.assert_called_once_with(3, "yes, ship it", answered_by="bench", via="bench", config=self.config)
+        asks.answer.assert_called_once_with(3, "yes, ship it", by="bench", via="bench", approve=None, config=self.config)
+
+    def test_a_guard_ask_in_the_asks_store_is_approved_or_rejected(self) -> None:
+        asks = _fake_asks([])
+        with mock.patch.dict(sys.modules, {bench_crew.ASKS_MODULE: asks}):
+            response, data = self.post("/api/actions/answer", {"id": 7, "store": "asks", "approve": True})
+            self.assertEqual(response.status, 200, data)
+            asks.answer.assert_called_once_with(7, None, by="bench", via="bench", approve=True, config=self.config)
+            asks.answer.side_effect = asks.AskError("ask 7 is already resolved")
+            response, data = self.assertOneAudit(
+                lambda: self.post("/api/actions/answer", {"id": 7, "store": "asks", "approve": False}), "bench:answer", "deny"
+            )
+        self.assertEqual((response.status, data["error"]), (409, "ask 7 is already resolved"))
+
+    def test_interim_guard_store_is_refused_once_the_asks_module_exists(self) -> None:
+        ask_id = unattended.file_ask("run the purge?", "irreversible", "skip", "c" * 64, rule="purge", run_id="8", config=self.config)
+        with mock.patch.dict(sys.modules, {bench_crew.ASKS_MODULE: _fake_asks([])}):
+            response, data = self.post("/api/actions/answer", {"id": ask_id, "store": "guard", "approve": True})
+        self.assertEqual(response.status, 409)
+        self.assertEqual(unattended.get_ask(ask_id, self.config)["status"], "open")
+
+    def test_an_id_past_64_bits_is_400_and_audited(self) -> None:
+        response, data = self.assertOneAudit(lambda: self.post("/api/actions/cancel", {"item_id": 10**20}), "bench:cancel", "deny")
+        self.assertEqual(response.status, 400, data)
+
+    def test_an_unexpected_failure_is_500_and_audited(self) -> None:
+        with mock.patch.object(cues, "kill", side_effect=RuntimeError("disk on fire")):
+            response, data = self.assertOneAudit(
+                lambda: self.post("/api/actions/cancel", {"item_id": self.ids["waiting"]}), "bench:cancel", "log"
+            )
+        self.assertEqual(response.status, 500)
+        self.assertIn("disk on fire", self.bench_rows()[-1][4])
+
+    def test_deeply_nested_json_is_400(self) -> None:
+        response, _ = self.post("/api/actions/stop", b"[" * 5000 + b"]" * 5000)
+        self.assertEqual(response.status, 400)
+
+    def test_the_attempt_is_recorded_before_the_action_runs(self) -> None:
+        seen = []
+
+        def kill(config, item_id=None, cue_id=None):
+            seen.append(self.bench_rows()[-1])
+            return {"killed_runs": [], "cancelled_items": 1}
+
+        with mock.patch.object(cues, "kill", side_effect=kill):
+            self.assertEqual(self.post("/api/actions/cancel", {"item_id": 5})[0].status, 200)
+        actor, action, _target, payload, outcome, _remote, _at, finished = seen[0]
+        self.assertEqual((action, outcome, finished), ("cancel", "attempted", None))
+        self.assertEqual(json.loads(payload), {"item_id": 5})
+        self.assertEqual(self.bench_rows()[-1][4], "done")
+
+    def test_bench_audit_is_owner_only_and_redacts_the_payload(self) -> None:
+        self.post("/api/actions/pause", {"chain": "c1", "token": "plainvalue99", "note": f"Bearer {GH_TOKEN}"})
+        path = self.config.workbench_home / bench_actions.AUDIT_FILE
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        payload = json.loads(self.bench_rows()[-1][3])
+        self.assertEqual(payload["token"], "[redacted]")
+        self.assertNotIn(GH_TOKEN, payload["note"])
+        cues.resume(self.config, chain="c1")
+
+    def test_a_stalled_body_is_408_and_audited(self) -> None:
+        bench_server._Handler.timeout = 0.5
+        self.addCleanup(delattr, bench_server._Handler, "timeout")
+        before = len(self.bench_rows())
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        self.addCleanup(sock.close)
+        sock.sendall((
+            f"POST /api/actions/stop HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nCookie: {self.cookie}\r\n"
+            f"Origin: http://127.0.0.1:{self.port}\r\n{bench_server.CSRF_HEADER}: {self.server.csrf}\r\n"
+            "Content-Type: application/json\r\nContent-Length: 100\r\n\r\n"
+        ).encode())
+        self.assertIn(b" 408 ", sock.recv(200))
+        rows = self.bench_rows()
+        self.assertEqual(len(rows), before + 1)
+        self.assertEqual(rows[-1][4], "refused: timed out reading the body")
+        self.assertFalse(bench_crew.stop_state(self.config)["engaged"])
 
     def test_audit_detail_is_redacted(self) -> None:
         self.post("/api/actions/pause", {"chain": f"chain-{GH_TOKEN}"})
