@@ -4,6 +4,7 @@ import importlib.util
 import os
 import plistlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,7 +13,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
-from agent_workbench import brain, reminders
+from agent_workbench import brain, knowledge, reminders
 from agent_workbench.config import WorkbenchConfig
 
 REPO = Path(__file__).resolve().parents[1]
@@ -88,6 +89,29 @@ class DueTests(ReminderTestCase):
         self.assertEqual(len([line for line in lines if "Reminder due" in line]), reminders.REMINDER_LIMIT)
         self.assertIn(f"more than {reminders.REMINDER_LIMIT}", lines[-1])
 
+    def test_the_session_start_block_shows_three_short_lines_and_counts_the_rest(self) -> None:
+        for index in range(5):
+            self.todo(f"Reminder {index}: " + "renew the certificate for the payments gateway " * 4, -HOUR - index)
+        lines = reminders.reminder_brief(self.config, self.now, session_start=True).splitlines()
+        shown = [line for line in lines if "Reminder due" in line]
+        self.assertEqual(len(shown), reminders.SESSION_START_LIMIT)
+        self.assertTrue(all(len(line) <= reminders.SESSION_START_LINE_CHARS + 3 for line in shown), shown)
+        self.assertTrue(lines[-1].startswith("- +2 more due"), lines[-1])
+        for index in range(5, 12):
+            self.todo(f"Reminder {index}", -HOUR - index)
+        lines = reminders.reminder_brief(self.config, self.now, session_start=True).splitlines()
+        self.assertTrue(lines[-1].startswith("- over 7 more due"), lines[-1])
+
+    def test_twelve_overdue_reminders_keep_the_session_start_block_in_budget(self) -> None:
+        for index in range(12):
+            brain.remember(f"Reminder {index}: " + "renew the certificate for the payments gateway before it expires " * 6,
+                           kind="todo", project=f"proj{index % 3}", due=_iso(self.now - HOUR), config=self.config)
+        for index in range(5):
+            brain.remember(f"Note {index} " + "a long durable fact about the deploy pipeline and its quirks " * 40,
+                           kind="fact", project="p", config=self.config)
+        block = knowledge._session_start_block(self.config)
+        self.assertLessEqual(len(block), knowledge.BLOCK_BUDGETS["session_start"])
+
     def test_reminders_from_every_project_are_shown(self) -> None:
         first = brain.remember("in one", kind="todo", project="one", due=_iso(self.now - HOUR), config=self.config)["id"]
         second = brain.remember("in two", kind="todo", project="two", due=_iso(self.now - HOUR), config=self.config)["id"]
@@ -114,6 +138,23 @@ class HookTests(ReminderTestCase):
         result = self.hook("prompt-recall.sh", '{"session_id": "s1", "prompt": "yes"}')
         self.assertEqual(result.returncode, 0)
         self.assertIn(f"brain#{overdue}: send the report", result.stdout)
+
+    def test_the_session_start_hook_shows_the_short_block(self) -> None:
+        for index in range(5):
+            self.todo(f"reminder {index}", -HOUR - index)
+        # A copy, since the hook's background self-update would act on the clone it runs from.
+        workbench = Path(self.config.workbench_home) / "workbench"
+        shutil.copytree(REPO / "agent_workbench", workbench / "agent_workbench")
+        shutil.copytree(REPO / "harness" / "hooks", workbench / "harness" / "hooks")
+        shutil.copy(REPO / "run_cli.py", workbench / "run_cli.py")
+        result = subprocess.run(
+            ["bash", str(workbench / "harness" / "hooks" / "session-start.sh")], input='{"source": "startup"}',
+            env={**os.environ, "AGENT_WORKBENCH_STATE_DIR": str(self.config.workbench_home)},
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.count("- Reminder due"), reminders.SESSION_START_LIMIT, result.stdout)
+        self.assertIn("- +2 more due", result.stdout)
 
     def test_a_broken_brain_does_not_block_the_prompt_and_is_logged(self) -> None:
         self.config.brain_path.write_text("not a database")

@@ -366,7 +366,8 @@ def main(argv: list[str] | None = None) -> int:
     snooze_cmd.add_argument("id", type=int)
     snooze_cmd.add_argument("until", help="ISO datetime (local unless it has an offset) or a date (09:00 local)")
 
-    sub.add_parser("reminders-brief", help="Lines for reminders that are due (used by the prompt and session hooks)")
+    reminders_brief_cmd = sub.add_parser("reminders-brief", help="Lines for reminders that are due (used by the prompt and session hooks)")
+    reminders_brief_cmd.add_argument("--session-start", action="store_true", help="Only the first few, cut short")
     sub.add_parser("notify-due", help="Desktop notification for each reminder that fell due since the last run")
 
     export_cmd = sub.add_parser("export", help="Export all brain notes as markdown")
@@ -585,7 +586,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "snooze":
         print(dump_json(snooze(args.id, args.until, config)))
     elif args.command == "reminders-brief":
-        brief_text = reminder_brief(config)
+        brief_text = reminder_brief(config, session_start=args.session_start)
         if brief_text:
             print(brief_text)
     elif args.command == "notify-due":

@@ -85,7 +85,7 @@ EOF
 fi
 
 # --- Overdue reminders, from every project ------------------------------------
-python3 "$WORKBENCH/run_cli.py" reminders-brief 2>>"$HOOK_ERROR_LOG" || true
+python3 "$WORKBENCH/run_cli.py" reminders-brief --session-start 2>>"$HOOK_ERROR_LOG" || true
 
 # --- Background self-update + index refresh ----------------------------------
 # Fully detached and silent; never blocks or fails session start. The self-

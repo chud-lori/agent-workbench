@@ -15,6 +15,9 @@ from .config import WorkbenchConfig, default_config
 
 # Every prompt shows every due reminder, so the block needs a ceiling.
 REMINDER_LIMIT = 10
+# The session-start block shares one budget with notes, rules and guidance, so it shows fewer and shorter lines.
+SESSION_START_LIMIT = 3
+SESSION_START_LINE_CHARS = 100
 NOTIFY_TITLE = "agent-workbench reminder"
 NO_NOTIFIER = "no notifier: needs macOS osascript or notify-send"
 
@@ -53,20 +56,28 @@ def _due_sql(now: int, unnotified: bool, limit: int) -> tuple[str, tuple[Any, ..
     )
 
 
-def reminder_brief(config: WorkbenchConfig | None = None, now: float | None = None) -> str:
-    """Compact lines for the prompt hooks; empty when nothing is due."""
+def reminder_brief(config: WorkbenchConfig | None = None, now: float | None = None, session_start: bool = False) -> str:
+    """Compact lines for the prompt hooks; empty when nothing is due. session_start keeps the first few, cut short."""
     now = int(time.time() if now is None else now)
     found = due_reminders(config, now)
     if not found["reminders"]:
         return ""
     lines = ["Reminders due now (tell the user; brain_resolve <id> when done, brain_snooze <id> <until> to postpone):"]
-    for reminder in found["reminders"]:
-        lines.append(
+    shown = found["reminders"][:SESSION_START_LIMIT] if session_start else found["reminders"]
+    for reminder in shown:
+        line = (
             f"- Reminder due {_short_label(reminder['due_at'])} ({_ago(now - reminder['due_at'])}), "
             f"brain#{reminder['id']}: {_first_line(reminder['content'])}"
         )
-    if found["truncated"]:
+        if session_start and len(line) > SESSION_START_LINE_CHARS:
+            line = line[:SESSION_START_LINE_CHARS].rstrip() + "..."
+        lines.append(line)
+    hidden = len(found["reminders"]) - len(shown)
+    if found["truncated"] and not hidden:
         lines.append(f"- more than {REMINDER_LIMIT} are due; brain_recall kind=todo lists the rest")
+    elif hidden:
+        more = f"over {hidden}" if found["truncated"] else f"+{hidden}"
+        lines.append(f"- {more} more due; brain_recall kind=todo lists them")
     return "\n".join(lines)
 
 
