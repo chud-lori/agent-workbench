@@ -5,26 +5,36 @@
 # Idempotent — re-running upgrades in place and never duplicates anything.
 # Requires python3 >= 3.10; no other dependencies.
 #
-# Usage: ./setup.sh [--notify] [--crew]
+# Usage: ./setup.sh [--notify] [--cues] [--crew]
 #   --notify  also install a job that shows a desktop notification when a
 #             reminder falls due (launchd on macOS, systemd or cron on Linux).
 #             Off by default; ./uninstall.sh removes it.
-#   --crew    also install the hooks that record each session's state, and wrap
-#             the status line to record rate-limit usage. Off by default;
-#             ./uninstall.sh removes them and restores the status line.
+#   --cues    also install the local cue dispatcher: an OS timer that runs one
+#             `cue tick` pass every 2 minutes. It takes over the reminder
+#             notifier. Off by default; ./uninstall.sh removes it.
+#   --crew    also install the hooks that record each session's state, wrap
+#             the status line to record rate-limit usage, and install the
+#             server cue dispatcher: `cue run` kept alive by launchd or systemd,
+#             plus a 5-minute dead-man check. Off by default; ./uninstall.sh
+#             removes them and restores the status line.
 set -euo pipefail
 cd "$(dirname "$0")"
 WORKBENCH="$(pwd)"
 
 NOTIFY=n
+CUES=n
 CREW=n
 for arg in "$@"; do
   case "$arg" in
     --notify) NOTIFY=y ;;
+    --cues) CUES=y ;;
     --crew) CREW=y ;;
-    *) echo "unknown option: $arg (usage: ./setup.sh [--notify] [--crew])" >&2; exit 2 ;;
+    *) echo "unknown option: $arg (usage: ./setup.sh [--notify] [--cues] [--crew])" >&2; exit 2 ;;
   esac
 done
+if [ "$CUES" = "y" ] && [ "$CREW" = "y" ]; then
+  echo "--cues installs the local dispatcher and --crew the server one; pick one" >&2; exit 2
+fi
 
 MARK_START="<!-- agent-workbench:start -->"
 MARK_END="<!-- agent-workbench:end -->"
@@ -438,6 +448,16 @@ fi
 if [ "$NOTIFY" = "y" ]; then
   step "Reminder notifications"
   python3 "$WORKBENCH/harness/install_notify.py"
+fi
+
+# --- Cue dispatcher (opt-in; after the notifier, which it replaces) -------------
+if [ "$CUES" = "y" ]; then
+  step "Cue dispatcher (local)"
+  python3 "$WORKBENCH/harness/install_notify.py" --cues local
+fi
+if [ "$CREW" = "y" ]; then
+  step "Cue dispatcher (server)"
+  python3 "$WORKBENCH/harness/install_notify.py" --cues server
 fi
 
 step "Done"

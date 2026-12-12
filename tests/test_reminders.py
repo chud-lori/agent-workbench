@@ -319,7 +319,9 @@ class InstallNotifyTests(unittest.TestCase):
         guarded = re.search(r'if \[ "\$NOTIFY" = "y" \]; then\n(.*?)\nfi\n', text, re.S)
         self.assertIsNotNone(guarded, "setup.sh has no --notify block")
         self.assertIn("install_notify.py", guarded.group(1))
-        self.assertEqual(text.count("install_notify.py"), 1, "install_notify.py is called outside the --notify block")
+        blocks = re.findall(r'^if \[ "\$(?:NOTIFY|CUES|CREW)" = "y" \]; then\n(.*?)\nfi\n', text, re.S | re.M)
+        inside = sum(block.count("install_notify.py") for block in blocks)
+        self.assertEqual(text.count("install_notify.py"), inside, "install_notify.py is called outside its flag's block")
         self.assertIn("NOTIFY=n\n", text)
         self.assertIn('install_notify.py" --remove', (REPO / "uninstall.sh").read_text())
 
