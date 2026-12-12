@@ -36,7 +36,7 @@ PROFILE_REQUIRED = {
 }
 PROFILE_OPTIONAL = {
     "name": str, "version": (int, str), "description": str, "disallowed_tools": list, "allowed_domains": list,
-    "output_format": str, "mcp_config": list, "permission_mode": str, "bare": bool,
+    "output_format": str, "mcp_config": list, "permission_mode": str, "bare": bool, "may_target": list,
 }
 READ_ONLY_TOOLS = {"Read", "Grep", "Glob"}
 WRITE_TOOLS = ("Bash", "Edit", "Write", "MultiEdit", "NotebookEdit", "WebSearch", "mcp__*")
@@ -140,7 +140,7 @@ def validate_profile(profile: Any) -> None:
         raise ValueError("subagent caps may not be negative")
     if not MEMORY.fullmatch(profile["memory_max"]):
         raise ValueError("memory_max is a size such as 2G")
-    for key in ("allowed_tools", "disallowed_tools", "allowed_domains", "mcp_config"):
+    for key in ("allowed_tools", "disallowed_tools", "allowed_domains", "mcp_config", "may_target"):
         if not all(isinstance(item, str) and item.strip() for item in profile.get(key, [])):
             raise ValueError(f"{key} holds non-empty strings only")
     for domain in profile.get("allowed_domains", []):

@@ -359,6 +359,103 @@ TOOLS: dict[str, dict[str, Any]] = {
     },
 }
 
+_TARGET = {"type": "string", "description": "Folder the run works in; must be one the profile may target"}
+_PROMPT = {"type": "string", "description": "What the run is asked to do"}
+_REFS = {"type": "array", "items": {"type": "string"}, "description": "References such as cal:<id> or brain#<id>"}
+_CUE_COMMON = {
+    "profile": {"type": "string", "description": "Profile to run under; a cue run may only use its own"},
+    "priority": {"type": "integer"},
+    "require_proof": {"type": "boolean", "description": "Default true: the run must end with re-checkable proof"},
+    "refs": _REFS,
+    "reason": {"type": "string", "description": "Why this cue exists, shown to the human"},
+    "source_ref": {"type": "string", "description": "What caused it: an event id, a watch id, brain#<id>, a queue item"},
+    "source_trust": {
+        "type": "string", "enum": ["internal", "allowlisted", "external"],
+        "description": "external (content from someone not on an allowlist) holds the cue for a human yes",
+    },
+}
+TOOLS.update({
+    "cue_set": {
+        "description": (
+            "Schedule your own future work: a headless run of your agent CLI at a time, on a schedule, or when a "
+            "condition holds. Exactly one of at (ISO time, local unless it has an offset), cron, every (seconds), or "
+            'when ({"after": queue_item_id}, {"ask": id}, {"watch": id}, {"before_event": "cal:<id>", "minutes": 5}). '
+            "Returns cue_id and next_fire_local: repeat that resolved time back to the user. Capped per agent "
+            "(20 an hour, 50 open), chain depth 3, repeats under 15 minutes refused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": _TARGET, "prompt": _PROMPT,
+                "at": {"type": "string"}, "cron": {"type": "string"}, "every": {"type": "integer"},
+                "when": {"type": "object"}, "tz": {"type": "string", "description": "IANA zone for cron"},
+                "budget_usd": {"type": "number", "description": "Daily spend cap for this cue"},
+                "expires_at": {"type": "string", "description": "ISO time after which the cue never fires"},
+                **_CUE_COMMON,
+            },
+            "required": ["target", "prompt"],
+            "additionalProperties": False,
+        },
+    },
+    "queue_add": {
+        "description": (
+            "Add one queue item: a headless run that starts once every depends_on item is done (done with proof; "
+            "done_unproven never counts) and not_before has passed. Same caps as cue_set."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": _TARGET, "prompt": _PROMPT,
+                "depends_on": {"type": "array", "items": {"type": "integer"}},
+                "not_before": {"type": "string", "description": "ISO time"},
+                **_CUE_COMMON,
+            },
+            "required": ["target", "prompt"],
+            "additionalProperties": False,
+        },
+    },
+    "run_start": {
+        "description": (
+            "Start a headless run now, through the cue dispatcher and its guard checks. RunSpec: cwd, prompt or "
+            "prompt_path, profile, started_by, priority. Model, tools and limits come from the profile; host is "
+            "headless only. Returns run_id and status running, deferred (with the wait reason) or refused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cwd": _TARGET, "prompt": _PROMPT, "prompt_path": {"type": "string"},
+                "profile": {"type": "string"}, "started_by": {"type": "string"}, "priority": {"type": "integer"},
+                "host": {"type": "string"}, "permission_mode": {"type": "string"}, "bare": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    "cue_list": {
+        "description": "Cues, by default only those you set or that are in your chain (mine=false lists every cue).",
+        "inputSchema": {"type": "object", "properties": {"mine": {"type": "boolean"}}, "additionalProperties": False},
+    },
+    "cue_cancel": {
+        "description": "Cancel a cue you set or one in your chain; its waiting items are cancelled and running ones stopped.",
+        "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"], "additionalProperties": False},
+    },
+    "queue_list": {
+        "description": "Queue items, newest first, with why each waits; state= filters (waiting, running, done, done_unproven, failed, ...).",
+        "inputSchema": {"type": "object", "properties": {"state": {"type": "string"}}, "additionalProperties": False},
+    },
+    "queue_cancel": {
+        "description": "Cancel a queue item you created or one in your chain.",
+        "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"], "additionalProperties": False},
+    },
+    "run_report": {
+        "description": "Read-only. A queue item's state and its latest run: status, exit code, cost, proof verdict, subagent use.",
+        "inputSchema": {
+            "type": "object", "properties": {"queue_item_id": {"type": "integer"}}, "required": ["queue_item_id"],
+            "additionalProperties": False,
+        },
+    },
+})
+CUE_TOOLS = ("cue_set", "queue_add", "run_start", "cue_list", "cue_cancel", "queue_list", "queue_cancel", "run_report")
+
 
 def serve() -> int:
     handlers: dict[str, ToolHandler] = {
@@ -422,6 +519,7 @@ def serve() -> int:
         "brain_health": lambda args: brain_health(checks=args.get("checks") or (WEEKLY_CHECKS if args.get("weekly") else None)),
         "guard_report": lambda args: guard_report(default_config()),
         "work_sources_status": lambda args: work_sources_status(default_config()),
+        **{name: (lambda args, name=name: _cue_tool(name, args)) for name in CUE_TOOLS},
     }
     for line in sys.stdin:
         if not line.strip():
@@ -489,6 +587,29 @@ def _handle_request(request: dict[str, Any], handlers: dict[str, ToolHandler]) -
             },
         }
     return _error(request_id, -32601, f"Method not found: {method}")
+
+
+def _cue_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """The self-cueing tools; a refusal comes back as {"error": reason} so the agent can read why."""
+    from . import selfcue
+
+    config = default_config()
+    # Only declared arguments pass, so a caller cannot hand in its own environment or identity.
+    args = {key: value for key, value in args.items() if key in TOOLS[name]["inputSchema"]["properties"]}
+    calls: dict[str, Callable[[], dict[str, Any]]] = {
+        "cue_set": lambda: selfcue.cue_set(config, args.pop("target", ""), args.pop("prompt", ""), **args),
+        "queue_add": lambda: selfcue.queue_add(config, args.pop("target", ""), args.pop("prompt", ""), **args),
+        "run_start": lambda: selfcue.start(config, args),
+        "cue_list": lambda: selfcue.cue_list(config, mine=args.get("mine", True)),
+        "cue_cancel": lambda: selfcue.cue_cancel(config, args.get("id", 0)),
+        "queue_list": lambda: selfcue.queue_list(config, args.get("state")),
+        "queue_cancel": lambda: selfcue.queue_cancel(config, args.get("id", 0)),
+        "run_report": lambda: selfcue.run_report(config, args.get("queue_item_id", 0)),
+    }
+    try:
+        return calls[name]()
+    except selfcue.CueError as exc:
+        return {"error": str(exc)}
 
 
 def _brain_recall(args: dict[str, Any]) -> dict[str, Any]:

@@ -417,3 +417,20 @@ cap) and `max_search_results` (50 — default `search_knowledge` limit).
   offline. The one exception is opt-in: the server cue dispatcher (`cue run`, installed
   only by `setup.sh --crew`) is a separate process that only launches the user's own
   CLI. Network access happens only inside commands the user declares.
+
+## 8. Agent-set cues (`selfcue.py`, `proof.py`, `subagent_caps.py`)
+
+An agent schedules its own work with the `cue_set`, `queue_add` and `run_start` MCP tools (CLI `cue set`, `cue queue-add`, `cue start`). The module writes cues and queue items only. Every run starts through `cues.tick`, so the guard, profile, preflight, target lock, capacity and budget checks apply to each launch; `run_start` adds a queue item and runs one pass.
+
+| Cap | Rule |
+|---|---|
+| Caller | a cue run is named by `AGENT_WORKBENCH_RUN_ID` (its `run_key` where the store has one), and its own queue item gives its profile, folder, chain and depth; anything else is an interactive `agent` |
+| Profile | a run may only cue its own profile. `may_target` in the profile, plus the run's own folder, bounds where it may cue |
+| Rate | 20 new cues an hour per caller, 50 open, repeats no closer than 15 minutes |
+| Chain | each item carries `chain_id` and `depth`; a hop adds one, past `cues.MAX_CHAIN_DEPTH` (3) is refused, a chain takes 10 items a day, and a repeat of `(target, prompt_hash)` in a chain is refused |
+| Trust | `source_trust: external`, or any cue from a run on the `external` profile, is stored disabled behind an ask whose default is skip |
+| Subagents | `crew-guard.sh` counts `Agent` calls in an unattended run against the profile's `subagents_per_run`, `subagents_per_hour` and `subagents_per_day` (ledger `guard_counters`); a spawn past a cap is denied and files an ask |
+
+Runs get `AGENT_WORKBENCH_CUE_DEPTH` and `AGENT_WORKBENCH_CHAIN_ID` in their environment and a `[agent-workbench cue N]` header on the prompt. Hook points for the asks and watch features: `release_cue(cue_id, ask_id, approve)` arms or cancels a held cue, `fire_when(cue_id, caused_by_run=...)` queues a `when` cue with the causing run's chain and depth, and `run_lineage(run_key)` reads them.
+
+**Proof.** A cue with `require_proof` (the default for agent cues) gets a footer asking for a `json` fence in the `harness/agents/cue-run.md` returns schema. `validate_return.py` checks the shape; then `proof.verify` re-checks each `done` record without a model: `file` (sha256 inside the run's folder), `cite` (`path:line` resolves), `command` (an argv prefix declared in `.state/crew/proof-commands.json`, re-run with list argv, exit code compared) and `gh` (state re-read). The verdict is `proof_ok` (item `done`), `proof_warning` or `no_report` (item `done_unproven`, which never satisfies `depends_on`). A `failed` or `blocked` record fails the item.

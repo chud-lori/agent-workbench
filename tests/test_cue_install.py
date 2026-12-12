@@ -177,7 +177,9 @@ class RunIdentityTests(unittest.TestCase):
         from agent_workbench import ledger
 
         self.assertEqual(cues.RUN_ENV["run_id"], ledger.LAUNCH_ENV["run_id"])
-        self.assertEqual(set(cues.RUN_ENV.values()), {"AGENT_WORKBENCH_RUN_ID", "AGENT_WORKBENCH_CUE_ID", "AGENT_WORKBENCH_CHAIN_ID"})
+        self.assertEqual(set(cues.RUN_ENV.values()), {
+            "AGENT_WORKBENCH_RUN_ID", "AGENT_WORKBENCH_CUE_ID", "AGENT_WORKBENCH_CHAIN_ID", "AGENT_WORKBENCH_CUE_DEPTH",
+        })
 
 
 if __name__ == "__main__":

@@ -219,6 +219,39 @@ def main(argv: list[str] | None = None) -> int:
     cue_dead.add_argument("--restart", action="store_true", help="Kill the stalled loop so its supervisor restarts it")
     cue_diff = cue_sub.add_parser("os-diff", help="Compare crontab, LaunchAgents and systemd user units with os-entries.json")
     cue_diff.add_argument("--apply", action="store_true", help="Restore the declared jobs; without it nothing is written")
+    cue_set = cue_sub.add_parser("set", help="An agent's own cue, under the agent caps (same as the cue_set MCP tool)")
+    set_when = cue_set.add_mutually_exclusive_group(required=True)
+    set_when.add_argument("--at", help="ISO datetime (local unless it has an offset)")
+    set_when.add_argument("--cron", help="Five-field cron expression, at most every 15 minutes")
+    set_when.add_argument("--every", type=int, help="Seconds between fires, at least 900")
+    set_when.add_argument("--when", help='JSON: {"after": id}, {"ask": id}, {"watch": id} or {"before_event": "cal:<id>", "minutes": 5}')
+    cue_queue_add = cue_sub.add_parser("queue-add", help="An agent's one-shot queue item (same as the queue_add MCP tool)")
+    cue_queue_add.add_argument("--depends-on", type=int, action="append", default=[], help="A queue item that must be done first")
+    cue_queue_add.add_argument("--not-before", default=None, help="ISO datetime")
+    for parser_ in (cue_set, cue_queue_add):
+        parser_.add_argument("--target", required=True, help="Folder the run works in")
+        parser_.add_argument("--prompt", required=True)
+        parser_.add_argument("--profile", default=None, help="Profile to run under; a cue run may only use its own")
+        parser_.add_argument("--priority", type=int, default=0)
+        parser_.add_argument("--no-proof", action="store_true", help="Do not require re-checkable proof")
+        parser_.add_argument("--ref", action="append", default=[], help="A reference such as cal:<id>; repeatable")
+        parser_.add_argument("--reason", default=None)
+        parser_.add_argument("--source-ref", default=None)
+        parser_.add_argument("--source-trust", choices=("internal", "allowlisted", "external"), default="internal")
+    cue_set.add_argument("--tz", default=None, help="IANA zone for --cron (default: local)")
+    cue_set.add_argument("--budget-usd", type=float, default=None)
+    cue_set.add_argument("--expires-at", default=None, help="ISO datetime after which it never fires")
+    cue_start = cue_sub.add_parser("start", help="Start a headless run now through the dispatcher")
+    cue_start.add_argument("--cwd", required=True)
+    start_prompt = cue_start.add_mutually_exclusive_group(required=True)
+    start_prompt.add_argument("--prompt")
+    start_prompt.add_argument("--prompt-path")
+    cue_start.add_argument("--profile", default=None)
+    cue_start.add_argument("--started-by", default=None)
+    cue_start.add_argument("--priority", type=int, default=0)
+    for name, help_text in (("cancel", "Cancel a cue this agent set, or one in its chain"), ("queue-cancel", "Cancel a queue item this agent created, or one in its chain")):
+        cue_sub.add_parser(name, help=help_text).add_argument("id", type=int)
+    cue_sub.add_parser("report", help="A queue item's state, its latest run, and the proof verdict").add_argument("id", type=int)
     cue_exec = cue_sub.add_parser("exec", help="Internal: the process-group leader the dispatcher starts for a run")
     cue_exec.add_argument("base")
     cue_exec.add_argument("argv", nargs=argparse.REMAINDER)
@@ -529,6 +562,8 @@ def _cue(args: argparse.Namespace, config: WorkbenchConfig) -> int:
             config, schedule, args.target, args.profile, args.prompt, catchup=args.catchup, max_late_s=max_late,
             tz=args.tz, priority=args.priority, budget_usd=args.budget_usd, require_proof=args.require_proof,
         )))
+    elif command in ("set", "queue-add", "start", "cancel", "queue-cancel", "report"):
+        return _self_cue(args, config)
     elif command == "list":
         report = cues.list_cues(config)
         print(dump_json(report) if args.json else _format_cues(report))
@@ -553,6 +588,46 @@ def _cue(args: argparse.Namespace, config: WorkbenchConfig) -> int:
         report = cues.os_diff(config, apply=args.apply)
         print(dump_json(report))
         return 1 if any(report[key] for key in ("missing", "changed", "unmanaged", "both")) and not args.apply else 0
+    return 0
+
+
+def _self_cue(args: argparse.Namespace, config: WorkbenchConfig) -> int:
+    import json
+
+    from . import selfcue
+
+    command = args.cue_command
+    if command in ("set", "queue-add"):
+        common = {
+            "profile": args.profile, "priority": args.priority, "require_proof": not args.no_proof, "refs": args.ref,
+            "reason": args.reason, "source_ref": args.source_ref, "source_trust": args.source_trust,
+        }
+    if command == "set":
+        try:
+            when = json.loads(args.when) if args.when else None
+        except ValueError:
+            raise cues.CueError(f"--when is not JSON: {args.when!r}") from None
+        result = selfcue.cue_set(
+            config, args.target, args.prompt, at=args.at, cron=args.cron, every=args.every, when=when, tz=args.tz,
+            budget_usd=args.budget_usd, expires_at=args.expires_at, **common,
+        )
+    elif command == "queue-add":
+        result = selfcue.queue_add(
+            config, args.target, args.prompt, depends_on=args.depends_on, not_before=args.not_before, **common
+        )
+    elif command == "start":
+        spec = {"cwd": args.cwd, "prompt": args.prompt, "prompt_path": args.prompt_path, "profile": args.profile,
+                "started_by": args.started_by, "priority": args.priority}
+        result = selfcue.start(config, {key: value for key, value in spec.items() if value is not None})
+        print(dump_json(result))
+        return 0 if result["status"] != "refused" else 1
+    elif command == "cancel":
+        result = selfcue.cue_cancel(config, args.id)
+    elif command == "queue-cancel":
+        result = selfcue.queue_cancel(config, args.id)
+    else:
+        result = selfcue.run_report(config, args.id)
+    print(dump_json(result))
     return 0
 
 

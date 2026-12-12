@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import ledger, reminders
+from . import ledger, proof as proofs, reminders
 from .brain import parse_due
 from .config import CLONE_ROOT, WorkbenchConfig, default_config
 from .graph import connect_readonly
@@ -43,6 +43,8 @@ DEFAULT_MAX_LATE_S = 300
 DEFAULT_TIMEOUT_S = 1800
 DEFAULT_MAX_ATTEMPTS = 2
 FAILURE_STREAK = 3
+# Deepest a chain of agent-set and watch-fired items may go; each hop adds one.
+MAX_CHAIN_DEPTH = 3
 MAX_COALESCE = 10_000
 LOG_MAX_BYTES = 5_000_000
 LOG_KEEP = 5
@@ -69,6 +71,7 @@ RUN_ENV = {
     "run_id": "AGENT_WORKBENCH_RUN_ID",
     "cue_id": "AGENT_WORKBENCH_CUE_ID",
     "chain_id": "AGENT_WORKBENCH_CHAIN_ID",
+    "depth": "AGENT_WORKBENCH_CUE_DEPTH",
 }
 
 SCHEMA = """
@@ -470,8 +473,9 @@ def _schedule_of(cue: sqlite3.Row) -> dict[str, Any]:
 def _fire_due(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: int, report: dict) -> None:
     """Turn every due fire into a queue item, coalescing a backlog into one; a fire past max_late is recorded missed."""
     due = conn.execute(
-        "select * from cues where enabled=1 and cancelled_at is null and next_fire_at is not null and next_fire_at <= ?",
-        (now,),
+        "select * from cues where enabled=1 and cancelled_at is null and next_fire_at is not null and next_fire_at <= ? "
+        "and (expires_at is null or expires_at > ?)",
+        (now, now),
     ).fetchall()
     for cue in due:
         schedule, tz = _schedule_of(cue), cue["tz"]
@@ -595,7 +599,7 @@ def _dispatch(conn: sqlite3.Connection, config: WorkbenchConfig, st: dict, now: 
     day_start = now - now % 86400
     spent = conn.execute("select coalesce(sum(cost_usd), 0) from runs where started_at >= ?", (day_start,)).fetchall()[0][0]
     items = conn.execute(
-        "select q.*, c.kind as cue_kind, c.spec as cue_spec, c.budget_usd as cue_budget from queue q "
+        "select q.*, c.kind as cue_kind, c.spec as cue_spec, c.budget_usd as cue_budget, c.require_proof as cue_proof from queue q "
         "left join cues c on c.id=q.cue_id where q.state in ('waiting', 'ready') and coalesce(c.kind, '') != 'upkeep' "
         "order by q.priority desc, coalesce(q.ready_at, q.not_before, q.created_at), q.id"
     ).fetchall()
@@ -699,13 +703,17 @@ def _start(
                 (_lock_key(item["target"]), item["id"], run_id, now),
             )
         conn.execute("update queue set state='running', attempts=attempts+1 where id=?", (item["id"],))
-    identity = {"run_id": str(run_id), "cue_id": str(item["cue_id"]) if item["cue_id"] else "", "chain_id": item["chain_id"] or ""}
+    identity = {
+        "run_id": str(run_id), "cue_id": str(item["cue_id"]) if item["cue_id"] else "", "chain_id": item["chain_id"] or "",
+        "depth": str(item["depth"]),
+    }
     try:
         if command:
             env = dict(os.environ)
         else:
             model = profile.get("model")
-            argv = guard.launch_argv(profile, item["prompt"], model=model, session_id=session_id, claude=st["claude"])
+            prompt = proofs.run_prompt(item["prompt"], f"cue {item['cue_id']}", bool(item["cue_proof"]))
+            argv = guard.launch_argv(profile, prompt, model=model, session_id=session_id, claude=st["claude"])
             if "stream-json" not in argv:
                 raise CueError("launch_argv did not ask for stream-json output, so a stuck start could not be seen")
             env = guard.launch_env(
@@ -915,7 +923,7 @@ def _finish(
 ) -> str:
     """Record how a run ended, release its target, settle its queue item, and alert on what needs a human."""
     run = conn.execute(
-        "select r.*, q.cue_id, q.chain_id, q.attempts, q.max_attempts, c.require_proof, c.kind as cue_kind, c.spec as cue_spec "
+        "select r.*, q.cue_id, q.chain_id, q.target, q.attempts, q.max_attempts, c.require_proof, c.kind as cue_kind, c.spec as cue_spec "
         "from runs r join queue q on q.id=r.queue_id left join cues c on c.id=q.cue_id where r.id=?",
         (run_id,),
     ).fetchone()
@@ -929,11 +937,13 @@ def _finish(
             status = "ok" if run["mode"] != "headless" or result else "no_report"
         else:
             status = "failed"
-    proof, proof_errors = "n/a", None
+    proof, proof_errors, reported_failure = "n/a", None, False
     if run["require_proof"] and status in ("ok", "no_report"):
-        proof, proof_errors = ("warning", "no proof check is available yet") if result else ("no_report", "no result event")
-    if status == "ok":
-        state = "done_unproven" if proof != "n/a" else "done"
+        proof, proof_errors, reported_failure = _proof(config, run, result)
+    if status == "ok" and reported_failure:
+        state = "failed"
+    elif status == "ok":
+        state = "done" if proof in ("n/a", "proof_ok") else "done_unproven"
     elif status == "no_report":
         state = "done_unproven"
     elif status == "lost" and run["attempts"] < run["max_attempts"]:
@@ -974,13 +984,29 @@ def _finish(
         )
     if status == "stuck_start":
         _alert(conn, st, f"stuck_start:{cue}", f"cue {cue} run {run_id} showed no sign of life and was stopped: {detail}", now)
-    if proof in ("warning", "no_report"):
+    if proof in ("proof_warning", "no_report"):
         _alert(conn, st, f"proof:{cue}", f"cue {cue} run {run_id} finished without proof ({proof_errors})", now)
     if status in ("failed", "timeout") and not detail.startswith("killed"):
         command_alert = run["cue_kind"] == "command" and json.loads(run["cue_spec"]).get("alert")
         if command_alert or _failure_streak(conn, cue):
             _alert(conn, st, f"failing:{cue}", f"cue {cue} keeps failing; last run {run_id}: {status} {tail[:200]}", now)
     return status
+
+
+def _proof(config: WorkbenchConfig, run: sqlite3.Row, result: dict[str, Any]) -> tuple[str, str | None, bool]:
+    """The proof verdict for a finished run, its problems as one string, and whether a record reported failure."""
+    if not result:
+        return "no_report", "no result event", False
+    raw, error = _declared(crew_dir(config) / "proof-commands.json")
+    entries = raw.get("commands", raw) if isinstance(raw, dict) else raw
+    commands = [
+        entry for entry in entries if isinstance(entry, list) and entry and all(isinstance(arg, str) for arg in entry)
+    ] if isinstance(entries, list) else []
+    text = result.get("result") if isinstance(result.get("result"), str) else ""
+    verdict, problems, failed = proofs.check(text, run["target"] or "", commands)
+    if error and verdict != "proof_ok":
+        problems.append(error)
+    return verdict, "; ".join(problems)[:OUTPUT_TAIL_CHARS] or None, failed
 
 
 def _failure_streak(conn: sqlite3.Connection, cue_id: int | None) -> bool:
