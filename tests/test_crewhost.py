@@ -312,7 +312,8 @@ class InboxHookTests(CrewCase):
         self.assertEqual(crewhost.member_of(self.config, {"AGENT_WORKBENCH_MEMBER": "lead"}, session_id), "lead")
         self.assertIsNone(crewhost.member_of(self.config, {"AGENT_WORKBENCH_MEMBER": "lead"}, "some-other-session"))
         self.assertEqual(crewhost.deliver(self.config, "some-other-session", env={"AGENT_WORKBENCH_MEMBER": "lead"}), "")
-        self.assertIn("a message for the lead", crewhost.deliver(self.config, session_id, env={}))
+        self.assertEqual(crewhost.deliver(self.config, session_id, env={}), "")
+        self.assertIn("a message for the lead", crewhost.deliver(self.config, session_id, env={"AGENT_WORKBENCH_MEMBER": "lead"}))
 
     def test_the_stop_hook_delivers_the_inbox_even_on_a_second_stop(self) -> None:
         session_id = self.agent("working")
@@ -517,6 +518,9 @@ class ReviewFixTests(CrewCase):
         self.assertEqual(forged.returncode, 2)
         self.assertEqual(self.inbox()[0]["delivered_at"], None)
         out = subprocess.run(cli, input=json.dumps({"session_id": session_id}), capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(out.stdout, "", "a session id alone named the member")
+        out = subprocess.run(cli, input=json.dumps({"session_id": session_id}), capture_output=True, text=True,
+                             env={**env, "AGENT_WORKBENCH_MEMBER": "lead"}, timeout=60)
         self.assertIn("a plan for the lead", out.stdout)
 
     def test_a_member_whose_session_is_not_recorded_yet_cannot_be_claimed(self) -> None:
@@ -604,3 +608,135 @@ class ReviewFixTests(CrewCase):
             path = Path(f"{cues.crew_path(self.config)}{suffix}")
             self.assertEqual(path.stat().st_mode & 0o777, 0o600, path)
         conn.close()
+
+
+class SecondReviewTests(ReviewFixTests):
+    def idle_dev(self) -> str:
+        crewhost.ensure(self.config, "dev")
+        session_id = self.sql("select session_id from crew_members where name='dev'")[0][0]
+        ledger.session_event({"session_id": session_id, "hook_event_name": "Stop"}, self.config)
+        return session_id
+
+    def test_control_and_format_characters_and_command_lines_are_refused(self) -> None:
+        self.idle_dev()
+        for text in ("x\x7f!touch /tmp/pwned", "two words\x7f\\", "look \u202eat this", "zero\u200bwidth here",
+                     "c1 \x85control here", "fine first line\n!rm -rf build", "a note\n  /clear", "remember\n# this forever"):
+            self.assertIsNotNone(crewhost.refused_text(text), repr(text))
+            self.assertEqual(crewhost.wake(self.config, "dev", text, env={})["status"], "refused", repr(text))
+        self.assertEqual([call for call in self.tmux_calls() if call[0] == "send-keys"], [])
+        self.assertEqual(crewhost.wake(self.config, "dev", "tabs\tbecome spaces", env={})["status"], "running")
+        typed = [call for call in self.tmux_calls() if call[0] == "send-keys" and "-l" in call]
+        self.assertEqual(typed[-1][-1], "tabs become spaces")
+
+    def test_a_paused_chain_is_held_and_its_rows_are_never_claimed(self) -> None:
+        self.agent("working")
+        self.fake_run("rk-c1", chain="c1", depth=0)
+        crewhost.wake(self.config, "lead", "message from the loop", env={"AGENT_WORKBENCH_RUN_ID": "rk-c1"})
+        crewhost.wake(self.config, "lead", "message from a human", env={})
+        cues.pause(self.config, chain="c1")
+        self.agent("done")
+        result = crewhost.wake(self.config, "lead", "another loop message", env={"AGENT_WORKBENCH_RUN_ID": "rk-c1"})
+        self.assertEqual(result["status"], "deferred")
+        self.assertIn("chain c1 is paused", result["reason"])
+        self.assertEqual(crewhost.tick(self.config)["delivered"], ["lead"])
+        (call,) = self.calls()
+        self.assertIn("message from a human", call["argv"][-1])
+        self.assertNotIn("loop message", call["argv"][-1])
+        self.assertEqual(self.sql("select count(*) from inbox where chain_id='c1' and delivered_at is null")[0][0], 2)
+
+    def test_a_member_never_woken_keeps_one_chain_so_the_caps_apply(self) -> None:
+        self.stub_state(agents=[])
+        env = {"AGENT_WORKBENCH_MEMBER": "dev"}
+        statuses = [crewhost.wake(self.config, "lead", f"note number {i} for you", env=env)["status"] for i in range(12)]
+        self.assertEqual(statuses.count("deferred"), 10)
+        self.assertEqual(statuses[-1], "refused")
+        self.assertEqual(self.sql("select count(distinct chain_id) from inbox")[0][0], 1)
+        self.assertEqual(crewhost.wake(self.config, "dev", "note number 0 for you", env={"AGENT_WORKBENCH_MEMBER": "lead"})["status"], "deferred")
+
+    def test_a_member_may_stop_only_a_run_of_its_own_chain(self) -> None:
+        self.fake_run("rk-other", chain="someone-elses")
+        with self.assertRaisesRegex(cues.CueError, "not in member:dev's chain"):
+            crewhost.stop(self.config, "rk-other", grace_s=0, env={"AGENT_WORKBENCH_MEMBER": "dev"})
+        self.assertEqual(self.sql("select state from queue")[0][0], "running")
+        crewhost._update(self.config, "update crew_members set chain_id='someone-elses', depth=1 where name='dev'", ())
+        self.assertEqual(crewhost.stop(self.config, "rk-other", grace_s=0, env={"AGENT_WORKBENCH_MEMBER": "dev"})["status"], "failed")
+
+    def test_an_inbox_over_the_cap_is_delivered_in_batches(self) -> None:
+        self.agent("working")
+        for i in range(3):
+            self.assertEqual(crewhost.wake(self.config, "lead", ("word%d " % i) * 350, env={})["status"], "deferred")
+        self.assertEqual(crewhost.wake(self.config, "lead", "long " * 800, env={})["status"], "refused")
+        self.agent("done")
+        for _ in range(3):
+            report = crewhost.tick(self.config)
+            self.assertEqual((report["delivered"], report["errors"]), (["lead"], []))
+        self.assertEqual(self.sql("select count(*) from inbox where delivered_at is null")[0][0], 0)
+        self.assertTrue(all(len(call["argv"][-1]) <= crewhost.TEXT_MAX_CHARS for call in self.calls()))
+
+    def test_an_injected_message_whose_settle_fails_is_alerted_and_never_sent_again(self) -> None:
+        self.agent("working")
+        crewhost.wake(self.config, "lead", "do the deploy once", env={})
+        self.agent("done")
+        real = crewhost._settle
+
+        def flaky(config, name, rows, via):
+            if via:
+                raise sqlite3.OperationalError("database is locked")
+            return real(config, name, rows, via)
+
+        with mock.patch.object(crewhost, "_settle", flaky):
+            self.assertIn("database is locked", crewhost.tick(self.config)["errors"][0])
+        later = time.time() + crewhost.CLAIM_STALE_S + 1
+        session_id = crewhost._rows(self.config, "select session_id from crew_members where name='lead'")[0]["session_id"]
+        with mock.patch.object(crewhost.time, "time", lambda: later):
+            self.assertEqual(crewhost.deliver(self.config, session_id, env={"AGENT_WORKBENCH_MEMBER": "lead"}), "")
+            self.assertEqual(crewhost.tick(self.config)["delivered"], [])
+        self.assertEqual(len([call for call in self.calls() if "--resume" in call["argv"]]), 1)
+        self.assertEqual(self.inbox()[0]["delivered_via"], "inject_unconfirmed")
+        self.assertTrue(any("never confirmed" in text for text in self.alerts), self.alerts)
+
+    def test_a_settle_that_fails_once_is_retried(self) -> None:
+        self.agent("working")
+        crewhost.wake(self.config, "lead", "do the deploy once", env={})
+        self.agent("done")
+        real, failures = crewhost._settle, []
+
+        def once(config, name, rows, via):
+            if via and not failures:
+                failures.append(via)
+                raise sqlite3.OperationalError("database is locked")
+            return real(config, name, rows, via)
+
+        with mock.patch.object(crewhost, "_settle", once):
+            self.assertEqual(crewhost.tick(self.config)["delivered"], ["lead"])
+        self.assertEqual(self.inbox()[0]["delivered_via"], "inject:bg")
+
+    def test_a_wake_whose_inject_raises_releases_its_claim(self) -> None:
+        self.agent("done")
+        real = crewhost._cli
+
+        def cli(argv, env=None, cwd=None):
+            if "--resume" in argv:
+                raise subprocess.TimeoutExpired(argv, 30)
+            return real(argv, env=env, cwd=cwd)
+
+        with mock.patch.object(crewhost, "_cli", cli), self.assertRaises(subprocess.TimeoutExpired):
+            crewhost.wake(self.config, "lead", "do the thing now", env={})
+        self.assertEqual((self.inbox()[0]["delivered_at"], self.inbox()[0]["delivered_via"]), (None, None))
+        self.assertEqual(crewhost.tick(self.config)["delivered"], ["lead"])
+
+    def test_stop_leaves_a_run_the_reaper_finished_during_the_grace(self) -> None:
+        self.fake_run("rk-race", chain="c9")
+        run_id = self.sql("select id from runs where run_key='rk-race'")[0][0]
+        self.sql("update runs set pid=999999 where id=?", (run_id,))
+        real = cues._finish
+
+        def reaped_during_grace(pid, marker, grace_s=0):
+            conn = cues._open(self.config)
+            real(conn, self.config, cues.settings(self.config), run_id, int(time.time()), exit_code=143)
+            conn.close()
+            return True
+
+        with mock.patch.object(cues, "_kill_group", reaped_during_grace):
+            self.assertEqual(crewhost.stop(self.config, "rk-race", grace_s=0, env={})["status"], "failed")
+        self.assertEqual(tuple(self.sql("select runs, failed from metrics_daily")[0]), (1, 1))

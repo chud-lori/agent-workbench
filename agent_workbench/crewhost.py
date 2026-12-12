@@ -17,6 +17,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -42,6 +43,9 @@ SHUTDOWN_GRACE_S = 15
 POLL_S = 1.0
 CLI_TIMEOUT_S = 30
 TEXT_MAX_CHARS = 4000
+# One message, short enough that the inbox header and its source line still fit a delivery under TEXT_MAX_CHARS.
+MESSAGE_MAX_CHARS = 3500
+SETTLE_TRIES = 3
 CLAIM_STALE_S = 300
 # Environment a member must not inherit: the launcher's own run identity and anything that skips hooks.
 DROPPED_ENV = ("CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_SAFE_MODE")
@@ -207,21 +211,32 @@ def _rows(config: WorkbenchConfig, query: str, params: tuple = ()) -> list[Any]:
         conn.close()
 
 
-def refused_text(text: Any) -> str | None:
-    """Why text may not be sent to a session: a slash command or shell escape would run, not be read."""
+def refused_text(text: Any, limit: int = TEXT_MAX_CHARS) -> str | None:
+    """Why text may not be sent to a session: a slash command, shell escape or memory line would run, not be read.
+
+    Every control and format character but a newline is refused, since a typed DEL or bidi mark rewrites the line
+    the session sees. Callers turn tabs into spaces first (`plain_text`).
+    """
     if not isinstance(text, str) or not text.strip():
         return "is empty"
-    if len(text) > TEXT_MAX_CHARS:
-        return f"is over {TEXT_MAX_CHARS} characters"
-    if text.lstrip()[0] in "/!-":
-        return "starts with /, ! or -, which a session would run as a command or read as a flag"
+    if len(text) > limit:
+        return f"is over {limit} characters"
+    if any(unicodedata.category(char) in ("Cc", "Cf") and char != "\n" for char in text):
+        return "holds control or format characters"
+    if text.lstrip()[0] == "-":
+        return "starts with -, which claude would read as a flag"
+    if any(line.lstrip()[:1] in ("!", "/", "#") for line in text.split("\n") if line.strip()):
+        return "has a line starting with !, / or #, which a session would run as a shell, slash or memory command"
     if not re.search(r"\s", text.strip()):
         return "is one word, which claude would read as a subcommand"
-    if any(ord(char) < 32 and char not in "\n\t" for char in text):
-        return "holds control characters"
     if text.rstrip().endswith("\\"):
         return "ends with a backslash, which an interactive prompt reads as a line break"
     return None
+
+
+def plain_text(text: Any) -> Any:
+    """Text with tabs as spaces, since a typed tab completes rather than spaces."""
+    return text.replace("\t", " ") if isinstance(text, str) else text
 
 
 # Hosts -----------------------------------------------------------------------------
@@ -525,24 +540,24 @@ def wake(
     config = config or default_config()
     st = cues.require_server(config, "crew wake")
     member = _member(config, name)
-    refused = refused_text(text)
+    text = plain_text(text)
+    refused = refused_text(text, MESSAGE_MAX_CHARS)
     if refused:
         return {"member": name, "status": "refused", "reason": f"the text {refused}"}
     env = dict(os.environ) if env is None else env
     try:
-        inbox_id, run_id = _hold(config, member, text, env, started_by)
+        inbox_id, run_id, chain = _hold(config, member, text, env, started_by)
     except CrewError as exc:
         return {"member": name, "status": "refused", "reason": str(exc)}
-    if _paused(config, name):
-        return {"member": name, "status": "deferred", "reason": f"{name} is paused; the text waits in its inbox", "inbox_id": inbox_id}
+    if _paused(config, name, chain):
+        return {"member": name, "status": "deferred", "reason": f"{name} or chain {chain} is paused; the text waits in its inbox", "inbox_id": inbox_id}
     host = sink(config, member, st)
     state = host.state(member)
     if state == "idle":
-        claimed = _claim(config, name, [inbox_id])
+        claimed = _claim(config, name, [inbox_id], mark="injecting")
         if not claimed:
             return {"member": name, "status": "deferred", "reason": "its hooks took the text first", "inbox_id": inbox_id}
-        ok, why = host.inject(member, text, run_id=run_id)
-        _settle(config, name, claimed, f"inject:{host.kind}" if ok else None)
+        ok, why = _inject_claimed(config, host, member, claimed, text, run_id)
         if ok:
             return {"member": name, "status": "running", "reason": why, "inbox_id": inbox_id}
     else:
@@ -570,9 +585,17 @@ def _caller(conn: Any, config: WorkbenchConfig, env: dict[str, str]) -> dict[str
         if name not in declared:
             raise CrewError(f"{MEMBER_ENV} names {name!r}, which is not a declared crew member")
         rows = conn.execute("select chain_id, depth from crew_members where name=?", (name,)).fetchall()
-        chain, depth = (rows[0]["chain_id"], rows[0]["depth"]) if rows else (None, None)
+        chain, depth = (rows[0]["chain_id"], rows[0]["depth"] or 0) if rows and rows[0]["chain_id"] else (None, 0)
+        if chain is None:
+            # A member no chain has reached yet starts its own, kept so its later wakes share the caps.
+            chain = uuid.uuid4().hex[:12]
+            conn.execute(
+                "insert into crew_members(name, host, chain_id, depth) values(?, '', ?, 0) on conflict(name) do update set "
+                "chain_id=excluded.chain_id, depth=0",
+                (name, chain),
+            )
         return {"run_id": None, "profile": declared[name]["profile"], "queue_id": None, "chain_id": chain,
-                "depth": depth if chain else None, "created_by": f"member:{name}"}
+                "depth": depth, "created_by": f"member:{name}"}
     if env.get("AGENT_WORKBENCH_UNATTENDED") == "1":
         raise CrewError("an unattended session with no run id or crew identity may not wake a member")
     return {"run_id": None, "profile": None, "queue_id": None, "chain_id": None, "depth": None, "created_by": "human"}
@@ -580,7 +603,7 @@ def _caller(conn: Any, config: WorkbenchConfig, env: dict[str, str]) -> dict[str
 
 def _hold(
     config: WorkbenchConfig, member: dict[str, Any], text: str, env: dict[str, str], started_by: str | None
-) -> tuple[int, str | None]:
+) -> tuple[int, str | None, str]:
     """Admit the text under the caller's profile and chain caps and file it in the inbox, in one write transaction."""
     from . import selfcue
 
@@ -605,10 +628,10 @@ def _hold(
             raise CrewError(f"chain {chain} already sent this text to {member['name']}; a repeat would loop")
         inbox_id = conn.execute(
             "insert into inbox(member, text, from_run, started_by, created_at, chain_id, depth) values(?,?,?,?,?,?,?)",
-            (member["name"], text, who["run_id"], started_by, now, chain, depth),
+            (member["name"], text, who["run_id"], _label(started_by), now, chain, depth),
         ).lastrowid
         conn.commit()
-        return inbox_id, who["run_id"]
+        return inbox_id, who["run_id"], chain
     except BaseException:
         conn.rollback()
         raise
@@ -616,15 +639,24 @@ def _hold(
         conn.close()
 
 
-def _paused(config: WorkbenchConfig, name: str) -> bool:
-    """Whether the kill switch covers this member: everything paused, or this member."""
+def _label(started_by: str | None) -> str | None:
+    """started_by as one short printable line, since it is shown inside the delivered text."""
+    kept = "".join(char for char in started_by or "" if unicodedata.category(char)[0] != "C")
+    return " ".join(kept.split())[:64] or None
+
+
+def _scopes(config: WorkbenchConfig) -> set[str]:
     conn = cues._read(config)
     try:
-        scopes = cues._pause_scopes(conn, config) if conn is not None else cues._file_scopes(config)
+        return cues._pause_scopes(conn, config) if conn is not None else cues._file_scopes(config)
     finally:
         if conn is not None:
             conn.close()
-    return bool(scopes & {"all", f"member:{name}"})
+
+
+def _paused(config: WorkbenchConfig, name: str, chain: str | None = None) -> bool:
+    """Whether the kill switch covers this member: everything paused, this member, or the given chain."""
+    return bool(_scopes(config) & {"all", f"member:{name}", *([f"chain:{chain}"] if chain else [])})
 
 
 def start(config: WorkbenchConfig, spec: dict[str, Any], prompt: str, env: dict[str, str] | None = None) -> dict[str, Any]:
@@ -639,7 +671,8 @@ def start(config: WorkbenchConfig, spec: dict[str, Any], prompt: str, env: dict[
         return {**refused, "reason": f"member {member['name']} is hosted on {member['host']}, not {spec['host']}"}
     if spec.get("cwd") and os.path.realpath(Path(spec["cwd"]).expanduser()) != member["cwd"]:
         return {**refused, "reason": f"member {member['name']} works in {member['cwd']}"}
-    refused_prompt = refused_text(prompt)
+    prompt = plain_text(prompt)
+    refused_prompt = refused_text(prompt, MESSAGE_MAX_CHARS)
     if refused_prompt:
         return {**refused, "reason": f"the prompt {refused_prompt}"}
     if _paused(config, member["name"]):
@@ -654,17 +687,15 @@ def start(config: WorkbenchConfig, spec: dict[str, Any], prompt: str, env: dict[
 
 
 def deliver(config: WorkbenchConfig | None, session_id: str | None, env: dict[str, str] | None = None, via: str = "hook") -> str:
-    """For the Stop and UserPromptSubmit hooks: the calling session's pending inbox as text, marked delivered.
+    """For the Stop and UserPromptSubmit hooks: the calling member's pending inbox as text, marked delivered.
 
-    session_id comes from the hook's own payload. Nothing is delivered to a paused member.
+    session_id comes from the hook's own payload and must be the session the crew recorded for the member the
+    environment names; a session id alone is not secret, so it names no one. Nothing paused is delivered.
     """
     config = config or default_config()
     if not session_id or not cues.crew_path(config).exists():
         return ""
     name = member_of(config, env, session_id)
-    if name is None:
-        known = _rows(config, "select name from crew_members where session_id=?", (session_id,))
-        name = known[0]["name"] if known else None
     if name is None or _paused(config, name):
         return ""
     claimed = _claim(config, name)
@@ -674,25 +705,33 @@ def deliver(config: WorkbenchConfig | None, session_id: str | None, env: dict[st
     return inbox_text(name, claimed)
 
 
-def _claim(config: WorkbenchConfig, name: str, ids: list[int] | None = None) -> list[Any]:
-    """Mark pending messages as being delivered, so a hook and the pass never both hand one over.
+def _claim(
+    config: WorkbenchConfig, name: str, ids: list[int] | None = None, *, mark: str = "claimed", max_chars: int | None = None
+) -> list[Any]:
+    """Mark pending messages, in id order, as being delivered, so a hook and the pass never both hand one over.
 
-    A claim left by a deliverer that died is taken again after CLAIM_STALE_S.
+    Rows of a paused chain stay pending. With max_chars, rows are taken only while their delivered text fits.
+    A `claimed` row left by a deliverer that died is taken again after CLAIM_STALE_S; an `injecting` one never is,
+    since the session may already have it.
     """
     now = int(time.time())
+    scopes = _scopes(config)
     conn = _open(config)
     try:
         conn.execute("begin immediate")
-        rows = [
-            row for row in conn.execute(
-                "select * from inbox where member=? and (delivered_at is null or (delivered_via='claimed' and delivered_at<?)) "
-                "order by id",
-                (name, now - CLAIM_STALE_S),
-            ).fetchall()
-            if ids is None or row["id"] in ids
-        ]
+        rows: list[Any] = []
+        for row in conn.execute(
+            "select * from inbox where member=? and (delivered_at is null or (delivered_via='claimed' and delivered_at<?)) "
+            "order by id",
+            (name, now - CLAIM_STALE_S),
+        ).fetchall():
+            if (ids is not None and row["id"] not in ids) or f"chain:{row['chain_id']}" in scopes:
+                continue
+            if max_chars is not None and len(inbox_text(name, [*rows, row])) > max_chars:
+                break
+            rows.append(row)
         conn.executemany(
-            "update inbox set delivered_at=?, delivered_via='claimed' where id=?", [(now, row["id"]) for row in rows]
+            "update inbox set delivered_at=?, delivered_via=? where id=?", [(now, mark, row["id"]) for row in rows]
         )
         conn.commit()
         return rows
@@ -710,7 +749,7 @@ def _settle(config: WorkbenchConfig, name: str, rows: list[Any], via: str | None
         with conn:
             if via is None:
                 conn.executemany(
-                    "update inbox set delivered_at=null, delivered_via=null where id=? and delivered_via='claimed'",
+                    "update inbox set delivered_at=null, delivered_via=null where id=? and delivered_via in ('claimed', 'injecting')",
                     [(row["id"],) for row in rows],
                 )
                 return
@@ -720,6 +759,48 @@ def _settle(config: WorkbenchConfig, name: str, rows: list[Any], via: str | None
                 "insert into crew_members(name, host, chain_id, depth) values(?, '', ?, ?) on conflict(name) do update set "
                 "chain_id=excluded.chain_id, depth=excluded.depth",
                 (name, deepest["chain_id"], deepest["depth"]),
+            )
+    finally:
+        conn.close()
+
+
+def _inject_claimed(
+    config: WorkbenchConfig, host: _Host, member: dict[str, Any], rows: list[Any], text: str, run_id: str | None
+) -> tuple[bool, str]:
+    """Inject claimed rows: released when the inject fails or raises, and once it succeeded, settled with retries."""
+    try:
+        ok, why = host.inject(member, text, run_id=run_id)
+    except BaseException:
+        _settle(config, member["name"], rows, None)
+        raise
+    if not ok:
+        _settle(config, member["name"], rows, None)
+        return False, why
+    for attempt in range(SETTLE_TRIES):
+        try:
+            _settle(config, member["name"], rows, f"inject:{host.kind}")
+            break
+        except sqlite3.Error:
+            if attempt == SETTLE_TRIES - 1:
+                raise
+            time.sleep(POLL_S)
+    return True, why
+
+
+def _unconfirmed(config: WorkbenchConfig, st: dict[str, Any], name: str) -> None:
+    """Alert on messages left `injecting` past CLAIM_STALE_S: the session may have them, so they are never sent again."""
+    now = int(time.time())
+    conn = _open(config)
+    try:
+        with conn:
+            stale = conn.execute(
+                "update inbox set delivered_via='inject_unconfirmed' where member=? and delivered_via='injecting' and delivered_at<?",
+                (name, now - CLAIM_STALE_S),
+            ).rowcount
+        if stale:
+            cues._alert(
+                conn, st, f"crew_unconfirmed:{name}",
+                f"{stale} inbox message(s) for crew member {name} were injected but never confirmed; they are not sent again", now,
             )
     finally:
         conn.close()
@@ -754,6 +835,7 @@ def tick(config: WorkbenchConfig | None = None) -> dict[str, Any]:
             host = sink(config, member, st)
             state = host.state(member)
             report["observed"][name] = state
+            _unconfirmed(config, st, name)
             if _paused(config, name):
                 report["paused"].append(name)
                 continue
@@ -802,15 +884,10 @@ def _restart(
 
 
 def _hand_inbox(config: WorkbenchConfig, host: _Host, member: dict[str, Any], report: dict[str, Any]) -> None:
-    claimed = _claim(config, member["name"])
+    claimed = _claim(config, member["name"], mark="injecting", max_chars=TEXT_MAX_CHARS)
     if not claimed:
         return
-    try:
-        ok, why = host.inject(member, inbox_text(member["name"], claimed), run_id=None)
-    except BaseException:
-        _settle(config, member["name"], claimed, None)
-        raise
-    _settle(config, member["name"], claimed, f"inject:{host.kind}" if ok else None)
+    ok, why = _inject_claimed(config, host, member, claimed, inbox_text(member["name"], claimed), None)
     if ok:
         report["delivered"].append(member["name"])
     else:
@@ -834,24 +911,30 @@ def stop(
 ) -> dict[str, Any]:
     """SIGTERM a running cue run's process group, SIGKILL it after grace_s, and end its item cancelled.
 
-    A caller that is a run, a crew member or unattended may stop only a run it or its chain started.
+    A cue run or an unattended caller may stop only a run it or its chain started; a crew member only a run in
+    the chain it was last woken in. A run the reaper finished during the grace is left as it ended.
     """
     from . import selfcue
 
     config = config or default_config()
     env = dict(os.environ) if env is None else env
-    if any(env.get(key) for key in (cues.RUN_ENV["run_id"], MEMBER_ENV)) or env.get("AGENT_WORKBENCH_UNATTENDED") == "1":
+    if env.get(cues.RUN_ENV["run_id"]) or (env.get("AGENT_WORKBENCH_UNATTENDED") == "1" and not env.get(MEMBER_ENV)):
         selfcue._check_owner(
             config, "select c.created_by, q.chain_id from runs r join queue q on q.id=r.queue_id join cues c on c.id=q.cue_id "
             "where r.run_key=?", run_id, f"run {run_id}", env,
         )
-    conn = cues._open(config)
+    conn = _open(config)
     try:
+        if env.get(MEMBER_ENV) and not env.get(cues.RUN_ENV["run_id"]):
+            _member_owns(conn, config, env, str(run_id))
         rows = conn.execute("select * from runs where run_key=? and status='running'", (str(run_id),)).fetchall()
         if not rows:
             raise CrewError(f"no running run {run_id}")
         run = dict(rows[0])
         signalled = bool(run["pid"]) and cues._kill_group(run["pid"], cues._marker(cues.run_base(config, rows[0])), grace_s)
+        still = conn.execute("select status from runs where id=?", (run["id"],)).fetchall()[0][0]
+        if still != "running":
+            return {"run_id": run["run_key"], "signalled": signalled, "status": still}
         status = cues._finish(
             conn, config, cues.settings(config), run["id"], int(time.time()), status="failed",
             detail=f"killed by crew stop after {grace_s:g}s grace",
@@ -859,6 +942,19 @@ def stop(
         return {"run_id": run["run_key"], "signalled": signalled, "status": status}
     finally:
         conn.close()
+
+
+def _member_owns(conn: Any, config: WorkbenchConfig, env: dict[str, str], run_key: str) -> None:
+    """Raise CrewError unless the run's chain is the one the calling crew member was last woken in."""
+    with conn:
+        who = _caller(conn, config, env)
+    rows = conn.execute(
+        "select q.chain_id from runs r join queue q on q.id=r.queue_id where r.run_key=?", (run_key,)
+    ).fetchall()
+    if not rows:
+        raise CrewError(f"no run {run_key}")
+    if not rows[0]["chain_id"] or rows[0]["chain_id"] != who["chain_id"]:
+        raise CrewError(f"run {run_key} is not in {who['created_by']}'s chain; a human can stop it with cue kill")
 
 
 def shutdown(config: WorkbenchConfig | None = None, grace_s: float = SHUTDOWN_GRACE_S) -> dict[str, Any]:
