@@ -524,6 +524,8 @@ def guard_ready(config: WorkbenchConfig | None = None, *, claude: str | None = N
     if probe.get("claude") != binary:
         return False, f"hook probe ran {probe.get('claude')!r}, the run would launch {binary!r}; probe that binary"
     version = engine_version(claude)
+    if not version:
+        return False, f"cannot read {binary} --version; an approval could not be bound to the engine"
     if probe.get("claude_version") != version:
         return False, f"hook probe ran on claude {probe.get('claude_version')!r}, installed is {version!r}; probe again"
     if not probe.get("loads_under_p"):
@@ -790,6 +792,8 @@ def approved_resume(
         if not ready:
             return {"ok": False, "ask_id": ask_id, "reason": reason}
     engine = engine_version(claude)
+    if not engine:
+        return {"ok": False, "ask_id": ask_id, "reason": "cannot read claude --version to bind the approval"}
     # The approval binds to what this launch runs under, whatever the caller's copy of the action says.
     action = {**action, "profile": str(profile.get("name", "")), "profile_version": profile_version(profile),
               "engine": engine}
@@ -973,6 +977,8 @@ DESTRUCTIVE_PATTERNS = (
     ("destructive:kubectl-delete", re.compile(rf"\bkubectl\b{_SEGMENT}\sdelete\b")),
     ("destructive:terraform-destroy", re.compile(rf"\bterraform\b{_SEGMENT}\sdestroy\b")),
 )
+# Git reads config, hooks and aliases included, from these as well as from -c.
+GIT_CONFIG_ENV = re.compile(r"\bGIT_CONFIG_(PARAMETERS|COUNT|GLOBAL|SYSTEM|KEY_\w+|VALUE_\w+)\b")
 DROP_TABLE = re.compile(r"\bdrop\s+table\b", re.IGNORECASE)
 SHELL_KEYWORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "case", "esac", "!", "{", "}", "time"}
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
@@ -998,6 +1004,8 @@ def destructive_rule(command: str, cwd: str, home: str | None = None) -> str | N
     for rule, pattern in DESTRUCTIVE_PATTERNS:
         if pattern.search(command):
             return rule
+    if GIT_CONFIG_ENV.search(command):
+        return "destructive:git-config-env"
     # SQL comments can split the keywords: DROP/**/TABLE.
     if DROP_TABLE.search(re.sub(r"/\*.*?\*/", " ", command, flags=re.S)) or DROP_TABLE.search(
         re.sub(r"--[^\n]*", " ", re.sub(r"/\*.*?\*/", " ", command, flags=re.S))
@@ -1013,7 +1021,7 @@ def destructive_rule(command: str, cwd: str, home: str | None = None) -> str | N
 
 def _commands(command: str, depth: int = 0) -> list[list[str]]:
     """Each simple command's words with wrappers, keywords and assignments removed; `sh -c`, eval and find -exec nest."""
-    text = command.replace("$(", " ( ").replace("`", " ; ")
+    text, inner = _substitutions(command)
     lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     try:
@@ -1029,7 +1037,39 @@ def _commands(command: str, depth: int = 0) -> list[list[str]]:
             current = []
         else:
             current.append(token)
+    if depth <= 4:
+        for script in inner:
+            found.extend(_commands(script, depth + 1))
     return found
+
+
+def _substitutions(command: str) -> tuple[str, list[str]]:
+    """command with each $(...), `...`, <(...) and >(...) replaced by a "$" word, and the scripts they held.
+
+    The "$" word stands for output not known before it runs, so in command position it is an unknown command.
+    """
+    outer: list[str] = []
+    inner: list[str] = []
+    i = 0
+    while i < len(command):
+        if command[i] == "`":
+            end = command.find("`", i + 1)
+            end = len(command) if end < 0 else end
+            inner.append(command[i + 1:end])
+            outer.append("$")
+            i = end + 1
+        elif command[i] in "$<>" and command[i + 1:i + 2] == "(":
+            level, j = 1, i + 2
+            while j < len(command) and level:
+                level += {"(": 1, ")": -1}.get(command[j], 0)
+                j += 1
+            inner.append(command[i + 2:j - 1] if not level else command[i + 2:])
+            outer.append("$")
+            i = j
+        else:
+            outer.append(command[i])
+            i += 1
+    return "".join(outer), inner
 
 
 def _unwrap(words: list[str], depth: int) -> list[list[str]]:
@@ -1127,10 +1167,14 @@ def _destructive_words(words: list[str], base: str, home: str, depth: int = 0) -
         aliases = {}
         while args and args[0].startswith("-"):
             option = args.pop(0)
+            if option.startswith("--config-env"):
+                return "destructive:git-config-env"
             if option == "-c" and args:
                 key, _, value = args[0].partition("=")
                 if key.casefold() == "core.hookspath":
                     return "destructive:no-verify"
+                if key.casefold() == "include.path" or re.fullmatch(r"includeif\..*\.path", key.casefold()):
+                    return "destructive:git-config-env"
                 if key.casefold().startswith("alias."):
                     aliases[key[len("alias."):].casefold()] = value
             if option in ("-C", "-c", "--git-dir", "--work-tree", "--namespace") and args:

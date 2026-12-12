@@ -1015,6 +1015,60 @@ class SecondReviewFixTest(UnattendedCase):
         self.assertEqual(self._rows("asks_pending")[-1]["rule"], "gate:error")
 
 
+class GapFixTest(UnattendedCase):
+    # An approval bound to an unreadable engine version binds to nothing.
+    def test_guard_ready_refuses_an_engine_with_no_version(self) -> None:
+        self._ready()
+        silent = self.root / "silentbin" / "claude"
+        silent.parent.mkdir()
+        silent.write_text("#!/bin/sh\nexit 0\n")
+        silent.chmod(0o755)
+        (self.state / unattended.PROBE_FILE).write_text(json.dumps(
+            {"claude": os.path.realpath(silent), "claude_version": "", "loads_under_p": True}
+        ))
+        ready, reason = unattended.guard_ready(self.config, claude=str(silent))
+        self.assertFalse(ready)
+        self.assertIn("--version", reason)
+
+    def test_resume_refuses_an_engine_with_no_version(self) -> None:
+        self._ready()
+        action = dict(_bound("npm publish"), engine="")
+        ask_id = unattended.file_ask("Bash: npm publish", "why", "skip", unattended.approval_hash(action), action=action,
+                                     config=self.config)
+        unattended.answer_ask(ask_id, True, self.config)
+        with mock.patch.object(unattended, "guard_ready", return_value=(True, "ok")), \
+                mock.patch.object(unattended, "engine_version", return_value=""):
+            result = unattended.approved_resume(ask_id, action, _profile(), model=None, session_id=SID, base_env={},
+                                                run_id="r", cue_id=None, chain_id=None, target_dir=self.project,
+                                                config=self.config)
+        self.assertFalse(result["ok"])
+        self.assertEqual(unattended.get_ask(ask_id, self.config)["status"], "approved")
+
+    def test_a_substituted_command_word_is_unknown(self) -> None:
+        for command in ("$(echo rm) -rf /", "`echo rm` -rf /", '"$(echo rm)" -rf /', "<(echo rm) -rf /", ">(cat) x"):
+            with self.subTest(command=command):
+                self.assertEqual(unattended.destructive_rule(command, "/work/proj", "/home/someone"),
+                                 "destructive:unknown-command")
+        for command in ("echo $(a) $(b)", "echo $(dirname $(pwd)) $(date)", "diff <(ls a) <(ls b)",
+                        "x=$(date); echo $x", "echo `date`", "echo $((1+2))"):
+            with self.subTest(command=command):
+                self.assertIsNone(unattended.destructive_rule(command, "/work/proj", "/home/someone"))
+        self.assertIsNotNone(unattended.destructive_rule('echo "$(rm -rf /)"', "/work/proj", "/home/someone"))
+
+    def test_git_config_from_the_environment_is_refused(self) -> None:
+        for command in (
+            "GIT_CONFIG_PARAMETERS=\"'core.hookspath'='/dev/null'\" git commit -m x",
+            "env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/x git commit -m y",
+            "GIT_CONFIG_GLOBAL=/tmp/c git commit -m x", "export GIT_CONFIG_SYSTEM=/tmp/c; git commit -m x",
+            "git --config-env=core.hooksPath=HOOKS commit -m x", "git -c include.path=/tmp/c commit -m x",
+            "git -c includeIf.gitdir:/w/.path=/tmp/c commit -m x",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(unattended.destructive_rule(command, "/work/proj", "/home/someone"),
+                                 "destructive:git-config-env")
+        self.assertIsNone(unattended.destructive_rule("git -c user.name=x commit -m y", "/work/proj", "/home/someone"))
+
+
 class DispatcherContractTest(UnattendedCase):
     def test_guard_ready_checks_the_binary_that_will_launch(self) -> None:
         self._ready()
