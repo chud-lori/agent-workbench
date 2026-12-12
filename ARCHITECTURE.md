@@ -48,7 +48,7 @@ capabilities: a searchable code/product index, a persistent cross-tool memory
         |  knowledge.py    doc search, brief_task, brain health, stores |
         |  graph.py        note links from inline refs (read-only)      |
         |  graph_server.py graph HTML export, shared page assets        |
-        |  bench_server.py loopback read-only console (web/, web/bench/)|
+        |  bench_server.py loopback operator console (web/, web/bench/)|
         |  cues.py         cue dispatcher: queue, runs, upkeep, kill switch|
         |  scanners.py     doctor: secrets/MCP/permissions/stale docs   |
         |  work_sources.py sidecar connector health (no secrets)        |
@@ -440,3 +440,34 @@ other process exists.
 | Run writes | `harness/hooks/run-writes.sh` exits at once outside a cue run. Inside one, `PostToolUse` on an edit records the file; around a Bash call, `PreToolUse` snapshots every watched local ref and `PostToolUse` records each ref that moved, whatever git command moved it. Keyed by `AGENT_WORKBENCH_RUN_ID` as text, matched to `runs.run_key` when that column exists, else to `runs.id` |
 | Failures | wait `min(interval * 2^failures, 6 h)` with ±10% jitter, never under `Retry-After`, and every wait is capped at 6 h. A command's exit 75 counts as a failure. A watch that raises anything unexpected is marked failed and the pass goes on; a `TimeoutError` still propagates. 5 in a row make the watch `unreadable`, raise an alert and list it under `needs_you`. A gh item expires 7 days after its `closed_at`, recomputed on every 200, so a reopened item stops expiring |
 | CLI and readers | `cue watch add\|list\|rm\|metrics`, `cue changes`, `cue change-emit`, `cue change-ack --outcome acted\|noop`. `list_watches`, `change_list` and `watch_metrics` (`wake_precision`) are read-only, return plain dicts, and redact the source, item key, params, URL and errors |
+
+## 10. Bench: self-started work and writes
+
+`bench_crew.py` serves the Overview, Cues, Crew, Asks and Watches pages. It reads through
+`cues.list_cues`, `cues.queue_view`, `cues.list_runs`, `ledger.session_states`,
+`guards.guard_report` and the `note_due` table, and opens any store it queries itself with
+`mode=ro`; a test fails if a read opens SQLite any other way. Asks and watches are reached
+through a narrow contract, so a workbench without those modules shows "not installed":
+
+| Module | Read | Write |
+|---|---|---|
+| `agent_workbench.asks` | `list_asks(config, tab=, limit=)` → `{available, items}`, read once per tab | `answer(id, text, by=, via=, approve=, config=)`; `AskError` becomes 409 |
+| `agent_workbench.watches` | `list_watches(config)` → `{available, items}`, `watch_metrics(config)` → dict | none |
+
+Until the asks module exists, guard asks come from the unattended guard's `asks_pending`
+table and are answered with `unattended.answer_ask`. A row with an `approval_hash` is a guard
+ask and is answered with `approve=True|False`. Rows reach the page through `bench_crew.scrub`:
+`approval_hash` and `dedupe_key` dropped, each `*_json` field replaced by a redacted summary
+in which values under secret-named keys, or after a secret-named flag, are masked.
+
+`bench_actions.py` holds the writes. The handler checks, in order: `Host`, session cookie,
+`Origin`, the `X-Bench-CSRF` token, a JSON content type and a body of at most 16 KB; a body
+that does not arrive within the handler's timeout gets 408. `bench_actions.run` then writes
+a `bench_audit` row (`.state/bench-audit.sqlite`, 0600, append-only: the bench never deletes)
+with result `attempted`, checks the body is an object nested at most 8 deep, runs the action
+and updates the row with `done`, `refused: …` or `failed: …`. Any unexpected exception is a
+500 with its row. If the attempt row cannot be written, every action but stop is refused;
+stop runs anyway, because stopping is the safe direction. `actor` is `bench` until remote
+access adds identities. Each attempt is also one `guard_events` row with hook `bench` and
+rule `bench:<action>`, with no session id, because `guard_report` lists a session id it never
+saw register as unguarded. On a tailnet bind the remote gate refuses every `POST` but `/mcp`, so writes are loopback only.

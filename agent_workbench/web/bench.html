@@ -6,6 +6,7 @@
 <meta name="color-scheme" content="light dark">
 <title>Bench</title>
 <link rel="icon" href="data:,">
+<!--session-->
 <link rel="stylesheet" href="/app.css">
 <script type="module" src="/bench/main.js"></script>
 </head>
@@ -16,21 +17,19 @@
     <ul id="b-nav"></ul>
   </nav>
   <p id="b-updated" class="updated" aria-live="polite"><span id="b-updated-text">Loading…</span> <span id="b-updated-age" aria-hidden="true"></span></p>
+  <button id="b-stop" type="button" class="stop" title="Pauses every cue and stops running self-started work. Works even on a read-only bench.">Stop all self-started work</button>
   <button id="b-theme" type="button">Theme: system</button>
 </header>
 <main id="b-main">
-  <section id="page-overview" class="page" hidden aria-labelledby="b-overview-title">
-    <h1 id="b-overview-title">Overview</h1>
-    <p class="empty">Not built yet. Overview will list what is waiting on you: open asks, failed runs, reminders that are due. Until then, start from <a href="#/brain">Brain</a> or <a href="#/health">Brain health</a>.</p>
-  </section>
+  <section id="page-overview" class="page" hidden aria-labelledby="b-overview-title"></section>
+  <section id="page-cues" class="page" hidden aria-labelledby="b-cues-title"></section>
+  <section id="page-crew" class="page" hidden aria-labelledby="b-crew-title"></section>
+  <section id="page-asks" class="page" hidden aria-labelledby="b-asks-title"></section>
+  <section id="page-watches" class="page" hidden aria-labelledby="b-watches-title"></section>
   <section id="page-brain" class="page" hidden aria-labelledby="b-brain-title"></section>
   <section id="page-health" class="page" hidden aria-labelledby="b-health-title"></section>
   <section id="page-graph" class="page graph-page" hidden aria-label="Graph">
 <!--graph-->
-  </section>
-  <section id="page-later" class="page" hidden aria-labelledby="b-later-title">
-    <h1 id="b-later-title"></h1>
-    <p id="b-later-text" class="empty"></p>
   </section>
 </main>
 <p class="keys">Keys: <kbd>g</kbd> then a page letter to switch, <kbd>/</kbd> search, <kbd>j</kbd> <kbd>k</kbd> move, <kbd>Enter</kbd> open, <kbd>Esc</kbd> back.</p>

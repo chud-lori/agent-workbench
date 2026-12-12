@@ -2,37 +2,28 @@ import { el, link, clockTime } from './ui.js';
 import * as brain from './brain.js';
 import * as health from './health.js';
 import * as graph from './graph.js';
+import * as overview from './overview.js';
+import * as cues from './cues.js';
+import * as crew from './crew.js';
+import * as asks from './asks.js';
+import * as watches from './watches.js';
 
 const POLL_MS = 30000;
+const TICK_MS = 5000;
 const AGE_TICK_MS = 5000;
 const CHORD_MS = 1500;
 const THEMES = ['system', 'light', 'dark'];
 
-const overview = { show() { status.idle(); } };
-
-function later(what) {
-  return {
-    show() {
-      document.getElementById('b-later-title').textContent = PAGES[what].label;
-      document.getElementById('b-later-text').textContent = PAGES[what].later;
-      status.idle();
-    },
-  };
-}
-
 const PAGES = {
   overview: { label: 'Overview', key: 'o', section: 'page-overview', page: overview },
+  cues: { label: 'Cues', key: 'c', section: 'page-cues', page: cues },
+  crew: { label: 'Crew', key: 'r', section: 'page-crew', page: crew },
+  asks: { label: 'Asks', key: 'a', section: 'page-asks', page: asks },
+  watches: { label: 'Watches', key: 'w', section: 'page-watches', page: watches },
   brain: { label: 'Brain', key: 'b', section: 'page-brain', page: brain },
   health: { label: 'Brain health', key: 'h', section: 'page-health', page: health },
   graph: { label: 'Graph', key: 'g', section: 'page-graph', page: graph },
-  cues: { label: 'Cues', key: 'c', later: 'Not built yet. Cues will show what agents scheduled for themselves, why, and what happened when each ran.' },
-  crew: { label: 'Crew', key: 'r', later: 'Not built yet. Crew will show each agent session: working, waiting at a prompt, or idle, and what it holds.' },
-  asks: { label: 'Asks', key: 'a', later: 'Not built yet. Asks will list questions agents put to you or to each other, and what happens if nobody answers.' },
-  watches: { label: 'Watches', key: 'w', later: 'Not built yet. Watches will list the sources agents keep an eye on and what changed in them.' },
 };
-for (const name of Object.keys(PAGES)) {
-  if (PAGES[name].later) Object.assign(PAGES[name], { section: 'page-later', page: later(name) });
-}
 const BY_KEY = Object.fromEntries(Object.entries(PAGES).map(([name, page]) => [page.key, name]));
 
 // The "updated HH:MM (N s ago)" line: amber, and saying why in words, when stale or failing.
@@ -53,20 +44,10 @@ const status = {
     this.live = true;
     this.paint();
   },
-  idle() {
-    this.live = false;
-    this.paint();
-  },
   paint() {
     const line = document.getElementById('b-updated');
     const text = document.getElementById('b-updated-text');
     const age = document.getElementById('b-updated-age');
-    if (!this.live) {
-      line.classList.remove('stale');
-      text.textContent = 'Nothing on this page updates yet';
-      age.textContent = '';
-      return;
-    }
     const seconds = this.lastOk === null ? null : Math.round((Date.now() - this.lastOk) / 1000);
     const stale = this.error !== null || seconds === null || seconds > this.staleAfter;
     line.classList.toggle('stale', stale);
@@ -104,12 +85,32 @@ function navigate() {
   current = { name: target.name, entry };
   status.lastOk = null;
   status.error = null;
+  polledAt = Date.now();
   entry.page.show(document.getElementById(entry.section), target, status);
 }
 
-function poll() {
+let polledAt = 0;
+
+// Overview polls every 15 s, other pages every 30 s, and nothing polls while the tab is hidden.
+function poll(force) {
   if (document.hidden || !current || !current.entry.page.refresh) return;
+  if (force !== true && Date.now() - polledAt < (current.entry.page.pollMs || POLL_MS) - TICK_MS / 2) return;
+  polledAt = Date.now();
   current.entry.page.refresh(status);
+}
+
+async function stopAll(button) {
+  if (!window.confirm('Stop all self-started work? Every cue pauses and running self-started work is stopped. Resuming needs a bench started with --allow-writes, or run_cli.py cue resume.')) return;
+  button.disabled = true;
+  try {
+    const data = await overview.stopAll();
+    const stopped = data.result.killed.length;
+    window.alert('Stopped. ' + stopped + ' running item(s) were ended.' + (data.warning ? ' Warning: ' + data.warning + '.' : ''));
+  } catch (error) {
+    window.alert('The stop was refused: ' + error.message + '. From a shell, run_cli.py cue pause --hard does the same.');
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function applyTheme(theme) {
@@ -175,7 +176,6 @@ function start() {
     const anchor = link('#/' + name, page.label);
     anchor.dataset.page = name;
     anchor.title = 'Keys: g then ' + page.key;
-    if (page.later) anchor.append(el('small', ' (not built yet)'));
     item.append(anchor);
     nav.append(item);
   }
@@ -188,8 +188,10 @@ function start() {
   });
   window.addEventListener('hashchange', navigate);
   document.addEventListener('keydown', onKey);
-  document.addEventListener('visibilitychange', poll);
-  setInterval(poll, POLL_MS);
+  document.addEventListener('visibilitychange', () => poll(true));
+  setInterval(poll, TICK_MS);
+  const stop = document.getElementById('b-stop');
+  stop.addEventListener('click', () => stopAll(stop));
   setInterval(() => status.live && status.paint(), AGE_TICK_MS);
   navigate();
 }
