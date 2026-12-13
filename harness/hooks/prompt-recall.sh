@@ -22,6 +22,11 @@ read_hook_input
 # Due reminders come first and ignore the prompt text: one indexed query, at most 10 lines.
 python3 "$WORKBENCH/run_cli.py" reminders-brief 2>>"$HOOK_ERROR_LOG" || true
 
+# A crew member's held messages (server mode); a session that is no member skips the python start.
+if [ -n "${AGENT_WORKBENCH_MEMBER:-}" ] || [ -f "${AGENT_WORKBENCH_STATE_DIR:-$WORKBENCH/.state}/crew/members.json" ]; then
+    printf '%s' "$HOOK_PAYLOAD" | python3 "$WORKBENCH/run_cli.py" crew deliver --via UserPromptSubmit 2>>"$HOOK_ERROR_LOG" || true
+fi
+
 # Answers to asks this session filed, each shown once; no crew store means no asks, so no Python start.
 # asks.brief alone, not the CLI: it reads mode=ro and imports no more than it needs, on every turn.
 if [ -n "$HOOK_SESSION_ID" ] && [ -f "${AGENT_WORKBENCH_STATE_DIR:-$WORKBENCH/.state}/crew.sqlite" ]; then

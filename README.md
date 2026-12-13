@@ -283,6 +283,13 @@ python3 run_cli.py ask answer 13 --approve    # a guard ask: type 13 back to app
 - Over MCP, `ask_answer` is for the declared crew member the ask names, taken from the server's `AGENT_WORKBENCH_MEMBER`, or for relaying chat. A relayed chat answer stays `unconfirmed` until a human confirms it, and a member's answer is shown as `answered by member <name>`.
 - How far a human-only answer holds: the only hard boundary is the sandbox's `denyWrite` on `.state/` in unattended runs. In an interactive session any process of yours can write `.state/crew.sqlite`, so the terminal check, the typed-back id, the bench's in-memory secret and the guard's `ask answer` deny stop an agent's mistake, not a determined one; a pty passes the terminal check.
 
+## Crew hosts (server mode only)
+
+A lead and its members run as long-lived `claude --bg` sessions or tmux windows, declared in `.state/crew/members.json` (ARCHITECTURE.md section 12). Each member is launched with its profile's permission mode, tool lists and Bash sandbox. The `-p` only limits (`max_turns`, `max_budget_usd`) do not apply to a member.
+
+- The members of one crew are one user's agents, so they are one trust domain. Inbox addressing stops accidental cross-delivery; it is not a boundary, and one member can read another's inbox through `crew deliver`. These checks stop accidents, not a determined member. The sandbox's `denyWrite` on `.state/` does hold: a member's shell cannot write `crew.sqlite`.
+- A wake from a cue run whose source is external waits for a human as an ask, as a held cue does.
+
 ## Optional: connector sidecar
 
 [work-mcp](https://github.com/chud-lori/work-mcp) is a companion project holding Slack and Google Workspace connector MCPs. Agent Workbench does not need it: `work_sources_status` simply reports whether it is present and healthy. The separation is deliberate, so connector credentials never live in (or flow through) this project.
