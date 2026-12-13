@@ -753,6 +753,30 @@ class ApprovedResumeTests(CueTestCase):
         self.assertIn(f"approved ask {ask_id} did not resume", run["output_tail"])
         self.assertFalse((self.target / "env.json").exists())
 
+    def test_a_run_binds_its_guard_asks_to_the_claude_it_launches(self) -> None:
+        cue = self.add()
+        run_id = cues.tick(self.config, self.due_now(cue["id"]))["started"][0]
+        self.wait_exit(run_id)
+        env = json.loads((self.target / "env.json").read_text())
+        self.assertTrue(env.get("AGENT_WORKBENCH_ENGINE", "").startswith("engine-of:"))
+        self.assertNotEqual(env["AGENT_WORKBENCH_ENGINE"], "engine-of:None")
+
+    def test_an_approval_no_resume_could_take_queues_nothing(self) -> None:
+        cue = self.add()
+        run_id = cues.tick(self.config, self.due_now(cue["id"]))["started"][0]
+        self.wait_exit(run_id)
+        cues.tick(self.config)
+        run_key = self.sql("select run_key from runs where id=?", (run_id,))[0]["run_key"]
+        command = "git log --format=%h,%s"
+        action = {"tool": "Bash", "command": command, "profile": "default", "profile_version": "", "engine": ""}
+        ask_id = asks.file_guard(f"Bash: {command}", "reads history", "do_not_run", unattended.approval_hash(action),
+                                 action=action, rule="pattern:x", cmd_sha256=hashlib.sha256(command.encode()).hexdigest(),
+                                 run_id=run_key, config=self.config)
+        asks.answer(ask_id, None, by="op", via="cli", approve=True, config=self.config)
+        cues.tick(self.config)
+        self.assertEqual(cues.tick(self.config)["started"], [])
+        self.assertEqual((self.resumes, self.sql("select count(*) from queue where origin='ask'")[0][0]), ([], 0))
+
 
 if __name__ == "__main__":
     unittest.main()
