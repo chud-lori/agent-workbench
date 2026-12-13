@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import socketserver
+import stat
 import subprocess
 import sys
 import tempfile
@@ -15,7 +16,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_workbench import bench_server, cues, remote
+from agent_workbench import bench_crew, bench_server, cues, remote
 from agent_workbench.config import WorkbenchConfig
 
 REPO = Path(__file__).resolve().parents[1]
@@ -59,6 +60,21 @@ class _TailnetCase(unittest.TestCase):
     def calls(self) -> list[str]:
         log = self.bin / "calls.log"
         return log.read_text().splitlines() if log.exists() else []
+
+
+class StoreTests(_TailnetCase):
+    def test_remote_first_on_an_empty_state_makes_a_private_crew_store_with_the_cue_tables(self) -> None:
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        remote.audit(self.config, {"decision": "refused", "reason": "not a tailnet peer"})
+        conn = remote._open(self.config)
+        self.addCleanup(conn.close)
+        for name in ("crew.sqlite", "crew.sqlite-wal", "crew.sqlite-shm"):
+            self.assertEqual(stat.S_IMODE((self.state / name).stat().st_mode), 0o600, name)
+        self.assertEqual(remote.crew_result(self.config, ["*"]), {"available": True, "items": []})
+        for path, route in bench_crew.ROUTES.items():
+            with self.subTest(path=path):
+                self.assertEqual(route(self.config, {})[0], 200)
 
 
 class BindTests(_TailnetCase):

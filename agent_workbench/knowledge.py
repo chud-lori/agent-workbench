@@ -771,7 +771,7 @@ def _session_start_block(config: WorkbenchConfig, contexts: list[list[str]] | No
         if len(content) > 140:
             content = content[:140].rstrip() + "..."
         lines.append(f"- [{note.get('kind') or 'note'}#{note.get('id', '?')}] ({note.get('project') or '-'}) {content}")
-    reminders = reminder_brief(config)
+    reminders = reminder_brief(config, session_start=True)
     if reminders:
         lines.append(reminders)
     return "\n".join(lines)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -51,6 +52,18 @@ class ClaimTests(unittest.TestCase):
     def test_no_ledger_means_no_claims_and_no_file(self) -> None:
         self.assertEqual(ledger.open_claims([str(self.file)], MINE, self.config), [])
         self.assertFalse(ledger.ledger_path(self.config).exists())
+
+    def test_the_first_claim_or_health_run_makes_an_owner_only_ledger(self) -> None:
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        for name, write in (
+            ("claim", lambda config: ledger.claim_path(THEIRS, str(self.file), config)),
+            ("health", lambda config: ledger.record_health_run(1, [{"check": "x", "count": 1, "sample_ids": [1]}], config)),
+        ):
+            with self.subTest(first=name):
+                config = WorkbenchConfig(workbench_home=self.base / name)
+                write(config)
+                self.assertEqual(stat.S_IMODE(ledger.ledger_path(config).stat().st_mode), 0o600)
 
     def test_claims_stay_out_of_the_brain(self) -> None:
         ledger.claim_path(THEIRS, str(self.file), self.config)

@@ -148,8 +148,7 @@ def claim_path(session_id: str, path: str, config: WorkbenchConfig | None = None
     """Mark a file as being worked on by this session; each edit refreshes the claim."""
     config = config or default_config()
     now = time.time()
-    config.workbench_home.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(ledger_path(config), timeout=5)
+    conn = _connect(config)
     try:
         with conn:
             conn.execute(CLAIMS_SCHEMA)
@@ -200,8 +199,7 @@ def purge_claims(config: WorkbenchConfig | None = None, now: float | None = None
 def record_health_run(run_at: int, checks: list[dict[str, Any]], config: WorkbenchConfig | None = None) -> None:
     """Keep each check's count and sample so a later reader can draw the trend."""
     config = config or default_config()
-    config.workbench_home.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(ledger_path(config), timeout=5)
+    conn = _connect(config)
     try:
         with conn:
             conn.execute(HEALTH_RUNS_SCHEMA)
@@ -412,9 +410,18 @@ def limit_until(config: WorkbenchConfig | None = None, account: str | None = Non
         conn.close()
 
 
-def _open_sessions(config: WorkbenchConfig) -> sqlite3.Connection:
+def _connect(config: WorkbenchConfig) -> sqlite3.Connection:
+    """ledger.sqlite, owner-only from the moment it exists."""
+    from .unattended import private
+
     config.workbench_home.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(ledger_path(config), timeout=5)
+    private(ledger_path(config))
+    return conn
+
+
+def _open_sessions(config: WorkbenchConfig) -> sqlite3.Connection:
+    conn = _connect(config)
     if conn.execute("pragma journal_mode").fetchall()[0][0] != "wal":
         # The switch needs every reader gone; a reader that stays must not cost the write, so try again next time.
         conn.execute("pragma busy_timeout=1000")
