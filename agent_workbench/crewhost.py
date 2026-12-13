@@ -46,6 +46,13 @@ TEXT_MAX_CHARS = 4000
 # One message, short enough that the inbox header and its source line still fit a delivery under TEXT_MAX_CHARS.
 MESSAGE_MAX_CHARS = 3500
 SETTLE_TRIES = 3
+# Profile keys only `claude -p` can honour; a member is an interactive session, so ARCHITECTURE section 12 lists them as not applied.
+PRINT_ONLY = ("max_turns", "max_budget_usd", "output_format", "timeout_s")
+# Profile keys a member launch applies, or the guard hooks and the crew apply around it.
+MEMBER_APPLIED = (
+    "name", "version", "description", "allowed_tools", "disallowed_tools", "allowed_domains", "mcp_config", "read_only",
+    "permission_mode", "bare", "memory_max", "may_target", "subagents_per_run", "subagents_per_hour", "subagents_per_day",
+)
 CLAIM_STALE_S = 300
 # Environment a member must not inherit: the launcher's own run identity and anything that skips hooks.
 DROPPED_ENV = ("CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_SAFE_MODE")
@@ -71,12 +78,16 @@ create table if not exists crew_members(
   restart_tries integer not null default 0, chain_id text, depth integer);
 create table if not exists inbox(
   id integer primary key, member text not null, text text not null, from_run text, started_by text,
-  created_at integer not null, delivered_at integer, delivered_via text, chain_id text, depth integer not null default 0);
+  created_at integer not null, delivered_at integer, delivered_via text, chain_id text, depth integer not null default 0, ask_id integer);
 create index if not exists inbox_pending on inbox(member, delivered_at);
 """
 
 State = Literal["working", "idle", "at_prompt", "limit", "absent"]
 CrewError = cues.CueError
+
+
+class Unconfirmed(CrewError):
+    """An inject that may have reached the session; its rows stay `injecting`, so they alert and are never resent."""
 
 
 class CrewSink(Protocol):
@@ -177,6 +188,7 @@ def _identity(member: dict[str, Any], profile_name: str) -> dict[str, str]:
         ledger.LAUNCH_ENV["started_by"]: "crew",
         MEMBER_ENV: member["name"],
         "AGENT_WORKBENCH_PROFILE": profile_name,
+        "AGENT_WORKBENCH_UNATTENDED": "1",
     }
 
 
@@ -393,15 +405,17 @@ class BackgroundHost(_Host):
         session_id = self._row(member).get("session_id")
         if not session_id:
             return False, f"no session id recorded for {member['name']}"
-        out = _cli(
-            [self.claude, "--resume", session_id, "--bg", text], env=member_env(member, member["profile"]), cwd=member["cwd"]
-        )
+        argv = launch_argv(self.config, member, [self.claude, "--resume", session_id, "--bg", text])
+        try:
+            out = _cli(argv, env=member_env(member, member["profile"]), cwd=member["cwd"])
+        except subprocess.TimeoutExpired:
+            raise Unconfirmed(f"claude --resume --bg timed out; {member['name']} may have the text") from None
         if out.returncode != 0:
             return False, f"claude --resume --bg refused: {(out.stderr or out.stdout).strip()[:200]}"
         return True, "resumed in the background"
 
     def _start(self, member: dict[str, Any], profile: dict[str, Any]) -> None:
-        argv = [self.claude, member["prompt"], "--bg", "--name", session_name(member), *_model(profile)]
+        argv = launch_argv(self.config, member, [self.claude, member["prompt"], "--bg", "--name", session_name(member)], profile)
         out = _cli(argv, env=member_env(member, member["profile"]), cwd=member["cwd"])
         if out.returncode != 0:
             raise CrewError(f"claude --bg failed for {member['name']}: {(out.stderr or out.stdout).strip()[:200]}")
@@ -440,13 +454,22 @@ class TmuxHost(_Host):
 
     def _inject(self, member: dict[str, Any], text: str, run_id: str | None) -> tuple[bool, str]:
         pane = self._row(member)["handle"]
+        cleared = _cli(["tmux", "send-keys", "-t", pane, "C-u"])
+        if cleared.returncode != 0:
+            return False, f"tmux send-keys failed: {cleared.stderr.strip()[:200]}"
         # A newline would submit early, so the text goes in as one line; tmux confirms nothing.
-        typed = _cli(["tmux", "send-keys", "-t", pane, "-l", " ".join(text.split("\n"))])
+        try:
+            typed = _cli(["tmux", "send-keys", "-t", pane, "-l", " ".join(text.split("\n"))])
+        except subprocess.TimeoutExpired:
+            raise Unconfirmed(f"tmux send-keys timed out; {member['name']} may have the text") from None
         if typed.returncode != 0:
             return False, f"tmux send-keys failed: {typed.stderr.strip()[:200]}"
-        entered = _cli(["tmux", "send-keys", "-t", pane, "Enter"])
+        try:
+            entered = _cli(["tmux", "send-keys", "-t", pane, "Enter"])
+        except subprocess.TimeoutExpired:
+            raise Unconfirmed(f"tmux Enter timed out after the text was typed into {member['name']}") from None
         if entered.returncode != 0:
-            return False, f"tmux send-keys failed: {entered.stderr.strip()[:200]}"
+            raise Unconfirmed(f"tmux Enter failed after the text was typed into {member['name']}: {entered.stderr.strip()[:200]}")
         return True, "typed into the window; tmux gives no delivery confirmation"
 
     def _command(self, member: dict[str, Any], profile: dict[str, Any], argv: list[str]) -> str:
@@ -458,7 +481,9 @@ class TmuxHost(_Host):
 
     def _start(self, member: dict[str, Any], profile: dict[str, Any]) -> None:
         session_id = str(uuid.uuid4())
-        argv = [self.claude, member["prompt"], "--session-id", session_id, "--name", session_name(member), *_model(profile)]
+        argv = launch_argv(
+            self.config, member, [self.claude, member["prompt"], "--session-id", session_id, "--name", session_name(member)], profile
+        )
         command = self._command(member, profile, argv)
         where = member["tmux_session"]
         if _cli(["tmux", "has-session", "-t", where]).returncode == 0:
@@ -476,7 +501,7 @@ class TmuxHost(_Host):
         if self.state(member) != "idle":
             return False, f"{member['name']} is not idle"
         row = self._row(member)
-        argv = [self.claude, "--resume", row["session_id"], "--name", session_name(member), *_model(profile)]
+        argv = launch_argv(self.config, member, [self.claude, "--resume", row["session_id"], "--name", session_name(member)], profile)
         out = _cli(["tmux", "respawn-pane", "-k", "-t", row["handle"], self._command(member, profile, argv)])
         if out.returncode != 0:
             return False, f"tmux respawn-pane failed: {out.stderr.strip()[:200]}"
@@ -488,8 +513,41 @@ def screen_match(screen: str) -> str | None:
     return next((name for name, pattern in SCREEN_PATTERNS.items() if pattern.search(screen or "")), None)
 
 
-def _model(profile: dict[str, Any]) -> list[str]:
-    return ["--model", profile["model"]] if profile.get("model") else []
+def launch_argv(
+    config: WorkbenchConfig, member: dict[str, Any], head: list[str], profile: dict[str, Any] | None = None
+) -> list[str]:
+    """head plus the member profile's limits, as `unattended.build_argv` sets them less the -p only ones.
+
+    CrewError for a profile key a member launch neither applies nor lists in PRINT_ONLY, so none is dropped unseen.
+    """
+    guard = cues._unattended()
+    profile = profile if profile is not None else _profile(config, member)
+    unknown = sorted(set(profile) - set(MEMBER_APPLIED) - set(PRINT_ONLY))
+    if unknown:
+        raise CrewError(f"profile {member['profile']!r} sets {', '.join(unknown)}, which a crew member cannot honour")
+    argv = [
+        *head,
+        "--permission-mode", "dontAsk",
+        "--setting-sources", "user",
+        "--strict-mcp-config",
+        "--settings", json.dumps(guard.run_settings(profile), sort_keys=True),
+    ]
+    if profile.get("mcp_config"):
+        argv += ["--mcp-config", *profile["mcp_config"]]
+    if profile["read_only"]:
+        argv += ["--tools", ",".join(sorted(guard.READ_ONLY_TOOLS | ({"WebFetch"} if guard._fetches(profile) else set())))]
+    disallowed = list(profile.get("disallowed_tools", []))
+    if profile["read_only"]:
+        disallowed += [tool for tool in guard.WRITE_TOOLS if tool not in disallowed]
+    if disallowed:
+        argv += ["--disallowedTools", *disallowed]
+    # Last, because the flag takes every argument up to the next option.
+    argv += ["--allowedTools", *profile["allowed_tools"]]
+    try:
+        guard._check_argv(argv)
+    except ValueError as exc:
+        raise CrewError(str(exc)) from None
+    return argv
 
 
 def sink(config: WorkbenchConfig, member: dict[str, Any], st: dict[str, Any] | None = None) -> _Host:
@@ -546,9 +604,12 @@ def wake(
         return {"member": name, "status": "refused", "reason": f"the text {refused}"}
     env = dict(os.environ) if env is None else env
     try:
-        inbox_id, run_id, chain = _hold(config, member, text, env, started_by)
+        inbox_id, run_id, chain, held = _hold(config, member, text, env, started_by)
     except CrewError as exc:
         return {"member": name, "status": "refused", "reason": str(exc)}
+    if held:
+        ask_id = _file_hold(config, name, inbox_id, text, chain, run_id)
+        return {"member": name, "status": "deferred", "reason": f"held for a human as ask {ask_id}", "inbox_id": inbox_id}
     if _paused(config, name, chain):
         return {"member": name, "status": "deferred", "reason": f"{name} or chain {chain} is paused; the text waits in its inbox", "inbox_id": inbox_id}
     host = sink(config, member, st)
@@ -557,7 +618,10 @@ def wake(
         claimed = _claim(config, name, [inbox_id], mark="injecting")
         if not claimed:
             return {"member": name, "status": "deferred", "reason": "its hooks took the text first", "inbox_id": inbox_id}
-        ok, why = _inject_claimed(config, host, member, claimed, text, run_id)
+        try:
+            ok, why = _inject_claimed(config, host, member, claimed, text, run_id)
+        except Unconfirmed as exc:
+            return {"member": name, "status": "deferred", "reason": f"{exc}; it is not sent again", "inbox_id": inbox_id}
         if ok:
             return {"member": name, "status": "running", "reason": why, "inbox_id": inbox_id}
     else:
@@ -603,8 +667,11 @@ def _caller(conn: Any, config: WorkbenchConfig, env: dict[str, str]) -> dict[str
 
 def _hold(
     config: WorkbenchConfig, member: dict[str, Any], text: str, env: dict[str, str], started_by: str | None
-) -> tuple[int, str | None, str]:
-    """Admit the text under the caller's profile and chain caps and file it in the inbox, in one write transaction."""
+) -> tuple[int, str | None, str, bool]:
+    """Admit the text under the caller's profile and chain caps and file it in the inbox, in one write transaction.
+
+    A run whose source is external, which is a run's default, gets its row held for an ask, as `selfcue` holds its cue.
+    """
     from . import selfcue
 
     now = int(time.time())
@@ -626,15 +693,51 @@ def _hold(
             raise CrewError(f"chain {chain} already sent {sent[0]} crew messages in 24 hours; the limit is {selfcue.CHAIN_PER_DAY}")
         if sent[1]:
             raise CrewError(f"chain {chain} already sent this text to {member['name']}; a repeat would loop")
+        held = who["run_id"] is not None and selfcue._trust(None, who) == "external"
         inbox_id = conn.execute(
-            "insert into inbox(member, text, from_run, started_by, created_at, chain_id, depth) values(?,?,?,?,?,?,?)",
-            (member["name"], text, who["run_id"], _label(started_by), now, chain, depth),
+            "insert into inbox(member, text, from_run, started_by, created_at, chain_id, depth, delivered_at, delivered_via) "
+            "values(?,?,?,?,?,?,?,?,?)",
+            (member["name"], text, who["run_id"], _label(started_by), now, chain, depth, now if held else None,
+             "held" if held else None),
         ).lastrowid
         conn.commit()
-        return inbox_id, who["run_id"], chain
+        return inbox_id, who["run_id"], chain, held
     except BaseException:
         conn.rollback()
         raise
+    finally:
+        conn.close()
+
+
+def _file_hold(config: WorkbenchConfig, name: str, inbox_id: int, text: str, chain: str, run_id: str | None) -> int:
+    """File the ask a held row waits on, after its insert committed; with no answer the row is never delivered."""
+    from .redaction import redact
+
+    guard = cues._unattended()
+    action = {"tool": "crew_wake", "member": name, "inbox_id": inbox_id, "text_sha256": cues._hash(text)}
+    ask_id = guard.file_ask(
+        f"Send crew member {name} this text from run {run_id}? {redact(text)[:300]}",
+        "A run whose source is external asked for this, so whoever wrote that source would be typing into a live session.",
+        "do_not_send", guard.approval_hash(action), action=action, source="crew", run_id=run_id, chain_id=chain,
+        config=config,
+    )
+    _update(config, "update inbox set ask_id=? where id=?", (ask_id, inbox_id))
+    return ask_id
+
+
+def _release_held(config: WorkbenchConfig) -> None:
+    """Make a held row pending once its ask is approved, or close it as `ask_refused` once the ask settles otherwise."""
+    from . import selfcue
+
+    conn = _open(config)
+    try:
+        with conn:
+            for row in conn.execute("select id, ask_id from inbox where delivered_via='held' and ask_id is not null").fetchall():
+                approved = selfcue._approved(conn, row["ask_id"])
+                if approved:
+                    conn.execute("update inbox set delivered_at=null, delivered_via=null where id=?", (row["id"],))
+                elif approved is False:
+                    conn.execute("update inbox set delivered_via='ask_refused' where id=?", (row["id"],))
     finally:
         conn.close()
 
@@ -767,9 +870,11 @@ def _settle(config: WorkbenchConfig, name: str, rows: list[Any], via: str | None
 def _inject_claimed(
     config: WorkbenchConfig, host: _Host, member: dict[str, Any], rows: list[Any], text: str, run_id: str | None
 ) -> tuple[bool, str]:
-    """Inject claimed rows: released when the inject fails or raises, and once it succeeded, settled with retries."""
+    """Inject claimed rows: released when nothing was typed, kept `injecting` when something may have been, settled on success."""
     try:
         ok, why = host.inject(member, text, run_id=run_id)
+    except Unconfirmed:
+        raise
     except BaseException:
         _settle(config, member["name"], rows, None)
         raise
@@ -829,6 +934,10 @@ def tick(config: WorkbenchConfig | None = None) -> dict[str, Any]:
     if st["mode"] != "server":
         return report
     declared, report["errors"] = members(config)
+    try:
+        _release_held(config)
+    except sqlite3.Error as exc:
+        report["errors"].append(f"held wakes: {exc}")
     stale = {row["session_id"] for row in ledger.session_states(config) if row.get("guard_stale")}
     for name, member in declared.items():
         try:
