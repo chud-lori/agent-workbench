@@ -649,6 +649,15 @@ def mark_guard_stale(config: WorkbenchConfig | None = None) -> list[str]:
 # --- Asks ------------------------------------------------------------------------
 
 
+def unresumable(command: str) -> str | None:
+    """Why a one-shot approval of this Bash command could not resume a run, or None when it could."""
+    if "*" in command:
+        return "a command holding '*' would be a wildcard allow rule; it cannot be approved one-shot"
+    if re.search(r"[(),]", command):
+        return "a command holding '(', ')' or ',' would split into several allow rules"
+    return None
+
+
 def approval_hash(action: dict) -> str:
     """sha256 over the canonical JSON of exactly what is approved."""
     canonical = json.dumps(action, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -745,10 +754,9 @@ def approved_resume(
     command = action.get("command")
     if action.get("tool") != "Bash" or not isinstance(command, str) or not command:
         raise ValueError("only a Bash command can be resumed with a one-shot approval")
-    if "*" in command:
-        raise ValueError("a command holding '*' would be a wildcard allow rule; it cannot be approved one-shot")
-    if re.search(r"[(),]", command):
-        raise ValueError("a command holding '(', ')' or ',' would split into several allow rules")
+    refused = unresumable(command)
+    if refused:
+        raise ValueError(refused)
     for check in (lambda: guard_ready(config, claude=claude), lambda: preflight(target_dir, config)):
         ready, reason = check()
         if not ready:

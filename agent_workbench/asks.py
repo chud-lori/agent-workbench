@@ -345,13 +345,16 @@ def file_guard(
 
     if not why_human.strip():
         raise AskError("an ask needs why_human")
-    from .unattended import ACTION_MAX_CHARS
+    from .unattended import ACTION_MAX_CHARS, unresumable
 
     default_action = _default(default_action)
     if default_action == "proceed":
         raise AskError("a guarded action cannot default to proceed")
     # Only a Bash command is kept whole, since a resume must name it; other tool inputs can carry file contents.
     action_json = json.dumps(action, sort_keys=True) if action is not None and action.get("tool") == "Bash" else None
+    # A command no resume could take is not kept, so its approval never queues a resume that cannot start.
+    if action_json is not None and unresumable(str(action.get("command") or "")):
+        action_json = None
     if action_json is not None and len(action_json) > ACTION_MAX_CHARS:
         raise AskError(f"the action is over {ACTION_MAX_CHARS} characters, too long to file as an ask")
     now = int(time.time())

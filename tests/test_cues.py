@@ -62,14 +62,17 @@ def _stub_guard(stub: Path, profiles: dict, denials: dict) -> types.ModuleType:
         "-p", prompt,
     ]
 
-    def launch_env(base, *, run_id, cue_id, chain_id, profile=None, approved_sha256=None):
+    def launch_env(base, *, run_id, cue_id, chain_id, profile=None, approved_sha256=None, engine=None):
         env = {**base, "AGENT_WORKBENCH_UNATTENDED": "1", "AGENT_WORKBENCH_RUN_ID": str(run_id),
                "AGENT_WORKBENCH_STARTED_BY": "cue", "AGENT_WORKBENCH_HOST_KIND": "headless"}
+        if engine:
+            env["AGENT_WORKBENCH_ENGINE"] = engine
         if cue_id is not None:
             env["AGENT_WORKBENCH_CUE_ID"] = str(cue_id)
         return env
 
     module.launch_env = launch_env
+    module.engine_version = lambda claude=None: f"engine-of:{claude}"
     module.run_denials = lambda run_id, config=None: denials.get(run_id, 0)
     module.limit_kind = lambda result: {"error_max_turns": "turns", "error_max_budget_usd": "budget"}.get(str(result.get("subtype")))
     module.record_limit = mock.Mock(return_value=1)

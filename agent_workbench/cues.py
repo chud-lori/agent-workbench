@@ -827,8 +827,10 @@ def _start(
                 if ask_id is not None:
                     prompt = f"{asks.wake(conn, ask_id, item['id'])}\n\n{prompt}"
                 argv = guard.launch_argv(profile, prompt, model=model, session_id=session_id, claude=st["claude"])
+                # Guard asks bind to the claude this run launches, so an approval resumes under the same engine.
                 env = guard.launch_env(
-                    dict(os.environ), run_id=run_key, cue_id=item["cue_id"], chain_id=item["chain_id"], profile=profile
+                    dict(os.environ), run_id=run_key, cue_id=item["cue_id"], chain_id=item["chain_id"], profile=profile,
+                    engine=guard.engine_version(st["claude"]),
                 )
             if "stream-json" not in argv:
                 raise CueError("launch_argv did not ask for stream-json output, so a stuck start could not be seen")
