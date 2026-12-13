@@ -53,7 +53,7 @@ TMP_MAX_AGE_S = 7 * 86400
 OUTPUT_TAIL_CHARS = 2000
 KILL_GRACE_S = 5
 ALERT_TITLE = "agent-workbench cue"
-GUARD_MISSING = "unattended guard not installed (#61)"
+GUARD_MISSING = "unattended guard not installed"
 SERVER_ONLY = "{}: not available in local mode (server mode only)"
 # The unattended guard resolves the claude binary from this when it is not passed one.
 CLAUDE_BIN_ENV = "AGENT_WORKBENCH_CLAUDE_BIN"

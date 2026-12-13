@@ -182,7 +182,7 @@ class DispatchTests(CueTestCase):
         now = self.due_now(cue["id"])
         report = cues.tick(self.config, now)
         self.assertEqual(report["started"], [])
-        self.assertIn("unattended guard not installed (#61)", report["errors"])
+        self.assertIn("unattended guard not installed", report["errors"])
         self.assertEqual([tuple(row) for row in self.sql("select state, wait_reason from queue where cue_id=?", (cue["id"],))], [("waiting", "guard")])
         self.assertEqual(self.sql("select count(*) from runs where mode='headless'")[0][0], 0)
 
