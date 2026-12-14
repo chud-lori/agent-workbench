@@ -170,14 +170,34 @@ def session_name(member: dict[str, Any]) -> str:
     return f"aw-{member['crew']}-{member['name']}"
 
 
-def member_env(member: dict[str, Any], profile_name: str, base: dict[str, str] | None = None) -> dict[str, str]:
+def member_env(
+    config: WorkbenchConfig, member: dict[str, Any], profile_name: str, base: dict[str, str] | None = None
+) -> dict[str, str]:
     """A member's environment: the launcher's minus its own run identity, plus who the member is."""
-    env = {
-        key: value for key, value in (os.environ if base is None else base).items()
+    base = os.environ if base is None else base
+    env = _without_run(base)
+    env.update(_identity(member, profile_name))
+    env.update(_claude_home(config, base))
+    return env
+
+
+def _without_run(base: Any) -> dict[str, str]:
+    """The launcher's environment minus every workbench variable outside KEPT_ENV and anything that skips hooks."""
+    return {
+        key: value for key, value in base.items()
         if key not in DROPPED_ENV and (not key.startswith("AGENT_WORKBENCH_") or key in KEPT_ENV)
     }
-    env.update(_identity(member, profile_name))
-    return env
+
+
+def _claude_home(config: WorkbenchConfig, base: Any) -> dict[str, str]:
+    """`unattended.launch_env`'s rule: the guard was checked in config.claude_home, so a member runs under no other."""
+    config_dir = base.get("CLAUDE_CONFIG_DIR")
+    home = config.claude_home.expanduser().resolve()
+    if config_dir and Path(config_dir).expanduser().resolve() != home:
+        raise CrewError(f"CLAUDE_CONFIG_DIR {config_dir} is not the checked Claude home {config.claude_home}")
+    if not config_dir and home != (Path.home() / ".claude").resolve():
+        return {"CLAUDE_CONFIG_DIR": str(config.claude_home)}
+    return {}
 
 
 def _identity(member: dict[str, Any], profile_name: str) -> dict[str, str]:
@@ -407,7 +427,7 @@ class BackgroundHost(_Host):
             return False, f"no session id recorded for {member['name']}"
         argv = launch_argv(self.config, member, [self.claude, "--resume", session_id, "--bg", text])
         try:
-            out = _cli(argv, env=member_env(member, member["profile"]), cwd=member["cwd"])
+            out = _cli(argv, env=member_env(self.config, member, member["profile"]), cwd=member["cwd"])
         except subprocess.TimeoutExpired:
             raise Unconfirmed(f"claude --resume --bg timed out; {member['name']} may have the text") from None
         if out.returncode != 0:
@@ -416,7 +436,7 @@ class BackgroundHost(_Host):
 
     def _start(self, member: dict[str, Any], profile: dict[str, Any]) -> None:
         argv = launch_argv(self.config, member, [self.claude, member["prompt"], "--bg", "--name", session_name(member)], profile)
-        out = _cli(argv, env=member_env(member, member["profile"]), cwd=member["cwd"])
+        out = _cli(argv, env=member_env(self.config, member, member["profile"]), cwd=member["cwd"])
         if out.returncode != 0:
             raise CrewError(f"claude --bg failed for {member['name']}: {(out.stderr or out.stdout).strip()[:200]}")
         self._started(member, None, None)
@@ -425,10 +445,15 @@ class BackgroundHost(_Host):
         handle = self._row(member).get("handle")
         if not handle:
             return False, f"no background id recorded for {member['name']}"
-        out = _cli([self.claude, "respawn", handle])
+        # `claude respawn` names no flags or environment it keeps, so the member is stopped and launched afresh.
+        out = _cli([self.claude, "stop", handle])
         if out.returncode != 0:
-            return False, f"claude respawn failed: {(out.stderr or out.stdout).strip()[:200]}"
-        return True, "respawned"
+            return False, f"claude stop failed: {(out.stderr or out.stdout).strip()[:200]}"
+        try:
+            self._start(member, profile)
+        except CrewError as exc:
+            return False, f"stopped, then could not start again: {exc}"
+        return True, "stopped and started again under its profile"
 
 
 class TmuxHost(_Host):
@@ -474,8 +499,13 @@ class TmuxHost(_Host):
 
     def _command(self, member: dict[str, Any], profile: dict[str, Any], argv: list[str]) -> str:
         """One shell-quoted command, so every tmux version runs it the same way, with the member's identity set."""
-        identity = {**_identity(member, member["profile"]), **{key: os.environ[key] for key in KEPT_ENV if key in os.environ}}
-        unset = [part for key in DROPPED_ENV for part in ("-u", key)]
+        identity = {
+            **_identity(member, member["profile"]), **{key: os.environ[key] for key in KEPT_ENV if key in os.environ},
+            **_claude_home(self.config, os.environ),
+        }
+        # A tmux server keeps the environment of whoever started it, so a run's identity may sit in every window.
+        workbench = {key for key in os.environ if key.startswith("AGENT_WORKBENCH_")} | set(cues.RUN_ENV.values())
+        unset = [part for key in (*DROPPED_ENV, *sorted(workbench - set(identity))) for part in ("-u", key)]
         capped = cues._memory_capped(argv, profile, self.st)
         return shlex.join(["env", *unset, *(f"{key}={value}" for key, value in identity.items()), *capped])
 
@@ -490,7 +520,7 @@ class TmuxHost(_Host):
             opened = ["tmux", "new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"{where}:", "-n", member["name"]]
         else:
             opened = ["tmux", "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", where, "-n", member["name"]]
-        out = _cli([*opened, "-c", member["cwd"], command])
+        out = _cli([*opened, "-c", member["cwd"], command], env=_without_run(os.environ))
         pane = out.stdout.strip()
         if out.returncode != 0 or not pane.startswith("%"):
             raise CrewError(f"tmux could not open a window for {member['name']}: {out.stderr.strip()[:200]}")
@@ -520,7 +550,9 @@ def launch_argv(
 
     CrewError for a profile key a member launch neither applies nor lists in PRINT_ONLY, so none is dropped unseen.
     """
-    guard = cues._unattended()
+    guard, not_ready = cues._guard(config, head[0])
+    if not_ready:
+        raise CrewError(not_ready)
     profile = profile if profile is not None else _profile(config, member)
     unknown = sorted(set(profile) - set(MEMBER_APPLIED) - set(PRINT_ONLY))
     if unknown:
@@ -609,7 +641,8 @@ def wake(
         return {"member": name, "status": "refused", "reason": str(exc)}
     if held:
         ask_id = _file_hold(config, name, inbox_id, text, chain, run_id)
-        return {"member": name, "status": "deferred", "reason": f"held for a human as ask {ask_id}", "inbox_id": inbox_id}
+        return {"member": name, "status": "deferred", "reason": f"held for a human as ask {ask_id}", "inbox_id": inbox_id,
+                "ask_id": ask_id}
     if _paused(config, name, chain):
         return {"member": name, "status": "deferred", "reason": f"{name} or chain {chain} is paused; the text waits in its inbox", "inbox_id": inbox_id}
     host = sink(config, member, st)
@@ -670,7 +703,7 @@ def _hold(
 ) -> tuple[int, str | None, str, bool]:
     """Admit the text under the caller's profile and chain caps and file it in the inbox, in one write transaction.
 
-    A run whose source is external, which is a run's default, gets its row held for an ask, as `selfcue` holds its cue.
+    A cue run's row is held for an ask, as `selfcue` holds a run's cue: `selfcue._trust` makes every run an external source.
     """
     from . import selfcue
 
@@ -716,8 +749,8 @@ def _file_hold(config: WorkbenchConfig, name: str, inbox_id: int, text: str, cha
     guard = cues._unattended()
     action = {"tool": "crew_wake", "member": name, "inbox_id": inbox_id, "text_sha256": cues._hash(text)}
     ask_id = guard.file_ask(
-        f"Send crew member {name} this text from run {run_id}? {redact(text)[:300]}",
-        "A run whose source is external asked for this, so whoever wrote that source would be typing into a live session.",
+        f"Send crew member {name} this text from run {run_id}?\n\n{redact(text)}",
+        "A cue run asked for this; whatever it read could be typing into a live session.",
         "do_not_send", guard.approval_hash(action), action=action, source="crew", run_id=run_id, chain_id=chain,
         config=config,
     )
@@ -782,9 +815,13 @@ def start(config: WorkbenchConfig, spec: dict[str, Any], prompt: str, env: dict[
         return {"run_id": None, "status": "deferred", "reason": f"{member['name']} is paused; nothing was sent"}
     try:
         host = sink(config, member, st)
-        if host.state(member) == "absent" and not host.ensure(member, _profile(config, member)):
-            return {**refused, "reason": f"member {member['name']} did not come up and is recorded stuck"}
-        return {"run_id": None, **wake(config, member["name"], prompt, started_by=spec.get("started_by"), env=env)}
+        # The wake's admission, caps and hold come first, so nothing is launched for a caller that may not wake it.
+        result = wake(config, member["name"], prompt, started_by=spec.get("started_by"), env=env)
+        if result["status"] != "deferred" or "ask_id" in result or "inbox_id" not in result or host.state(member) != "absent":
+            return {"run_id": None, **result}
+        if not host.ensure(member, _profile(config, member)):
+            return {**refused, "reason": f"member {member['name']} did not come up and is recorded stuck; the text waits in its inbox"}
+        return {"run_id": None, **result, "reason": f"{member['name']} was started; the text waits in its inbox"}
     except (CrewError, OSError, subprocess.SubprocessError) as exc:
         return {"run_id": None, "status": "deferred", "reason": f"{exc}; nothing was sent"}
 
@@ -801,7 +838,7 @@ def deliver(config: WorkbenchConfig | None, session_id: str | None, env: dict[st
     name = member_of(config, env, session_id)
     if name is None or _paused(config, name):
         return ""
-    claimed = _claim(config, name)
+    claimed = _claim(config, name, max_chars=TEXT_MAX_CHARS)
     if not claimed:
         return ""
     _settle(config, name, claimed, via)
@@ -914,7 +951,8 @@ def _unconfirmed(config: WorkbenchConfig, st: dict[str, Any], name: str) -> None
 def inbox_text(name: str, rows: list[Any]) -> str:
     lines = [f"[agent-workbench crew] {len(rows)} message(s) for {name} from the inbox:"]
     for row in rows:
-        source = row["started_by"] or (f"run {row['from_run']}" if row["from_run"] else "the crew")
+        label = f" ({row['started_by']})" if row["started_by"] else ""
+        source = f"run {row['from_run']}{label}" if row["from_run"] else row["started_by"] or "the crew"
         lines.append(f"- from {source}: {row['text']}")
     return "\n".join(lines)
 
@@ -1160,4 +1198,20 @@ def doctor(config: WorkbenchConfig | None = None, system: str | None = None) -> 
             linger = f"unknown ({exc})"
         if linger != "Linger=yes":
             problems.append(f"linger is off ({linger or 'no answer'}), so the crew's user units stop at logout")
+    for name, member in members(config)[0].items():
+        if member["role"] == "lead":
+            problems += _lead_problems(config, name, member)
     return problems
+
+
+def _lead_problems(config: WorkbenchConfig, name: str, member: dict[str, Any]) -> list[str]:
+    """A lead wakes members through the workbench MCP's run_start, since its sandbox denies writes to the state folder."""
+    try:
+        profile = _profile(config, member)
+    except CrewError as exc:
+        return [f"lead {name}: {exc}"]
+    wakes = any(re.fullmatch(r"mcp__[\w-]+__(run_start|\*)", tool) for tool in profile["allowed_tools"])
+    if profile.get("mcp_config") and wakes and "mcp__*" not in profile.get("disallowed_tools", []):
+        return []
+    return [f"lead {name} runs on profile {member['profile']!r}, which has no workbench MCP server with run_start allowed, "
+            "so it cannot wake a member"]

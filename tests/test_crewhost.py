@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import sqlite3
@@ -29,7 +30,7 @@ if args == ["--version"]:
 if args[:1] == ["agents"]:
     print(json.dumps(state["agents"]))
     sys.exit(0)
-env = {k: v for k, v in os.environ.items() if k.startswith("AGENT_WORKBENCH_")}
+env = {k: v for k, v in os.environ.items() if k.startswith("AGENT_WORKBENCH_") or k == "CLAUDE_CONFIG_DIR"}
 with open(state["log"], "a") as handle:
     handle.write(json.dumps({"argv": args, "env": env, "cwd": os.getcwd()}) + "\n")
 if "--bg" in args and "--resume" not in args:
@@ -227,7 +228,7 @@ class BackgroundTests(CrewCase):
         self.assertTrue(all(row["delivered_via"] == "inject:bg" for row in self.inbox()))
         self.assertEqual(crewhost.tick(self.config)["delivered"], [])
 
-    def test_a_guard_stale_member_is_respawned_when_idle(self) -> None:
+    def test_a_guard_stale_member_is_stopped_and_started_again_when_idle(self) -> None:
         session_id = self.agent("done")
         ledger.session_event({"session_id": session_id, "hook_event_name": "Stop"}, self.config)
         conn = sqlite3.connect(ledger.ledger_path(self.config))
@@ -236,9 +237,11 @@ class BackgroundTests(CrewCase):
         conn.close()
         ledger.set_guard_stale([session_id], self.config)
         self.assertEqual(crewhost.tick(self.config)["restarted"], ["lead"])
-        self.assertEqual(self.calls()[-1]["argv"], ["respawn", "b1"])
+        self.assertEqual(self.calls()[-2]["argv"], ["stop", "b1"])
+        self.assertEqual(self.calls()[-1]["argv"][1:4], ["--bg", "--name", "aw-crew-lead"])
+        self.assertIn("--settings", self.calls()[-1]["argv"])
         view = crewhost.crew_view(self.config)["members"][0]
-        self.assertTrue(view["guard_stale"])
+        self.assertFalse(view["guard_stale"])
         self.assertEqual(view["restarts"], 1)
 
     def test_a_run_may_not_wake_a_member_on_another_profile(self) -> None:
@@ -423,6 +426,7 @@ class StatusAndStopTests(CrewCase):
             wind_down.assert_called_once_with(self.config)
 
     def test_doctor_flags_an_old_claude_and_no_linger(self) -> None:
+        self.profiles["default"].update(mcp_config=["mcp.json"], allowed_tools=["Read", "mcp__agent-workbench__run_start"])
         self.stub_state(version="2.1.200 (Claude Code)")
         problems = crewhost.doctor(self.config, system="Darwin")
         self.assertEqual(len(problems), 1)
@@ -578,10 +582,12 @@ class ReviewFixTests(CrewCase):
         self.assertEqual(crewhost.tick(self.config)["restarted"], ["lead"])
         self.agent("working")
         crewhost.wake(self.config, "lead", "urgent work here", env={})
-        self.stub_state(agents=[{**json.loads(self.state_file.read_text())["agents"][0], "state": "done", "sessionId": session_id}])
+        stale = {**json.loads(self.state_file.read_text())["agents"][0], "state": "done", "sessionId": session_id}
+        self.stub_state(agents=[stale])
         report = crewhost.tick(self.config)
         self.assertEqual((report["restarted"], report["delivered"]), ([], ["lead"]))
         for tries, back in ((2, 600), (3, 1200)):
+            self.stub_state(agents=[stale])
             self.sql("update crew_members set restarted_at=restarted_at-? where name='lead'", (back,))
             self.assertEqual(crewhost.tick(self.config)["restarted"], ["lead"])
             self.assertEqual(self.sql("select restart_tries from crew_members where name='lead'")[0][0], tries)
@@ -901,3 +907,118 @@ class ThirdReviewTests(CrewCase):
         self.assertEqual(self.inbox()[0]["delivered_via"], "injecting")
         crewhost.tick(self.config)
         self.assertEqual(len([call for call in self.calls() if "--resume" in call["argv"]]), 0)
+
+
+class FourthReviewTests(CrewCase):
+    fake_run = ReviewFixTests.fake_run
+
+    def test_no_member_is_launched_while_the_guard_is_not_ready(self) -> None:
+        self.guard.guard_ready = lambda config: (False, "hooks missing")
+        for name in ("lead", "dev"):
+            with self.assertRaisesRegex(crewhost.CrewError, "unattended guard not ready: hooks missing"):
+                crewhost.ensure(self.config, name)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual([call for call in self.tmux_calls() if call[0] in ("new-session", "new-window")], [])
+
+    def test_a_member_runs_under_the_checked_claude_home(self) -> None:
+        self.config = dataclasses.replace(self.config, claude_home=self.root / "claude-home")
+        self.assertTrue(crewhost.ensure(self.config, "lead")["ok"])
+        self.assertEqual(self.calls()[0]["env"]["CLAUDE_CONFIG_DIR"], str(self.root / "claude-home"))
+        self.assertTrue(crewhost.ensure(self.config, "dev")["ok"])
+        opened = [call for call in self.tmux_calls() if call[0] in ("new-session", "new-window")][0][-1]
+        self.assertIn(f"CLAUDE_CONFIG_DIR={self.root / 'claude-home'}", opened)
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.root / "elsewhere")}):
+            self.stub_state(agents=[])
+            with self.assertRaisesRegex(crewhost.CrewError, "is not the checked Claude home"):
+                crewhost.sink(self.config, crewhost.members(self.config)[0]["lead"])._start(
+                    crewhost.members(self.config)[0]["lead"], self.profiles["default"])
+
+    def test_the_held_ask_shows_the_whole_message(self) -> None:
+        self.fake_run("rk-long")
+        text = "start with something harmless. " + "filler words here. " * 150 + "then delete the release tags"
+        held = crewhost.wake(self.config, "lead", text, env={"AGENT_WORKBENCH_RUN_ID": "rk-long"})
+        question = self.sql("select question from asks where id=?", (held["ask_id"],))[0][0]
+        self.assertIn("then delete the release tags", question)
+
+    def test_a_tmux_member_inherits_no_run_identity_from_the_launcher(self) -> None:
+        real, envs = crewhost._cli, []
+
+        def cli(argv, env=None, cwd=None):
+            if argv[:2] in (["tmux", "new-session"], ["tmux", "new-window"]):
+                envs.append(env)
+            return real(argv, env=env, cwd=cwd)
+
+        launcher = {"AGENT_WORKBENCH_RUN_ID": "parent-run", "AGENT_WORKBENCH_CUE_ID": "4", "AGENT_WORKBENCH_APPROVED": "x"}
+        with mock.patch.dict(os.environ, launcher), mock.patch.object(crewhost, "_cli", cli):
+            self.assertTrue(crewhost.ensure(self.config, "dev")["ok"])
+        opened = [call for call in self.tmux_calls() if call[0] in ("new-session", "new-window")][0][-1]
+        for key in launcher:
+            self.assertIn(f"-u {key}", opened)
+            self.assertNotIn(key, envs[0])
+        self.assertIn("AGENT_WORKBENCH_MEMBER=dev", opened)
+        self.assertNotIn("-u AGENT_WORKBENCH_MEMBER", opened)
+
+    def test_a_crew_member_gets_its_model_and_role_guidance_from_the_hook(self) -> None:
+        payload = json.dumps({"session_id": "s-guide", "hook_event_name": "SessionStart", "source": "startup",
+                              "model": "claude-opus-5-5"})
+
+        def brief(**extra: str) -> str:
+            env = {**os.environ, "AGENT_WORKBENCH_STATE_DIR": str(self.state), "AGENT_WORKBENCH_UNATTENDED": "1", **extra}
+            return subprocess.run([sys.executable, str(REPO / "run_cli.py"), "guidance-brief"], input=payload,
+                                  capture_output=True, text=True, env=env, timeout=60).stdout
+
+        self.assertEqual(brief(), "")
+        guided = brief(AGENT_WORKBENCH_MEMBER="lead", AGENT_WORKBENCH_ROLE="lead")
+        self.assertIn("Prompting guidance", guided)
+        self.assertIn("Time matters", guided)
+
+    def test_doctor_flags_a_lead_that_cannot_reach_the_workbench_mcp(self) -> None:
+        self.stub_state(version="2.1.341 (Claude Code)")
+        problems = crewhost.doctor(self.config, system="Darwin")
+        self.assertEqual(len(problems), 1)
+        self.assertIn("lead lead runs on profile 'default', which has no workbench MCP server", problems[0])
+        self.profiles["default"].update(mcp_config=["mcp.json"], allowed_tools=["Read", "mcp__agent-workbench__run_start"])
+        self.assertEqual(crewhost.doctor(self.config, system="Darwin"), [])
+        self.profiles["default"]["disallowed_tools"] = ["mcp__*"]
+        self.assertEqual(len(crewhost.doctor(self.config, system="Darwin")), 1)
+
+    def test_run_start_launches_nothing_for_a_caller_that_may_not_wake(self) -> None:
+        self.fake_run("rk-start")
+        held = selfcue.start(self.config, {"cwd": str(self.target), "prompt": "do the release now", "host": "tmux",
+                                           "member": "dev"}, env={"AGENT_WORKBENCH_RUN_ID": "rk-start"})
+        self.assertIn("held for a human", held["reason"])
+        self.write("members.json", {"crew": "crew", "members": [
+            {"name": "lead", "role": "lead", "host": "bg", "cwd": str(self.target)},
+            {"name": "dev", "host": "tmux", "cwd": str(self.target), "profile": "external"},
+        ]})
+        self.profiles["external"] = {**self.profiles["default"]}
+        refused = selfcue.start(self.config, {"cwd": str(self.target), "prompt": "do the release now", "host": "tmux",
+                                              "member": "dev"}, env={"AGENT_WORKBENCH_MEMBER": "lead"})
+        self.assertEqual(refused["status"], "refused")
+        self.assertEqual([call for call in self.tmux_calls() if call[0] in ("new-session", "new-window")], [])
+        started = selfcue.start(self.config, {"cwd": str(self.target), "prompt": "do the release now", "host": "tmux",
+                                              "member": "dev"}, env={})
+        self.assertIn("dev was started; the text waits in its inbox", started["reason"])
+        self.assertEqual(len([call for call in self.tmux_calls() if call[0] in ("new-session", "new-window")]), 1)
+
+    def test_a_run_message_names_the_run_and_its_label(self) -> None:
+        self.agent("working")
+        self.fake_run("rk-label")
+        held = crewhost.wake(self.config, "lead", "post the summary now", started_by="nightly report",
+                             env={"AGENT_WORKBENCH_RUN_ID": "rk-label"})
+        self.settle(held["ask_id"], 1)
+        crewhost.tick(self.config)
+        rows = [row for row in self.inbox() if row["delivered_at"] is None]
+        self.assertIn("- from run rk-label (nightly report): post the summary now", crewhost.inbox_text("lead", rows))
+
+    def test_a_hook_delivery_takes_only_what_fits(self) -> None:
+        session_id = self.agent("working")
+        crewhost.tick(self.config)
+        for i in range(3):
+            crewhost.wake(self.config, "lead", f"part {i} " + "word " * 400, env={})
+        env = {"AGENT_WORKBENCH_MEMBER": "lead"}
+        first = crewhost.deliver(self.config, session_id, env=env)
+        self.assertLessEqual(len(first), crewhost.TEXT_MAX_CHARS)
+        self.assertIn("part 0", first)
+        self.assertNotIn("part 1", first)
+        self.assertIn("part 1", crewhost.deliver(self.config, session_id, env=env))

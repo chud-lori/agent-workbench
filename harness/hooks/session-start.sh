@@ -27,7 +27,7 @@ fi
 
 # --- Model guidance -----------------------------------------------------------
 # The prompting guidance for this session's model, on startup, compact and clear.
-# Silent when AGENT_WORKBENCH_UNATTENDED=1: that run got it via --append-system-prompt.
+# Silent when AGENT_WORKBENCH_UNATTENDED=1 outside a crew member: that run got it via --append-system-prompt.
 python3 "$WORKBENCH/run_cli.py" guidance-brief <<<"$HOOK_PAYLOAD" 2>>"$HOOK_ERROR_LOG" || true
 
 # --- Hook fingerprints --------------------------------------------------------
