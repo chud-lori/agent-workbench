@@ -14,7 +14,7 @@ Each `claude-*.md` file here holds the prompting guidance from one model's page 
 |---|---|---|---|
 | Interactive | all + interactive, plus lead or member when `AGENT_WORKBENCH_ROLE` is set | 900 | SessionStart on startup, compact and clear; PostModelSwitch, except when it restores a model on resume |
 | Subagent | subagent | 400 | SubagentStart, inside the 2,000-char subagent block |
-| Unattended | all + unattended | 2,000 | `model_guidance.unattended_guidance(model)`, to be called by the cue dispatcher (#58) and passed with `claude -p --append-system-prompt`. Nothing calls it yet |
+| Unattended | all + unattended | 2,000 | `model_guidance.unattended_guidance(model)`, which `unattended.launch_argv` passes with `--append-system-prompt` for every cue run |
 
 When `AGENT_WORKBENCH_UNATTENDED=1` is set, the SessionStart hook prints no block. The dispatcher is expected to set it whenever it passes the unattended block, so the run gets one copy.
 

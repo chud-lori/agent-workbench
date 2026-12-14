@@ -78,7 +78,7 @@ def check_bind(address: str) -> str:
     except ValueError:
         parsed = None
     if parsed is None or not parsed.is_loopback:
-        raise ValueError(f"refusing to bind {address}: server mode only (see #64)")
+        raise ValueError(f"refusing to bind {address}: server mode only")
     return str(parsed)
 
 

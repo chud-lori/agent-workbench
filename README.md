@@ -61,7 +61,7 @@ Environment variables with defaults. Nothing is hardcoded to a particular machin
 
 ## MCP tools
 
-Twenty-six tools, each with a CLI twin. The reference below mirrors the `TOOLS` table in `agent_workbench/mcp_server.py`.
+43 tools. The reference below covers the general ones; the tool table in AGENTS.md lists every tool in the `TOOLS` table of `agent_workbench/mcp_server.py`, including the `ask_*`, `cue_*`, `queue_*` and `run_*` tools.
 
 **Task start:**
 
@@ -102,7 +102,7 @@ Twenty-six tools, each with a CLI twin. The reference below mirrors the `TOOLS` 
 - `doctor_report` (CLI `doctor`) - findings from five scans: MCP configs, permission allowlists, secrets on disk, oversized state, stale doc paths
 - `mcp_health` / `work_sources_status` (CLI `mcp-check` / `work-sources`) - MCP config checks / connector sidecar health, with no secrets printed
 
-Six CLI commands have no MCP twin: `cue` (the cue dispatcher; `ask` has the `ask_*` tools), `context` summarises one path, `recall-brief` returns the compact note lines the prompt hook injects, `reminders-brief` returns the lines for due reminders (`--session-start` for the short block), `notify-due` shows a desktop notification for each reminder that fell due since its last run (what `setup.sh --notify` schedules), and `mcp-server` is what the MCP registration runs.
+Many CLI commands have no MCP twin, among them `cue` (the cue dispatcher; `ask` has the `ask_*` tools), `context` summarises one path, `recall-brief` returns the compact note lines the prompt hook injects, `reminders-brief` returns the lines for due reminders (`--session-start` for the short block), `notify-due` shows a desktop notification for each reminder that fell due since its last run (what `setup.sh --notify` schedules), and `mcp-server` is what the MCP registration runs.
 
 ## Hooks (Claude Code)
 
@@ -281,7 +281,7 @@ python3 run_cli.py ask answer 13 --approve    # a guard ask: type 13 back to app
 - At the deadline the default applies and the ask turns `unconfirmed`. A guard ask's session sees the answer or the default on its next prompt; an agent's ask is read with `ask_status`. An approved guard ask from a cue run resumes that run's session once, on the dispatcher's next pass after the run ends. A blocking ask filed from a cue run queues that task's continuation, one level deeper in its chain and one per run, which starts with the answer.
 - Reminders ride on `notify-due`: at filing, +1 h, +4 h, daily at 09:00 and 30 min before the deadline, never 20:00 to 08:00.
 - Over MCP, `ask_answer` is for the declared crew member the ask names, taken from the server's `AGENT_WORKBENCH_MEMBER`, or for relaying chat. A relayed chat answer stays `unconfirmed` until a human confirms it, and a member's answer is shown as `answered by member <name>`.
-- How far a human-only answer holds: the only hard boundary is the sandbox's `denyWrite` on `.state/` in unattended runs. In an interactive session any process of yours can write `.state/crew.sqlite`, so the terminal check, the typed-back id, the bench's in-memory secret and the guard's `ask answer` deny stop an agent's mistake, not a determined one; a pty passes the terminal check.
+- How far a human-only answer holds: the only hard boundary is in unattended runs: the sandbox's `denyWrite` on `.state/` for Bash, and `Edit`/`Write` deny rules on the same folders for the file tools. In an interactive session any process of yours can write `.state/crew.sqlite`, so the terminal check, the typed-back id, the bench's in-memory secret and the guard's `ask answer` deny stop an agent's mistake, not a determined one; a pty passes the terminal check.
 
 ## Crew hosts (server mode only)
 

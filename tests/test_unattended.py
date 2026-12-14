@@ -948,6 +948,11 @@ class ReviewFixTest(UnattendedCase):
         self.assertIsNone(self._hook(CREW_GUARD, payload, self.run_env))
         sandbox = unattended.run_settings(_profile())["sandbox"]["filesystem"]["denyWrite"]
         self.assertIn(str(REPO), sandbox)
+        # The sandbox covers Bash only; the file tools need the same roots as permission deny rules.
+        deny = unattended.run_settings(_profile())["permissions"]["deny"]
+        for root in sandbox:
+            for tool in ("Edit", "Write"):
+                self.assertIn(f"{tool}(/{root}/**)", deny)
 
     def test_preflight_refuses_a_target_holding_the_workbench_or_state(self) -> None:
         (self.claude / "settings.json").write_text("{}")

@@ -199,7 +199,7 @@ def main(argv: list[str] | None = None) -> int:
     when.add_argument("--cron", help="Five-field cron expression")
     when.add_argument("--every", type=int, help="Seconds between fires, at least 60")
     cue_add.add_argument("--target", required=True, help="Folder the run works in; one run per target at a time")
-    cue_add.add_argument("--profile", required=True, help="A profile from .state/crew/profiles.json")
+    cue_add.add_argument("--profile", required=True, help="A profile name: .state/profiles/<name>.json or harness/profiles/<name>.json")
     cue_add.add_argument("--prompt", required=True)
     cue_add.add_argument("--catchup", choices=cues.CATCHUP, default="skip", help="After a missed fire: run it once, or skip (default)")
     cue_add.add_argument("--max-late", type=int, default=None, help="Seconds past due a fire may still start (default 300 with skip, unlimited with run_once)")
@@ -282,7 +282,7 @@ def main(argv: list[str] | None = None) -> int:
     watch_add.add_argument("--source", help="push: the source name change-emit will use")
     watch_add.add_argument("--key", help="push: the item key change-emit will use")
     watch_add.add_argument("--target", required=True, help="Folder the owner's run works in")
-    watch_add.add_argument("--profile", required=True, help="A profile from .state/crew/profiles.json")
+    watch_add.add_argument("--profile", required=True, help="A profile name: .state/profiles/<name>.json or harness/profiles/<name>.json")
     watch_add.add_argument("--owner", default=None, help="Who is woken (default: profile@target); one wake per owner")
     watch_add.add_argument("--interval", type=int, default=watches.DEFAULT_INTERVAL_S, help="Seconds between polls, at least 60")
     watch_add.add_argument("--ignore-actor", action="append", default=[], help="An actor whose changes never wake (repeatable)")
@@ -1133,7 +1133,7 @@ def _format_crew(report: dict) -> str:
         )
     lines.extend(f"Error: {error}" for error in report.get("errors", []))
     for row in report["sessions"]:
-        state = row["state"] or "unknown"
+        state = row.get("state") or "unknown"
         if row.get("state_detail"):
             state += f" ({row['state_detail']})"
         where = Path(row["repo"]).name + (f"@{row['branch']}" if row.get("branch") else "") if row.get("repo") else "-"

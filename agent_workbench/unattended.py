@@ -252,7 +252,10 @@ def _fetches(profile: dict[str, Any]) -> bool:
 
 def run_settings(profile: dict[str, Any]) -> dict[str, Any]:
     """The --settings JSON: Bash sandboxed with the profile's domain list, no unsandboxed retry, no auto-allow."""
+    roots = [str(CLONE_ROOT), str(default_config().workbench_home)]
     return {
+        # The sandbox covers Bash only, so the file tools get the same roots as deny rules ("//" is an absolute path).
+        "permissions": {"deny": [f"{tool}(/{root}/**)" for root in roots for tool in ("Edit", "Write")]},
         "sandbox": {
             "enabled": True,
             "failIfUnavailable": True,
@@ -260,7 +263,7 @@ def run_settings(profile: dict[str, Any]) -> dict[str, Any]:
             "allowUnsandboxedCommands": False,
             "network": {"allowedDomains": list(profile.get("allowed_domains", []))},
             # A run's shell may not rewrite its own guard or the ledger that holds its asks.
-            "filesystem": {"denyWrite": [str(CLONE_ROOT), str(default_config().workbench_home)]},
+            "filesystem": {"denyWrite": roots},
         },
     }
 

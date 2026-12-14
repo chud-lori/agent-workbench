@@ -375,6 +375,13 @@ class StatusAndStopTests(CrewCase):
         cues.tick(self.config)
         self.assertFalse(crewhost.crew_view(self.config)["dispatcher"]["stale"])
 
+    def test_status_reads_a_session_row_from_before_the_state_columns(self) -> None:
+        from agent_workbench import cli
+
+        old_row = {"session_id": "0123456789abcdef", "repo": None, "started_at": "2026-12-01T09:00:00"}
+        out = cli._format_crew({"limit_until": None, "sessions": [old_row]})
+        self.assertIn("01234567  unknown", out)
+
     def test_stop_ends_a_running_run_cancelled(self) -> None:
         self.profiles["default"]["stub"] = "spawn"
         item = selfcue.queue_add(self.config, str(self.target), "a long job to stop", env={})["queue_id"]
