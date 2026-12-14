@@ -138,7 +138,7 @@ class BindTests(unittest.TestCase):
 
     def test_anything_else_is_refused(self) -> None:
         for address in ("0.0.0.0", "::", "192.168.1.20", "100.64.0.1", "bench.example", ""):
-            with self.assertRaisesRegex(ValueError, r"server mode only \(see #64\)"):
+            with self.assertRaisesRegex(ValueError, r"server mode only$"):
                 bench_server.check_bind(address)
 
     def test_cli_refuses_a_public_bind(self) -> None:
