@@ -7,8 +7,8 @@
 # break session start: every step is best-effort and the script always exits 0.
 #
 # Install: ./setup.sh (or python3 harness/install_hooks.py). Registered with
-# matcher "startup|resume|compact" so the brain re-primes after a context
-# compaction instead of fading mid-session.
+# matcher "startup|resume|clear|compact" so the brain re-primes after a context
+# compaction or clear instead of fading mid-session.
 
 # Resolve the workbench root from this script's own location (harness/hooks/ -> repo root).
 WORKBENCH="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)" || exit 0
@@ -17,10 +17,31 @@ read_hook_input
 
 # --- Session ledger ---------------------------------------------------------
 # Upserts by session_id, so resume and compact re-register the same session.
+# $PPID is Claude Code (or a shell it started); the registry ends the session when it dies.
 if [ -n "$HOOK_SESSION_ID" ]; then
-    python3 "$WORKBENCH/run_cli.py" session-register "$HOOK_SESSION_ID" --cwd "$PWD" >/dev/null 2>&1 || true
+    printf '%s' "$HOOK_PAYLOAD" | python3 "$WORKBENCH/run_cli.py" session-register "$HOOK_SESSION_ID" \
+        --cwd "$PWD" --pid "$PPID" --stdin >/dev/null 2>>"$HOOK_ERROR_LOG" || true
     # brief_task needs it to tell this session's file claims from another's.
     echo "This session's id: $HOOK_SESSION_ID (pass it as session_id to brief_task)."
+fi
+
+# --- Model guidance -----------------------------------------------------------
+# The prompting guidance for this session's model, on startup, compact and clear.
+# Silent when AGENT_WORKBENCH_UNATTENDED=1 outside a crew member: that run got it via --append-system-prompt.
+python3 "$WORKBENCH/run_cli.py" guidance-brief <<<"$HOOK_PAYLOAD" 2>>"$HOOK_ERROR_LOG" || true
+
+# --- Hook fingerprints --------------------------------------------------------
+# What this session loaded at start, so guard-report can flag it once that changes.
+if [ -n "$HOOK_SESSION_ID" ]; then
+    printf '%s' "$HOOK_PAYLOAD" | python3 "$WORKBENCH/harness/hooks/lib/guard_log.py" session-start 2>/dev/null || true
+fi
+
+# --- Rules after compact or clear ---------------------------------------------
+# The prompt hook shows each rule once per session, and a compacted or cleared
+# context no longer holds them, so show them again and restart that record.
+source_pattern='"source"[[:space:]]*:[[:space:]]*"(compact|clear)"'
+if [ -n "$HOOK_SESSION_ID" ] && [[ $HOOK_PAYLOAD =~ $source_pattern ]]; then
+    python3 "$WORKBENCH/run_cli.py" rules-brief --session "$HOOK_SESSION_ID" --fresh 2>/dev/null || true
 fi
 
 # --- Recent brain notes -----------------------------------------------------
@@ -63,14 +84,16 @@ if lines:
 EOF
 fi
 
+# --- Overdue reminders, from every project ------------------------------------
+python3 "$WORKBENCH/run_cli.py" reminders-brief --session-start 2>>"$HOOK_ERROR_LOG" || true
+
 # --- Background self-update + index refresh ----------------------------------
 # Fully detached and silent; never blocks or fails session start. The self-
 # update only fast-forwards and only on a clean working tree, so a machine
-# with local work in progress is never touched.
+# with local work in progress is never touched. It waits while an unattended
+# run is live, and logs every pull as a config:change guard event.
 (nohup bash -c "
-    if git -C '$WORKBENCH' diff --quiet 2>/dev/null && git -C '$WORKBENCH' diff --cached --quiet 2>/dev/null; then
-        git -C '$WORKBENCH' pull --ff-only -q 2>/dev/null || true
-    fi
+    python3 '$WORKBENCH/run_cli.py' self-update
     python3 '$WORKBENCH/run_cli.py' refresh-index
 " >/dev/null 2>&1 &)
 

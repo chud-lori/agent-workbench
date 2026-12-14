@@ -33,6 +33,14 @@ print(f"removed standing instructions from {target}")
 PY
 }
 
+# --- Reminder notifications (installed only by setup.sh --notify) --------------
+python3 "$WORKBENCH/harness/install_notify.py" --remove
+
+# Crew members are their own claude sessions; removing the dispatcher does not stop them.
+if [ -f "${AGENT_WORKBENCH_STATE_DIR:-$WORKBENCH/.state}/crew/members.json" ]; then
+  info "crew members started by 'crew ensure' keep running without the dispatcher; list them with: python3 $WORKBENCH/run_cli.py crew status --all"
+fi
+
 # --- Claude Code ---------------------------------------------------------------
 python3 "$WORKBENCH/harness/install_hooks.py" --remove
 remove_instructions "$HOME/.claude/CLAUDE.md"

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import WorkbenchConfig, default_config
+from .redaction import REDACT_PATTERNS, REDACTED, SECRET_PATTERNS, redact  # noqa: F401
 from .util import TOML_AVAILABLE, TOML_UNAVAILABLE_REASON, load_toml, command_exists, dump_json, iter_files, load_json, read_text_limited
 
 
@@ -22,14 +23,6 @@ class Finding:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
-
-SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("MongoDB URI with credentials", re.compile(r"mongodb(?:\+srv)?://[^:\s/]+:[^@\s]+@", re.I)),
-    ("AWS access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("Private key block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |)PRIVATE KEY-----")),
-    ("Slack token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{20,}\b")),
-    ("Generic API token assignment", re.compile(r"(?i)\b(api[_-]?key|secret|token|password)\b\s*[:=]\s*['\"][^'\"]{12,}['\"]")),
-]
 
 BROAD_PERMISSION_PATTERNS = [
     "Bash(git *)",
@@ -51,6 +44,8 @@ def scan_all(config: WorkbenchConfig | None = None) -> list[Finding]:
     findings.extend(scan_secrets(config))
     findings.extend(scan_large_state(config))
     findings.extend(scan_stale_doc_paths(config))
+    findings.extend(scan_cue_timer(config))
+    findings.extend(scan_crew_host(config))
     return sorted(findings, key=_finding_sort_key)
 
 
@@ -220,6 +215,40 @@ def scan_large_state(config: WorkbenchConfig) -> list[Finding]:
     return findings
 
 
+def scan_cue_timer(config: WorkbenchConfig) -> list[Finding]:
+    """Local mode has no dead-man, so doctor is where a cue timer that stopped firing shows up."""
+    from .cues import crew_dir, timer_health
+
+    problem = timer_health(config)
+    if not problem:
+        return []
+    return [
+        Finding(
+            "medium",
+            "cues",
+            str(crew_dir(config) / "os-entries.json"),
+            None,
+            "Cue timer is not firing",
+            problem,
+            "Run `run_cli.py cue os-diff` to see what changed in the OS scheduler, then `cue os-diff --apply` or ./setup.sh --cues.",
+        )
+    ]
+
+
+def scan_crew_host(config: WorkbenchConfig) -> list[Finding]:
+    """Server mode: a claude too old for the background wake path, or no linger for the crew's user units."""
+    from .crewhost import doctor
+    from .cues import crew_dir
+
+    return [
+        Finding(
+            "medium", "crew", str(crew_dir(config) / "dispatcher.json"), None, "Crew host not ready", problem,
+            "Update Claude Code, or run `loginctl enable-linger` once on Linux.",
+        )
+        for problem in doctor(config)
+    ]
+
+
 def scan_stale_doc_paths(config: WorkbenchConfig) -> list[Finding]:
     findings: list[Finding] = []
     path_regex = re.compile(r"(?P<path>(?:/Users/[A-Za-z0-9_.-]+/)?(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9_.-]+)")
@@ -268,7 +297,11 @@ def doctor_report(config: WorkbenchConfig | None = None) -> dict[str, Any]:
     counts: dict[str, int] = {}
     for item in findings:
         counts[item["severity"]] = counts.get(item["severity"], 0) + 1
-    return {"summary": counts, "findings": findings}
+    from .unattended import guard_ready, read_probe
+
+    ready, reason = guard_ready(config)
+    unattended = {"guard_ready": ready, "reason": reason, "hook_probe": read_probe(config)}
+    return {"summary": counts, "findings": findings, "unattended": unattended}
 
 
 def format_report(report: dict[str, Any]) -> str:
@@ -287,6 +320,16 @@ def format_report(report: dict[str, Any]) -> str:
         lines.append(f"  {loc}")
         lines.append(f"  {item['detail']}")
         lines.append(f"  Suggestion: {item['suggestion']}")
+    unattended = report.get("unattended")
+    if unattended:
+        probe = unattended.get("hook_probe") or {}
+        lines.append("")
+        lines.append(f"Unattended runs: {'ready' if unattended['guard_ready'] else 'not ready: ' + unattended['reason']}")
+        if probe:
+            lines.append(
+                f"  Hook probe on claude {probe.get('claude_version') or '?'} at {probe.get('checked_at')}: "
+                f"load under -p {probe.get('loads_under_p')}, reload mid-session {probe.get('hot_reload')}"
+            )
     return "\n".join(lines)
 
 

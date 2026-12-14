@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from typing import Any, Callable
 
+from . import asks
 from .activity import recent_activity
-from .brain import amend, export, forget, get_notes, promote, recall, remember, resolve
+from .brain import amend, export, forget, get_notes, promote, recall, remember, resolve, snooze
 from .code_index import code_search, codebase_overview, index_status, rebuild_index, refresh_index
 from .config import default_config
 from .graph import stats as graph_stats
-from .knowledge import brief_task, find_service_context, search_knowledge
+from .guards import guard_report
+from .knowledge import WEEKLY_CHECKS, brain_health, brief_task, find_service_context, search_knowledge
+from .ledger import limit_until, session_states
 from .repo_state import repo_state
 from .rules import context_view, forget_rule, remember_rule, rule_feedback, rules_in_force
 from .scanners import doctor_report, mcp_health
@@ -62,7 +66,7 @@ TOOLS: dict[str, dict[str, Any]] = {
         },
     },
     "brain_remember": {
-        "description": "Persist a durable note (decision, fact, gotcha, preference, todo, reference) so future sessions can recall it. Pass supersedes=[ids] when this note corrects/replaces older ones — superseded notes are hidden from default recall. The result may include similar_notes; review them and amend/supersede instead of stacking contradictions. Use kind=reference to pin canonical docs (runbooks, wiki pages, dashboards) with their title, key sections, and URL/id so they surface in recall and brief_task.",
+        "description": "Persist a durable note (decision, fact, gotcha, preference, todo, reference) so future sessions can recall it. Pass supersedes=[ids] when this note corrects/replaces older ones — superseded notes are hidden from default recall. The result may include similar_notes; review them and amend/supersede instead of stacking contradictions. Use kind=reference to pin canonical docs (runbooks, wiki pages, dashboards) with their title, key sections, and URL/id so they surface in recall and brief_task. For a reminder (\"remind me Friday at 3pm to ...\"), store kind=todo with due: resolve the phrase yourself to an absolute ISO time, then repeat the resolved time (the result's `due`) back to the user so a wrong guess is caught at once. A due reminder is shown on every prompt until brain_resolve or brain_snooze.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -71,6 +75,7 @@ TOOLS: dict[str, dict[str, Any]] = {
                 "project": {"type": "string"},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "supersedes": {"type": "array", "items": {"type": "integer"}, "description": "Note ids this note corrects/replaces; they get hidden from default recall"},
+                "due": {"type": "string", "description": "kind=todo only. An absolute ISO datetime (2026-12-12T15:00, local time unless it carries an offset) or a date (2026-12-12, meaning 09:00 local). No natural language: convert 'Friday 3pm' or 'next week' yourself"},
             },
             "required": ["content"],
             "additionalProperties": False,
@@ -196,11 +201,23 @@ TOOLS: dict[str, dict[str, Any]] = {
         },
     },
     "brain_resolve": {
-        "description": "Mark a brain note resolved by id so default brain_recall hides it.",
+        "description": "Mark a brain note resolved by id so default brain_recall hides it. On a reminder this means done: it stops showing on every prompt.",
         "inputSchema": {
             "type": "object",
             "properties": {"id": {"type": "integer"}},
             "required": ["id"],
+            "additionalProperties": False,
+        },
+    },
+    "brain_snooze": {
+        "description": "Move a reminder (a todo with a due time) to a later time, so it stops showing until then and notifies again. Same formats as brain_remember due; resolve phrases like 'tomorrow morning' to an absolute time yourself and repeat it back to the user. Use brain_resolve when the reminder is done.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "until": {"type": "string", "description": "ISO datetime (local unless it has an offset) or a date (09:00 local)"},
+            },
+            "required": ["id", "until"],
             "additionalProperties": False,
         },
     },
@@ -219,6 +236,21 @@ TOOLS: dict[str, dict[str, Any]] = {
             "properties": {"project": {"type": "string", "description": "Only notes filed under this project"}},
             "additionalProperties": False,
         },
+    },
+    "brain_health": {
+        "description": "Read-only hygiene checks over the brain and its rules, each with a count, sample ids, severity and cost: notes not recalled in 30 days (suppressed while recall stats are younger than that), notes changed in 7 days, references to missing, resolved or superseded notes, path:line references to missing files or lines, projects missing from the code index, near-duplicate rules and notes restating a rule, rules with swallowed markup, rules never surfaced or corrected twice, never/always rules without a why, and notes over 8 KB. Runs the daily tier by default; weekly=true adds injected hook block sizes and dead doc paths. Each run is kept in the ledger for trends.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "checks": {"type": "array", "items": {"type": "string", "enum": list(WEEKLY_CHECKS)}, "description": "Run only these checks"},
+                "weekly": {"type": "boolean", "description": "Run every check, the weekly ones included"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    "guard_report": {
+        "description": "Guard telemetry, read-only: deny, ask, warn and log counts per guard rule for 24 h and 7 d with the last time and session each fired, telemetry gaps (events that could not be written), sessions whose standing instructions, SessionStart hook or workbench HEAD changed since they started (they should restart), sessions that ran more than one version of the guard code, and sessions that fired guards or claimed files without registering at SessionStart (unguarded:bare).",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     "find_service_context": {
         "description": "Find likely repo/service context and commands for a service name.",
@@ -279,6 +311,18 @@ TOOLS: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
         },
     },
+    "crew_status": {
+        "description": (
+            "Read-only. Sessions in the registry with their state (registered, working, at_prompt, idle, limit, "
+            "failed, stuck, ended), repo, branch, model, who started them, pid liveness and transcript mtime, "
+            "plus limit_until: when a usage limit being held ends. Live states need setup.sh --crew."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"include_ended": {"type": "boolean", "description": "Also list sessions that ended in the last week"}},
+            "additionalProperties": False,
+        },
+    },
     "recent_activity": {
         "description": (
             "What you committed in a time window, across every local repo (scans all branches, so "
@@ -315,7 +359,184 @@ TOOLS: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
         },
     },
+    "ask_file": {
+        "description": (
+            "Ask a human (or a crew member) a question you cannot settle yourself, with a safe default applied if "
+            "nobody answers by the deadline. why_human is required: name what you cannot decide (authority, a missing "
+            "fact, taste, something irreversible); if none applies, decide it yourself. default_action proceed is "
+            "refused for actions that reach other people (send, post, merge, invite, publish) or came from outside. "
+            "When a stored decision or rule may already answer it, nothing is filed and `prior` lists them. "
+            "The call never blocks: carry on and check ask_status. In a cue run, blocking=true queues this task's "
+            "continuation to start once the ask settles, and you can end your turn."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string"},
+                "why_human": {"type": "string"},
+                "default_action": {"type": "string", "enum": list(asks.DEFAULT_ACTIONS)},
+                "deadline": {"type": "string", "description": "Absolute ISO datetime (local unless it has an offset) or a date (09:00 local); resolve relative phrases yourself"},
+                "context": {"type": "string"},
+                "refs": {"type": "array", "items": {"type": "string"}, "description": "Sources: ticket keys, file paths, docs, channel + date. Required when durable"},
+                "on": {"type": "string", "description": "human (default) or a crew member declared in .state/crew/members.json"},
+                "blocking": {"type": "boolean"},
+                "durable": {"type": "boolean", "description": "Store the answer as a decision note"},
+                "outward": {"type": "boolean", "description": "The action reaches other people. proceed needs false, stated"},
+                "external": {"type": "boolean", "description": "The action was prompted by outside content. proceed needs false, stated"},
+                "session_id": {"type": "string", "description": "This session's id; recorded as unverified, so check ask_status for the answer"},
+                "repo": {"type": "string"},
+                "ask_anyway": {"type": "boolean", "description": "File even though `prior` came back"},
+            },
+            "required": ["question", "why_human", "default_action", "deadline"],
+            "additionalProperties": False,
+        },
+    },
+    "ask_status": {
+        "description": "Read-only. An ask's state, its answer or the default applied, and the line a wake carries.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "integer"}},
+            "required": ["id"],
+            "additionalProperties": False,
+        },
+    },
+    "ask_list": {
+        "description": "Read-only. Asks newest first; tab on_you (open, for a human), others (open, for members), unconfirmed or resolved.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"tab": {"type": "string", "enum": list(asks.TABS)}, "limit": {"type": "integer"}},
+            "additionalProperties": False,
+        },
+    },
+    "ask_answer": {
+        "description": (
+            "Answer an ask addressed to this session's crew member (via=member; the member is the one this server "
+            "was started for, not an argument), or relay a chat answer (via=chat, by=the sender). A relayed chat "
+            "answer stays unconfirmed until a human confirms it on the bench or the CLI. Asks for a human and guard "
+            "approvals cannot be answered as a member."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "answer": {"type": "string"},
+                "via": {"type": "string", "enum": ["member", "chat"]},
+                "by": {"type": "string", "description": "via=chat: who sent the answer; ignored for via=member"},
+            },
+            "required": ["id", "answer", "via"],
+            "additionalProperties": False,
+        },
+    },
+    "ask_withdraw": {
+        "description": "Withdraw an open ask this cue run filed and no longer needs; a guard ask cannot be withdrawn.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "integer"}},
+            "required": ["id"],
+            "additionalProperties": False,
+        },
+    },
 }
+
+_TARGET = {"type": "string", "description": "Folder the run works in; must be one the profile may target"}
+_PROMPT = {"type": "string", "description": "What the run is asked to do"}
+_REFS = {"type": "array", "items": {"type": "string"}, "description": "References such as cal:<id> or brain#<id>"}
+_CUE_COMMON = {
+    "profile": {"type": "string", "description": "Profile to run under; a cue run may only use its own"},
+    "priority": {"type": "integer", "description": "0 or lower; an agent cannot jump ahead of human cues"},
+    "refs": _REFS,
+    "reason": {"type": "string", "description": "Why this cue exists, shown to the human"},
+    "source_ref": {"type": "string", "description": "What caused it: an event id, a watch id, brain#<id>, a queue item"},
+    "source_trust": {
+        "type": "string", "enum": ["internal", "allowlisted", "external"],
+        "description": (
+            "external (content from someone not on an allowlist) holds the cue for a human yes. Default internal "
+            "from an interactive session, external from a cue run, and never more trusted than the run that sets it"
+        ),
+    },
+}
+TOOLS.update({
+    "cue_set": {
+        "description": (
+            "Schedule your own future work: a headless run of your agent CLI at a time, on a schedule, or when a "
+            "condition holds. Exactly one of at (ISO time, local unless it has an offset), cron, every (seconds), or "
+            'when ({"after": queue_item_id}, {"ask": id}, {"watch": id}). For a meeting, at= the start minus the lead, '
+            'with refs=["cal:<id>"]. '
+            "Returns cue_id and next_fire_local: repeat that resolved time back to the user. Capped per agent "
+            "(20 an hour, 50 open), chain depth 3, repeats under 15 minutes refused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": _TARGET, "prompt": _PROMPT,
+                "at": {"type": "string"}, "cron": {"type": "string"}, "every": {"type": "integer"},
+                "when": {"type": "object"}, "tz": {"type": "string", "description": "IANA zone for cron"},
+                "budget_usd": {"type": "number", "description": "Daily spend cap for this cue"},
+                "expires_at": {"type": "string", "description": "ISO time after which the cue never fires"},
+                **_CUE_COMMON,
+            },
+            "required": ["target", "prompt"],
+            "additionalProperties": False,
+        },
+    },
+    "queue_add": {
+        "description": (
+            "Add one queue item: a headless run that starts once every depends_on item is done (done with proof; "
+            "done_unproven never counts) and not_before has passed. Same caps as cue_set."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": _TARGET, "prompt": _PROMPT,
+                "depends_on": {"type": "array", "items": {"type": "integer"}},
+                "not_before": {"type": "string", "description": "ISO time"},
+                **_CUE_COMMON,
+            },
+            "required": ["target", "prompt"],
+            "additionalProperties": False,
+        },
+    },
+    "run_start": {
+        "description": (
+            "Start a headless run now, through the cue dispatcher and its guard checks. RunSpec: cwd, prompt or "
+            "prompt_path, profile, started_by, priority. Model, tools and limits come from the profile. host is "
+            "headless, or on a server bg or tmux with the crew member to wake. Returns run_id and status running, deferred (with the wait reason) or refused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cwd": _TARGET, "prompt": _PROMPT, "prompt_path": {"type": "string", "description": "A file inside cwd"},
+                "profile": {"type": "string"}, "started_by": {"type": "string"}, "priority": {"type": "integer"},
+                "host": {"type": "string"}, "member": {"type": "string"}, "permission_mode": {"type": "string"}, "bare": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    "cue_list": {
+        "description": "Cues, by default only those you set or that are in your chain (mine=false lists every cue).",
+        "inputSchema": {"type": "object", "properties": {"mine": {"type": "boolean"}}, "additionalProperties": False},
+    },
+    "cue_cancel": {
+        "description": "Cancel a cue you set or one in your chain; its waiting items are cancelled and running ones stopped.",
+        "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"], "additionalProperties": False},
+    },
+    "queue_list": {
+        "description": "Queue items, newest first, with why each waits; state= filters (waiting, running, done, done_unproven, failed, ...).",
+        "inputSchema": {"type": "object", "properties": {"state": {"type": "string"}}, "additionalProperties": False},
+    },
+    "queue_cancel": {
+        "description": "Cancel a queue item you created or one in your chain.",
+        "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"], "additionalProperties": False},
+    },
+    "run_report": {
+        "description": "Read-only. A queue item's state and its latest run: status, exit code, cost, proof verdict, subagent use.",
+        "inputSchema": {
+            "type": "object", "properties": {"queue_item_id": {"type": "integer"}}, "required": ["queue_item_id"],
+            "additionalProperties": False,
+        },
+    },
+})
+CUE_TOOLS = ("cue_set", "queue_add", "run_start", "cue_list", "cue_cancel", "queue_list", "queue_cancel", "run_report")
 
 
 def serve() -> int:
@@ -337,6 +558,7 @@ def serve() -> int:
             args.get("tags"),
             default_config(),
             supersedes=args.get("supersedes"),
+            due=args.get("due"),
         ),
         "brain_promote": lambda args: promote(args.get("id", 0), args.get("target", ""), default_config()),
         "brain_rule_remember": lambda args: remember_rule(
@@ -367,11 +589,24 @@ def serve() -> int:
         "brain_recall": lambda args: _brain_recall(args),
         "repo_state": lambda args: repo_state(args.get("repo", ""), default_config()),
         "recent_activity": lambda args: _recent_activity(args),
+        "crew_status": lambda args: {
+            "sessions": session_states(default_config(), include_ended=bool(args.get("include_ended"))),
+            "limit_until": limit_until(default_config()),
+        },
         "brain_forget": lambda args: forget(args.get("id", 0), default_config()),
         "brain_resolve": lambda args: resolve(args.get("id", 0), default_config()),
+        "brain_snooze": lambda args: snooze(args.get("id", 0), args.get("until", ""), default_config()),
         "brain_export": lambda args: export(args.get("path"), default_config()),
         "brain_graph": lambda args: graph_stats(args.get("project"), default_config()),
+        "brain_health": lambda args: brain_health(checks=args.get("checks") or (WEEKLY_CHECKS if args.get("weekly") else None)),
+        "guard_report": lambda args: guard_report(default_config()),
         "work_sources_status": lambda args: work_sources_status(default_config()),
+        **{name: (lambda args, name=name: _cue_tool(name, args)) for name in CUE_TOOLS},
+        "ask_file": lambda args: _asks(_ask_file, args),
+        "ask_status": lambda args: _asks(lambda a: asks.status(a.get("id", 0), default_config()), args),
+        "ask_list": lambda args: _asks(lambda a: asks.list_asks(default_config(), a.get("tab"), a.get("limit", 100)), args),
+        "ask_answer": lambda args: _asks(_ask_answer, args),
+        "ask_withdraw": lambda args: _asks(_ask_withdraw, args),
     }
     for line in sys.stdin:
         if not line.strip():
@@ -439,6 +674,73 @@ def _handle_request(request: dict[str, Any], handlers: dict[str, ToolHandler]) -
             },
         }
     return _error(request_id, -32601, f"Method not found: {method}")
+
+
+def _cue_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """The self-cueing tools; a refusal comes back as {"error": reason} so the agent can read why."""
+    from . import selfcue
+
+    config = default_config()
+    # Only declared arguments pass, so a caller cannot hand in its own environment or identity.
+    args = {key: value for key, value in args.items() if key in TOOLS[name]["inputSchema"]["properties"]}
+    calls: dict[str, Callable[[], dict[str, Any]]] = {
+        "cue_set": lambda: selfcue.cue_set(config, args.pop("target", ""), args.pop("prompt", ""), **args),
+        "queue_add": lambda: selfcue.queue_add(config, args.pop("target", ""), args.pop("prompt", ""), **args),
+        "run_start": lambda: selfcue.start(config, args),
+        "cue_list": lambda: selfcue.cue_list(config, mine=args.get("mine", True)),
+        "cue_cancel": lambda: selfcue.cue_cancel(config, args.get("id", 0)),
+        "queue_list": lambda: selfcue.queue_list(config, args.get("state")),
+        "queue_cancel": lambda: selfcue.queue_cancel(config, args.get("id", 0)),
+        "run_report": lambda: selfcue.run_report(config, args.get("queue_item_id", 0)),
+    }
+    try:
+        return calls[name]()
+    except selfcue.CueError as exc:
+        return {"error": str(exc)}
+
+
+def _asks(call: ToolHandler, args: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return call(args)
+    except asks.AskError as exc:
+        return {"error": str(exc)}
+
+
+def _ask_file(args: dict[str, Any]) -> dict[str, Any]:
+    return asks.file(
+        args.get("question", ""), args.get("why_human", ""), args.get("default_action", ""), args.get("deadline", ""),
+        context=args.get("context"), refs=args.get("refs"), on=args.get("on", "human"),
+        blocking=bool(args.get("blocking")), durable=bool(args.get("durable")), outward=args.get("outward"),
+        external=args.get("external"), asked_by=_asker(args), run_id=os.environ.get("AGENT_WORKBENCH_RUN_ID"),
+        repo=args.get("repo"), ask_anyway=bool(args.get("ask_anyway")), config=default_config(),
+    )
+
+
+def _ask_withdraw(args: dict[str, Any]) -> dict[str, Any]:
+    run_id = os.environ.get("AGENT_WORKBENCH_RUN_ID")
+    if not run_id:
+        return {"error": "over MCP only a cue run withdraws its own asks; outside one, let the deadline apply the default"}
+    return asks.withdraw(args.get("id", 0), run_id, default_config())
+
+
+def _asker(args: dict[str, Any]) -> str | None:
+    """The cue run this server was launched in; else the caller's session id, marked unverified and never briefed."""
+    if os.environ.get("AGENT_WORKBENCH_RUN_ID"):
+        return os.environ["AGENT_WORKBENCH_RUN_ID"]
+    return f"unverified:{args['session_id']}" if args.get("session_id") else None
+
+
+def _ask_answer(args: dict[str, Any]) -> dict[str, Any]:
+    # The bench and the CLI are the human channels, and MCP does not offer them.
+    if args.get("via") not in ("member", "chat"):
+        return {"error": "over MCP an ask is answered via member or chat"}
+    if args["via"] == "member":
+        by = os.environ.get("AGENT_WORKBENCH_MEMBER", "")
+        if not by:
+            return {"error": "this session was not started as a crew member, so it cannot answer as one"}
+    else:
+        by = args.get("by", "")
+    return asks.answer(args.get("id", 0), args.get("answer", ""), by=by, via=args["via"], config=default_config())
 
 
 def _brain_recall(args: dict[str, Any]) -> dict[str, Any]:

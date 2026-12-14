@@ -143,7 +143,10 @@ class GitIntegrationTests(unittest.TestCase):
 
     def _guard(self, command: str, patterns: str | None = None) -> str:
         payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(self.repo)})
-        env = dict(os.environ, AGENT_WORKBENCH_GUARD_PATTERNS=patterns or str(self.repo / "no-patterns"))
+        env = dict(
+            os.environ, AGENT_WORKBENCH_GUARD_PATTERNS=patterns or str(self.repo / "no-patterns"),
+            AGENT_WORKBENCH_STATE_DIR=str(self.repo / ".state"),
+        )
         out = subprocess.run(["bash", str(GUARD)], input=payload, capture_output=True, text=True, env=env)
         self.assertEqual(out.returncode, 0)
         return out.stdout

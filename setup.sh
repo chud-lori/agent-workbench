@@ -4,9 +4,37 @@
 # skills, and builds the code index.
 # Idempotent — re-running upgrades in place and never duplicates anything.
 # Requires python3 >= 3.10; no other dependencies.
+#
+# Usage: ./setup.sh [--notify] [--cues] [--crew]
+#   --notify  also install a job that shows a desktop notification when a
+#             reminder falls due (launchd on macOS, systemd or cron on Linux).
+#             Off by default; ./uninstall.sh removes it.
+#   --cues    also install the local cue dispatcher: an OS timer that runs one
+#             `cue tick` pass every 2 minutes. It takes over the reminder
+#             notifier. Off by default; ./uninstall.sh removes it.
+#   --crew    also install the hooks that record each session's state, wrap
+#             the status line to record rate-limit usage, and install the
+#             server cue dispatcher: `cue run` kept alive by launchd or systemd,
+#             plus a 5-minute dead-man check. Off by default; ./uninstall.sh
+#             removes them and restores the status line.
 set -euo pipefail
 cd "$(dirname "$0")"
 WORKBENCH="$(pwd)"
+
+NOTIFY=n
+CUES=n
+CREW=n
+for arg in "$@"; do
+  case "$arg" in
+    --notify) NOTIFY=y ;;
+    --cues) CUES=y ;;
+    --crew) CREW=y ;;
+    *) echo "unknown option: $arg (usage: ./setup.sh [--notify] [--cues] [--crew])" >&2; exit 2 ;;
+  esac
+done
+if [ "$CUES" = "y" ] && [ "$CREW" = "y" ]; then
+  echo "--cues installs the local dispatcher and --crew the server one; pick one" >&2; exit 2
+fi
 
 MARK_START="<!-- agent-workbench:start -->"
 MARK_END="<!-- agent-workbench:end -->"
@@ -96,7 +124,11 @@ if [ "$DO_CLAUDE" = "y" ]; then
     info "  claude mcp add --scope user agent-workbench python3 '$WORKBENCH/run_mcp.py'"
   fi
   install_instructions "$HOME/.claude/CLAUDE.md"
-  python3 "$WORKBENCH/harness/install_hooks.py"
+  if [ "$CREW" = "y" ]; then
+    python3 "$WORKBENCH/harness/install_hooks.py" --crew
+  else
+    python3 "$WORKBENCH/harness/install_hooks.py"
+  fi
 
   # Skills: symlink each harness/skills/<name> into ~/.claude/skills so repo
   # updates flow through without re-running setup.
@@ -121,6 +153,8 @@ if [ "$DO_CLAUDE" = "y" ]; then
   mkdir -p "$HOME/.claude/agents"
   for agent_file in "$WORKBENCH"/harness/agents/*.md; do
     [ -f "$agent_file" ] || continue
+    # A schema file with no frontmatter (cue-run.md) is not an agent type.
+    [ "$(head -n 1 "$agent_file")" = "---" ] || continue
     agent_name="$(basename "$agent_file")"
     agent_link="$HOME/.claude/agents/$agent_name"
     if [ -L "$agent_link" ] && [ "$(readlink "$agent_link")" = "$agent_file" ]; then
@@ -410,6 +444,22 @@ if [ -f "$WORKBENCH/.state/index.sqlite" ]; then
   fi
 elif ask "Build the code index now?" "y"; then
   python3 "$WORKBENCH/run_cli.py" index
+fi
+
+# --- Reminder notifications (opt-in) -------------------------------------------
+if [ "$NOTIFY" = "y" ]; then
+  step "Reminder notifications"
+  python3 "$WORKBENCH/harness/install_notify.py"
+fi
+
+# --- Cue dispatcher (opt-in; after the notifier, which it replaces) -------------
+if [ "$CUES" = "y" ]; then
+  step "Cue dispatcher (local)"
+  python3 "$WORKBENCH/harness/install_notify.py" --cues local
+fi
+if [ "$CREW" = "y" ]; then
+  step "Cue dispatcher (server)"
+  python3 "$WORKBENCH/harness/install_notify.py" --cues server
 fi
 
 step "Done"

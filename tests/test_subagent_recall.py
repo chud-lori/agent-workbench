@@ -88,10 +88,10 @@ class SpawnStashTests(unittest.TestCase):
             prompt_recall.stash_spawn_prompt("s1", "Explore", "beta", config)
             prompt_recall.stash_spawn_prompt("s1", "general-purpose", "gamma", config)
             prompt_recall.stash_spawn_prompt("s2", "general-purpose", "other session", config)
-            self.assertEqual(prompt_recall.pop_spawn_prompt("s1", "Explore", config), "beta")
-            self.assertEqual(prompt_recall.pop_spawn_prompt("s1", "general-purpose", config), "alpha")
-            self.assertEqual(prompt_recall.pop_spawn_prompt("s1", "fork", config), "gamma")
-            self.assertEqual(prompt_recall.pop_spawn_prompt("s1", "general-purpose", config), "")
+            self.assertEqual(prompt_recall.pop_spawn_prompt("s1", "Explore", config), ("beta", ""))
+            self.assertEqual(prompt_recall.pop_spawn_prompt("s1", "general-purpose", config), ("alpha", ""))
+            self.assertEqual(prompt_recall.pop_spawn_prompt("s1", "fork", config), ("gamma", ""))
+            self.assertEqual(prompt_recall.pop_spawn_prompt("s1", "general-purpose", config), ("", ""))
 
     def test_an_expired_stash_is_dropped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -100,7 +100,7 @@ class SpawnStashTests(unittest.TestCase):
             (stashed,) = (Path(tmp) / prompt_recall.SPAWN_DIR).iterdir()
             old = stashed.stat().st_mtime - prompt_recall.SPAWN_TTL_SECONDS - 1
             os.utime(stashed, (old, old))
-            self.assertEqual(prompt_recall.pop_spawn_prompt("s1", "Explore", config), "")
+            self.assertEqual(prompt_recall.pop_spawn_prompt("s1", "Explore", config), ("", ""))
             self.assertFalse(stashed.exists())
 
 
