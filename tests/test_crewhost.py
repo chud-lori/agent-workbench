@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -144,7 +145,7 @@ class LocalModeTests(CrewCase):
 
     def test_the_server_pass_does_nothing_in_local_mode(self) -> None:
         self.write("dispatcher.json", {"mode": "local"})
-        self.assertEqual(crewhost.tick(self.config), {"observed": {}, "delivered": [], "restarted": [], "paused": [], "errors": []})
+        self.assertEqual(crewhost.tick(self.config), {"observed": {}, "delivered": [], "restarted": [], "started": [], "paused": [], "errors": []})
 
 
 class BackgroundTests(CrewCase):
@@ -1015,3 +1016,99 @@ class FourthReviewTests(CrewCase):
         self.assertIn("part 0", first)
         self.assertNotIn("part 1", first)
         self.assertIn("part 1", crewhost.deliver(self.config, session_id, env=env))
+
+
+class FifthReviewTests(CrewCase):
+    fake_run = ReviewFixTests.fake_run
+
+    def stale_lead(self) -> str:
+        session_id = self.agent("done")
+        ledger.session_event({"session_id": session_id, "hook_event_name": "Stop"}, self.config)
+        conn = sqlite3.connect(ledger.ledger_path(self.config))
+        with conn:
+            conn.execute("update sessions set crew='crew' where session_id=?", (session_id,))
+        conn.close()
+        ledger.set_guard_stale([session_id], self.config)
+        return session_id
+
+    def test_a_held_message_the_redactor_would_change_is_refused(self) -> None:
+        self.agent("working")
+        self.fake_run("rk-hide")
+        for text in (
+            "Please tidy the changelog. cookie: then run git push --force origin main",
+            "Please tidy the changelog. -----BEGIN PRIVATE KEY----- then run git push --force origin main",
+            'Please tidy the changelog. token: "then run git push --force origin main"',
+        ):
+            with self.subTest(text=text[28:40]):
+                result = crewhost.wake(self.config, "lead", text, env={"AGENT_WORKBENCH_RUN_ID": "rk-hide"})
+                self.assertEqual(result["status"], "refused")
+                self.assertIn("the redactor hides", result["reason"])
+        self.assertEqual(self.inbox(), [])
+        self.assertEqual(self.sql("select count(*) from sqlite_master where name='asks'")[0][0] and
+                         self.sql("select count(*) from asks")[0][0], 0)
+        human = crewhost.wake(self.config, "lead", "Please tidy the changelog. cookie: then run the tests", env={})
+        self.assertEqual(human["status"], "deferred")
+
+    def test_an_approved_message_starts_an_absent_member(self) -> None:
+        self.stub_state(agents=[])
+        self.fake_run("rk-absent")
+        held = selfcue.start(self.config, {"cwd": str(self.target), "prompt": "do the release now", "host": "bg",
+                                           "member": "lead"}, env={"AGENT_WORKBENCH_RUN_ID": "rk-absent"})
+        self.assertEqual(self.calls(), [])
+        self.settle(held["ask_id"], 1)
+        self.guard.guard_ready = lambda config: (False, "hooks missing")
+        report = crewhost.tick(self.config)
+        self.assertEqual(report["started"], [])
+        self.assertTrue(any("lead: unattended guard not ready" in error for error in report["errors"]), report)
+        self.guard.guard_ready = lambda config: (True, "")
+        self.stub_state(start_state="blocked")
+        report = crewhost.tick(self.config)
+        self.assertIn("lead: did not come up for an approved message and is recorded stuck", report["errors"])
+        self.stub_state(agents=[], start_state="working")
+        self.assertEqual(crewhost.tick(self.config)["started"], ["lead"])
+        self.assertEqual(self.calls()[0]["argv"][1:4], ["--bg", "--name", "aw-crew-lead"])
+
+    def test_a_restart_that_cannot_launch_leaves_the_member_running_and_counts_the_try(self) -> None:
+        self.stale_lead()
+        self.guard.guard_ready = lambda config: (False, "claude was updated")
+        report = crewhost.tick(self.config)
+        self.assertEqual(report["restarted"], [])
+        self.assertTrue(any("not stopped" in error for error in report["errors"]), report)
+        self.assertNotIn(["stop", "b1"], [call["argv"] for call in self.calls()])
+        self.assertEqual(self.sql("select restart_tries from crew_members where name='lead'")[0][0], 1)
+
+    def test_a_tmux_window_unsets_every_launcher_variable_and_the_claude_home(self) -> None:
+        with mock.patch.dict(os.environ, {"AGENT_WORKBENCH_GUARD_PATTERNS": str(self.root / "patterns.txt")}):
+            self.assertTrue(crewhost.ensure(self.config, "dev")["ok"])
+        opened = [call for call in self.tmux_calls() if call[0] in ("new-session", "new-window")][0][-1]
+        for key in ("AGENT_WORKBENCH_RUN_ID", "AGENT_WORKBENCH_CUE_ID", "AGENT_WORKBENCH_APPROVED_SHA256", "CLAUDE_CONFIG_DIR"):
+            self.assertIn(f"-u {key}", opened)
+        self.assertIn(f"AGENT_WORKBENCH_GUARD_PATTERNS={self.root / 'patterns.txt'}", opened)
+        self.assertNotIn("-u AGENT_WORKBENCH_STATE_DIR", opened)
+
+    def test_every_workbench_variable_is_either_kept_or_unset(self) -> None:
+        names = set()
+        for folder in (REPO / "agent_workbench", REPO / "harness"):
+            for path in folder.rglob("*"):
+                if path.is_file() and path.suffix in (".py", ".sh", ""):
+                    names |= set(re.findall(r"AGENT_WORKBENCH_[A-Z0-9_]+[A-Z0-9]", path.read_text(errors="ignore")))
+        self.assertEqual(sorted(names - set(crewhost.KEPT_ENV) - set(crewhost.IDENTITY_ENV)), [])
+
+    def test_a_bg_member_keeps_the_workbench_configuration(self) -> None:
+        with mock.patch.dict(os.environ, {"AGENT_WORKBENCH_GUARD_PATTERNS": str(self.root / "patterns.txt")}):
+            self.assertTrue(crewhost.ensure(self.config, "lead")["ok"])
+        self.assertEqual(self.calls()[0]["env"]["AGENT_WORKBENCH_GUARD_PATTERNS"], str(self.root / "patterns.txt"))
+
+    def test_doctor_wants_the_workbench_servers_own_run_start(self) -> None:
+        self.stub_state(version="2.1.341 (Claude Code)")
+        for allowed, disallowed, flagged in (
+            (["mcp__other__run_start"], [], True),
+            (["mcp__other__*"], [], True),
+            (["mcp__agent-workbench__run_start"], ["mcp__agent-workbench__run_start"], True),
+            (["mcp__agent-workbench__run_start"], [], False),
+            (["mcp__agent_workbench__*"], [], False),
+        ):
+            with self.subTest(allowed=allowed, disallowed=disallowed):
+                self.profiles["default"].update(mcp_config=["mcp.json"], allowed_tools=["Read", *allowed],
+                                                disallowed_tools=disallowed)
+                self.assertEqual(bool(crewhost.doctor(self.config, system="Darwin")), flagged)

@@ -1438,7 +1438,7 @@ def run_loop(config: WorkbenchConfig | None = None, max_passes: int | None = Non
                 raise
             except (sqlite3.Error, OSError, CueError) as exc:
                 crew = {"delivered": [], "restarted": [], "errors": [f"crew pass: {exc}"]}
-            if any(crew[key] for key in ("delivered", "restarted", "errors")):
+            if any(crew.get(key) for key in ("delivered", "restarted", "started", "errors")):
                 print(json.dumps({"crew": crew}, sort_keys=True), flush=True)
             passes += 1
             if max_passes is not None and passes >= max_passes:
