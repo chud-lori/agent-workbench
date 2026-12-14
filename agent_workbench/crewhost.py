@@ -24,6 +24,7 @@ from typing import Any, Literal, Protocol
 
 from . import cues, ledger
 from .config import WorkbenchConfig, default_config
+from .redaction import redact
 
 MEMBER_ENV = "AGENT_WORKBENCH_MEMBER"
 HOSTS = ("bg", "tmux")
@@ -56,7 +57,19 @@ MEMBER_APPLIED = (
 CLAIM_STALE_S = 300
 # Environment a member must not inherit: the launcher's own run identity and anything that skips hooks.
 DROPPED_ENV = ("CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_SAFE_MODE")
-KEPT_ENV = ("AGENT_WORKBENCH_STATE_DIR",)
+# The workbench's own configuration, which a member's hooks read; every other workbench variable names a launcher.
+KEPT_ENV = (
+    "AGENT_WORKBENCH_STATE_DIR", "AGENT_WORKBENCH_GUARD_PATTERNS", "AGENT_WORKBENCH_CLAUDE_HOME", "AGENT_WORKBENCH_CLAUDE_BIN",
+    "AGENT_WORKBENCH_CODEX_HOME", "AGENT_WORKBENCH_INDEX_ROOTS", "AGENT_WORKBENCH_REPO_ROOT", "AGENT_WORKBENCH_PROJECTS_ROOT",
+    "AGENT_WORKBENCH_WORK_MCP_ROOT",
+)
+# Every launcher and run identity variable the workbench sets, unset in a tmux window whatever the tmux server holds.
+IDENTITY_ENV = (
+    "AGENT_WORKBENCH_APPROVED_SHA256", "AGENT_WORKBENCH_CHAIN_ID", "AGENT_WORKBENCH_CREW", "AGENT_WORKBENCH_CUE_DEPTH",
+    "AGENT_WORKBENCH_CUE_ID", "AGENT_WORKBENCH_ENGINE", "AGENT_WORKBENCH_HOST_KIND", "AGENT_WORKBENCH_MEMBER",
+    "AGENT_WORKBENCH_PROBE_FILE", "AGENT_WORKBENCH_PROFILE", "AGENT_WORKBENCH_PROFILE_VERSION", "AGENT_WORKBENCH_ROLE",
+    "AGENT_WORKBENCH_RUN_ID", "AGENT_WORKBENCH_STARTED_BY", "AGENT_WORKBENCH_UNATTENDED",
+)
 # What a tmux screen can show that no hook reports. Matched by name only; the screen text is never kept.
 SCREEN_PATTERNS = {
     "trust dialog": re.compile(r"trust (the files in )?this folder", re.I),
@@ -434,9 +447,13 @@ class BackgroundHost(_Host):
             return False, f"claude --resume --bg refused: {(out.stderr or out.stdout).strip()[:200]}"
         return True, "resumed in the background"
 
-    def _start(self, member: dict[str, Any], profile: dict[str, Any]) -> None:
+    def _launch(self, member: dict[str, Any], profile: dict[str, Any]) -> tuple[list[str], dict[str, str]]:
         argv = launch_argv(self.config, member, [self.claude, member["prompt"], "--bg", "--name", session_name(member)], profile)
-        out = _cli(argv, env=member_env(self.config, member, member["profile"]), cwd=member["cwd"])
+        return argv, member_env(self.config, member, member["profile"])
+
+    def _start(self, member: dict[str, Any], profile: dict[str, Any], launch: tuple[list[str], dict[str, str]] | None = None) -> None:
+        argv, env = launch or self._launch(member, profile)
+        out = _cli(argv, env=env, cwd=member["cwd"])
         if out.returncode != 0:
             raise CrewError(f"claude --bg failed for {member['name']}: {(out.stderr or out.stdout).strip()[:200]}")
         self._started(member, None, None)
@@ -445,12 +462,17 @@ class BackgroundHost(_Host):
         handle = self._row(member).get("handle")
         if not handle:
             return False, f"no background id recorded for {member['name']}"
+        # Built before the stop, so a guard that is not ready leaves the member running and the try is counted.
+        try:
+            launch = self._launch(member, profile)
+        except CrewError as exc:
+            return False, f"not stopped, since it could not be launched again: {exc}"
         # `claude respawn` names no flags or environment it keeps, so the member is stopped and launched afresh.
         out = _cli([self.claude, "stop", handle])
         if out.returncode != 0:
             return False, f"claude stop failed: {(out.stderr or out.stdout).strip()[:200]}"
         try:
-            self._start(member, profile)
+            self._start(member, profile, launch)
         except CrewError as exc:
             return False, f"stopped, then could not start again: {exc}"
         return True, "stopped and started again under its profile"
@@ -499,13 +521,14 @@ class TmuxHost(_Host):
 
     def _command(self, member: dict[str, Any], profile: dict[str, Any], argv: list[str]) -> str:
         """One shell-quoted command, so every tmux version runs it the same way, with the member's identity set."""
+        home = _claude_home(self.config, {})
         identity = {
-            **_identity(member, member["profile"]), **{key: os.environ[key] for key in KEPT_ENV if key in os.environ},
-            **_claude_home(self.config, os.environ),
+            **_identity(member, member["profile"]), **{key: os.environ[key] for key in KEPT_ENV if key in os.environ}, **home,
         }
-        # A tmux server keeps the environment of whoever started it, so a run's identity may sit in every window.
-        workbench = {key for key in os.environ if key.startswith("AGENT_WORKBENCH_")} | set(cues.RUN_ENV.values())
-        unset = [part for key in (*DROPPED_ENV, *sorted(workbench - set(identity))) for part in ("-u", key)]
+        # A window starts from the tmux server's environment, which may be a run's or hold another Claude home.
+        workbench = {key for key in os.environ if key.startswith("AGENT_WORKBENCH_")} | set(IDENTITY_ENV)
+        dropped = (*DROPPED_ENV, *([] if home else ["CLAUDE_CONFIG_DIR"]), *sorted(workbench - set(identity) - set(KEPT_ENV)))
+        unset = [part for key in dropped for part in ("-u", key)]
         capped = cues._memory_capped(argv, profile, self.st)
         return shlex.join(["env", *unset, *(f"{key}={value}" for key, value in identity.items()), *capped])
 
@@ -727,6 +750,9 @@ def _hold(
         if sent[1]:
             raise CrewError(f"chain {chain} already sent this text to {member['name']}; a repeat would loop")
         held = who["run_id"] is not None and selfcue._trust(None, who) == "external"
+        if held and redact(text) != text:
+            raise CrewError("the text holds a shape the redactor hides, such as a header, key or token, so the ask could not "
+                            "show the human what would be sent; send it without that part")
         inbox_id = conn.execute(
             "insert into inbox(member, text, from_run, started_by, created_at, chain_id, depth, delivered_at, delivered_via) "
             "values(?,?,?,?,?,?,?,?,?)",
@@ -744,8 +770,6 @@ def _hold(
 
 def _file_hold(config: WorkbenchConfig, name: str, inbox_id: int, text: str, chain: str, run_id: str | None) -> int:
     """File the ask a held row waits on, after its insert committed; with no answer the row is never delivered."""
-    from .redaction import redact
-
     guard = cues._unattended()
     action = {"tool": "crew_wake", "member": name, "inbox_id": inbox_id, "text_sha256": cues._hash(text)}
     ask_id = guard.file_ask(
@@ -968,7 +992,7 @@ def tick(config: WorkbenchConfig | None = None) -> dict[str, Any]:
     """
     config = config or default_config()
     st = cues.settings(config)
-    report: dict[str, Any] = {"observed": {}, "delivered": [], "restarted": [], "paused": [], "errors": []}
+    report: dict[str, Any] = {"observed": {}, "delivered": [], "restarted": [], "started": [], "paused": [], "errors": []}
     if st["mode"] != "server":
         return report
     declared, report["errors"] = members(config)
@@ -985,6 +1009,15 @@ def tick(config: WorkbenchConfig | None = None) -> dict[str, Any]:
             _unconfirmed(config, st, name)
             if _paused(config, name):
                 report["paused"].append(name)
+                continue
+            if state == "absent" and _rows(
+                config, "select 1 from inbox where member=? and delivered_at is null and ask_id is not null limit 1", (name,)
+            ):
+                # An approved held message was the only reason to run it, and run_start launched nothing while it was held.
+                if host.ensure(member, _profile(config, member)):
+                    report["started"].append(name)
+                else:
+                    report["errors"].append(f"{name}: did not come up for an approved message and is recorded stuck")
                 continue
             if state != "idle":
                 continue
@@ -1210,8 +1243,10 @@ def _lead_problems(config: WorkbenchConfig, name: str, member: dict[str, Any]) -
         profile = _profile(config, member)
     except CrewError as exc:
         return [f"lead {name}: {exc}"]
-    wakes = any(re.fullmatch(r"mcp__[\w-]+__(run_start|\*)", tool) for tool in profile["allowed_tools"])
-    if profile.get("mcp_config") and wakes and "mcp__*" not in profile.get("disallowed_tools", []):
+    workbench = r"mcp__agent[-_]workbench__(run_start|\*)"
+    wakes = any(re.fullmatch(workbench, tool) for tool in profile["allowed_tools"])
+    denied = any(tool == "mcp__*" or re.fullmatch(workbench, tool) for tool in profile.get("disallowed_tools", []))
+    if profile.get("mcp_config") and wakes and not denied:
         return []
     return [f"lead {name} runs on profile {member['profile']!r}, which has no workbench MCP server with run_start allowed, "
             "so it cannot wake a member"]
