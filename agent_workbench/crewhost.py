@@ -527,7 +527,10 @@ class TmuxHost(_Host):
         }
         # A window starts from the tmux server's environment, which may be a run's or hold another Claude home.
         workbench = {key for key in os.environ if key.startswith("AGENT_WORKBENCH_")} | set(IDENTITY_ENV)
-        dropped = (*DROPPED_ENV, *([] if home else ["CLAUDE_CONFIG_DIR"]), *sorted(workbench - set(identity) - set(KEPT_ENV)))
+        dropped = (
+            *DROPPED_ENV, *([] if home else ["CLAUDE_CONFIG_DIR"]), *sorted(workbench - set(identity) - set(KEPT_ENV)),
+            *(key for key in KEPT_ENV if key not in identity),
+        )
         unset = [part for key in dropped for part in ("-u", key)]
         capped = cues._memory_capped(argv, profile, self.st)
         return shlex.join(["env", *unset, *(f"{key}={value}" for key, value in identity.items()), *capped])
@@ -975,8 +978,8 @@ def _unconfirmed(config: WorkbenchConfig, st: dict[str, Any], name: str) -> None
 def inbox_text(name: str, rows: list[Any]) -> str:
     lines = [f"[agent-workbench crew] {len(rows)} message(s) for {name} from the inbox:"]
     for row in rows:
-        label = f" ({row['started_by']})" if row["started_by"] else ""
-        source = f"run {row['from_run']}{label}" if row["from_run"] else row["started_by"] or "the crew"
+        # A run's label is its own word and was never in the ask a human approved, so only the run key is shown.
+        source = f"run {row['from_run']}" if row["from_run"] else row["started_by"] or "the crew"
         lines.append(f"- from {source}: {row['text']}")
     return "\n".join(lines)
 
@@ -1010,14 +1013,8 @@ def tick(config: WorkbenchConfig | None = None) -> dict[str, Any]:
             if _paused(config, name):
                 report["paused"].append(name)
                 continue
-            if state == "absent" and _rows(
-                config, "select 1 from inbox where member=? and delivered_at is null and ask_id is not null limit 1", (name,)
-            ):
-                # An approved held message was the only reason to run it, and run_start launched nothing while it was held.
-                if host.ensure(member, _profile(config, member)):
-                    report["started"].append(name)
-                else:
-                    report["errors"].append(f"{name}: did not come up for an approved message and is recorded stuck")
+            if state == "absent" and _approved_waiting(config, name):
+                _start_for_approved(config, st, host, member, report)
                 continue
             if state != "idle":
                 continue
@@ -1029,6 +1026,41 @@ def tick(config: WorkbenchConfig | None = None) -> dict[str, Any]:
         except (CrewError, OSError, subprocess.SubprocessError, sqlite3.Error) as exc:
             report["errors"].append(f"{name}: {exc}")
     return report
+
+
+def _approved_waiting(config: WorkbenchConfig, name: str) -> bool:
+    """Whether an approved held message waits for this member outside a paused chain."""
+    scopes = _scopes(config)
+    rows = _rows(config, "select chain_id from inbox where member=? and delivered_at is null and ask_id is not null", (name,))
+    return any(f"chain:{row['chain_id']}" not in scopes for row in rows)
+
+
+def _start_for_approved(
+    config: WorkbenchConfig, st: dict[str, Any], host: _Host, member: dict[str, Any], report: dict[str, Any]
+) -> None:
+    """Start an absent member an approved message waits for, under the restart backoff; stuck after RESTART_ALERT_TRIES.
+
+    run_start launched nothing while the message was held, so this is the only start it gets.
+    """
+    row = host._row(member)
+    now = int(time.time())
+    name = member["name"]
+    tries = row.get("restart_tries") or 0
+    if tries >= RESTART_ALERT_TRIES:
+        return
+    if row.get("restarted_at") and now - row["restarted_at"] < RESTART_BACKOFF_S * 2 ** max(0, tries - 1):
+        return
+    try:
+        ok, why = host.ensure(member, _profile(config, member)), "it did not come up"
+    except CrewError as exc:
+        ok, why = False, str(exc)
+    _update(config, "update crew_members set restart_tries=?, restarted_at=? where name=?", (0 if ok else tries + 1, now, name))
+    if ok:
+        report["started"].append(name)
+        return
+    report["errors"].append(f"{name}: not started for an approved message: {why}")
+    if tries + 1 >= RESTART_ALERT_TRIES:
+        host._stuck(member, f"not started for an approved message after {tries + 1} tries: {why}", {})
 
 
 def _restart(
@@ -1243,7 +1275,7 @@ def _lead_problems(config: WorkbenchConfig, name: str, member: dict[str, Any]) -
         profile = _profile(config, member)
     except CrewError as exc:
         return [f"lead {name}: {exc}"]
-    workbench = r"mcp__agent[-_]workbench__(run_start|\*)"
+    workbench = r"mcp__agent[-_]workbench(__(run_start|\*))?"
     wakes = any(re.fullmatch(workbench, tool) for tool in profile["allowed_tools"])
     denied = any(tool == "mcp__*" or re.fullmatch(workbench, tool) for tool in profile.get("disallowed_tools", []))
     if profile.get("mcp_config") and wakes and not denied:
