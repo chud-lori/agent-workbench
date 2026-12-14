@@ -521,7 +521,9 @@ def main(argv: list[str] | None = None) -> int:
 
         from .model_guidance import UNATTENDED_ENV
 
-        output = hook_brief(sys.stdin.read(), config, unattended=os.environ.get(UNATTENDED_ENV) == "1")
+        # A crew member is unattended but interactive, and its launch appends no guidance, so the hook gives it.
+        unattended = os.environ.get(UNATTENDED_ENV) == "1" and not os.environ.get("AGENT_WORKBENCH_MEMBER")
+        output = hook_brief(sys.stdin.read(), config, unattended=unattended)
         if output:
             print(output)
     elif args.command == "guidance-status":

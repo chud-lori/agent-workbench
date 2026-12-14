@@ -285,10 +285,10 @@ python3 run_cli.py ask answer 13 --approve    # a guard ask: type 13 back to app
 
 ## Crew hosts (server mode only)
 
-A lead and its members run as long-lived `claude --bg` sessions or tmux windows, declared in `.state/crew/members.json` (ARCHITECTURE.md section 12). Each member is launched with its profile's permission mode, tool lists and Bash sandbox. The `-p` only limits (`max_turns`, `max_budget_usd`) do not apply to a member.
+A lead and its members run as long-lived `claude --bg` sessions or tmux windows, declared in `.state/crew/members.json` (ARCHITECTURE.md section 12). Each member is launched with its profile's permission mode, tool lists and Bash sandbox, only once the unattended guard is ready. The `-p` only limits (`max_turns`, `max_budget_usd`) do not apply to a member. A lead needs a profile of your own with the workbench MCP server, which `doctor` checks.
 
 - The members of one crew are one user's agents, so they are one trust domain. Inbox addressing stops accidental cross-delivery; it is not a boundary, and one member can read another's inbox through `crew deliver`. These checks stop accidents, not a determined member. The sandbox's `denyWrite` on `.state/` does hold: a member's shell cannot write `crew.sqlite`.
-- A wake from a cue run whose source is external waits for a human as an ask, as a held cue does.
+- Every wake from a cue run waits for a human as an ask, with the whole text shown, as a cue run's `run_start` does.
 
 ## Optional: connector sidecar
 
