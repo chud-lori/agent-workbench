@@ -161,7 +161,7 @@ TOOLS: dict[str, dict[str, Any]] = {
         },
     },
     "brain_recall": {
-        "description": "Search saved brain notes by query/project/kind; omit query to list most recent notes. Bound by when notes were stored with since/until ('yesterday', '2026-07-15', '7d'). Superseded notes are hidden unless include_superseded. Pass thread=<tag/key/keyword> for a chronological digest of every note on that storyline (superseded collapsed to stubs). Note: the brain holds durable facts, not an activity log — for what you actually did in a window, use recent_activity. More than 5 hits come back as one-line summaries (id, kind, project, title, created date) with truncated and notes_count; pass ids=[...] for full bodies. Results over ~10 KB drop whole notes and set truncated.",
+        "description": "Search saved brain notes by query/project/kind; omit query to list most recent notes. Bound by when notes were stored with since/until ('yesterday', '2026-07-15', '7d'). Superseded notes are hidden unless include_superseded. Pass thread=<tag/key/keyword> for a chronological digest of every note on that storyline (superseded collapsed to stubs). Note: the brain holds durable facts, not an activity log — for what you actually did in a window, use recent_activity. More than 5 hits come back as one-line summaries (id, kind, project, title, created date) with truncated and notes_count; pass ids=[...] for full bodies. Results over ~10 KB drop whole notes and set truncated. With since/until, window.complete is true only when every matching note came back; otherwise narrow the window.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -169,6 +169,7 @@ TOOLS: dict[str, dict[str, Any]] = {
                 "summary_only": {"type": "boolean", "description": "Force summaries (true) or full bodies (false). Default: summaries above 5 hits"},
                 "query": {"type": "string"},
                 "project": {"type": "string"},
+                "projects": {"type": "array", "items": {"type": "string"}, "description": "Only notes in any of these projects"},
                 "kind": {"type": "string"},
                 "limit": {"type": "integer"},
                 "include_resolved": {"type": "boolean"},
@@ -458,6 +459,7 @@ def _brain_recall(args: dict[str, Any]) -> dict[str, Any]:
         include_superseded=args.get("include_superseded", False),
         since=args.get("since"),
         until=args.get("until"),
+        projects=args.get("projects"),
     )
     _summarise(result, "notes", args.get("summary_only"))
     return result
@@ -522,6 +524,8 @@ def _cap_result(result: Any) -> Any:
     dropped: dict[str, int] = {}
     result["truncated"] = True
     result["dropped_items"] = dropped
+    if isinstance(result.get("window"), dict):
+        result["window"]["complete"] = False
     _add_hint(result, f"result capped at {RESULT_BYTE_CAP} bytes; narrow the query or filters to see the dropped items.")
     while _size(result) > RESULT_BYTE_CAP:
         # A list is never emptied, so one oversized item still comes back whole.

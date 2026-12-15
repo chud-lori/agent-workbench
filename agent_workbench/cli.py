@@ -94,6 +94,7 @@ def main(argv: list[str] | None = None) -> int:
     recall_cmd = sub.add_parser("recall", help="Search brain notes; omit query for recent notes")
     recall_cmd.add_argument("query", nargs="?", default=None)
     recall_cmd.add_argument("--project", default=None)
+    recall_cmd.add_argument("--projects", default=None, help="Comma-separated projects; a note in any of them matches")
     recall_cmd.add_argument("--kind", default=None)
     recall_cmd.add_argument("--limit", type=int, default=20)
     recall_cmd.add_argument("--all", action="store_true", help="Include resolved notes")
@@ -234,6 +235,7 @@ def main(argv: list[str] | None = None) -> int:
                     include_superseded=args.superseded,
                     since=args.since,
                     until=args.until,
+                    projects=[name.strip() for name in args.projects.split(",") if name.strip()] if args.projects else None,
                 )
             )
         )

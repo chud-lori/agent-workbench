@@ -105,6 +105,22 @@ class RecallWindowTests(unittest.TestCase):
             hits = brain.recall(since="2026-07-14", until="2026-07-14", limit=1, config=config)
             self.assertEqual([note["content"] for note in hits["notes"]], ["note from the fourteenth"])
 
+    def test_window_reports_whether_every_match_came_back(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._brain_with_dated_notes(tmp)
+            self.assertTrue(brain.recall(since="2026-07-15", until="2026-07-15", config=config)["window"]["complete"])
+            short = brain.recall(since="2026-07-15", until="2026-07-15", limit=1, config=config)
+            self.assertFalse(short["window"]["complete"])
+
+    def test_projects_filter_matches_any_listed_project(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._brain_with_dated_notes(tmp)
+            brain.remember("side project note", kind="note", project="hobby", config=config)
+            brain.remember("other work note", kind="note", project="work", config=config)
+            hits = brain.recall(projects=["demo", "work"], limit=50, config=config)
+            self.assertEqual({note["project"] for note in hits["notes"]}, {"demo", "work"})
+            self.assertEqual(len(hits["notes"]), 5)
+
     def test_query_and_window_compose(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             config = self._brain_with_dated_notes(tmp)

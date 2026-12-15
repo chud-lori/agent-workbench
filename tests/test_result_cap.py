@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -67,6 +68,27 @@ class RecallSummaryTests(unittest.TestCase):
         text, result = _call(self.handlers, "brain_recall", {"query": "widget", "limit": 60})
         self.assertLessEqual(len(text.encode()), mcp_server.RESULT_BYTE_CAP)
         self.assertTrue(result["truncated"])
+
+    def test_busy_day_is_flagged_incomplete_and_halves_reach_every_note(self) -> None:
+        ids = self._store(60, body_chars=100)
+        conn = brain._connect(self.config)
+        for n, note_id in enumerate(ids):
+            conn.execute("update notes set created_at=? where rowid=?", (self._epoch(f"2026-07-15 {6 + n // 4:02d}:{n % 4 * 15:02d}:00"), note_id))
+        conn.commit()
+        conn.close()
+        day = {"since": "2026-07-15", "until": "2026-07-15", "limit": 100}
+        _, whole = _call(self.handlers, "brain_recall", day)
+        self.assertFalse(whole["window"]["complete"])
+        seen: set[int] = set()
+        for since, until in (("2026-07-15T00:00:00", "2026-07-15T11:59:59"), ("2026-07-15T12:00:00", "2026-07-15T23:59:59")):
+            _, half = _call(self.handlers, "brain_recall", {**day, "since": since, "until": until})
+            self.assertTrue(half["window"]["complete"])
+            seen.update(note["id"] for note in half["notes"])
+        self.assertEqual(seen, set(ids))
+
+    @staticmethod
+    def _epoch(stamp: str) -> int:
+        return int(time.mktime(time.strptime(stamp, "%Y-%m-%d %H:%M:%S")))
 
     def test_full_text_by_id(self) -> None:
         ids = self._store(8, body_chars=2500)
