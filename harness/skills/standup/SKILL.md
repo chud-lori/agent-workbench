@@ -57,7 +57,7 @@ calendar_list_events(timeMin=<day start ISO>, timeMax=<day end ISO>)
 
 Meetings are work. A design review or an incident call belongs in **Done**. Skip declined events and solo focus blocks unless they carry real content.
 
-**Brain — decisions and analysis you recorded that day.** Required, once per day in the window. Analysis and meeting prep often leave no commit, PR, or Slack message; a note may be the only trace.
+**Brain: decisions and analysis you recorded that day.** Required, once per day in the window. Analysis and meeting prep often leave no commit, PR, or Slack message; a note may be the only trace.
 
 ```
 brain_recall(since="<day>", until="<day>", limit=50)
@@ -69,7 +69,7 @@ brain_recall(since="<day>", until="<day>", limit=50)
 
 Notes carry the *why* behind a commit and name who agreed. Fetch bodies with `brain_recall(ids=[...])` for the notes you use.
 
-**Local notes files — work that lives only on disk.** `recent_activity` sees git repos only. List notes files changed that day in the folders named by `AGENT_WORKBENCH_NOTES_DIRS` (colon-separated), or folders the user names:
+**Local notes files: work that lives only on disk.** `recent_activity` sees git repos only. List notes files changed that day in the folders named by `AGENT_WORKBENCH_NOTES_DIRS` (colon-separated), or folders the user names:
 
 ```bash
 printf '%s\n' "$AGENT_WORKBENCH_NOTES_DIRS" | tr ':' '\n' | while IFS= read -r dir; do
