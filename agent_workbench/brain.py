@@ -125,6 +125,7 @@ def recall(
     include_superseded: bool = False,
     since: str | int | None = None,
     until: str | int | None = None,
+    projects: list[str] | None = None,
 ) -> dict[str, Any]:
     """Search notes, optionally bounded to when they were stored.
 
@@ -162,6 +163,9 @@ def recall(
         if project:
             clauses.append("coalesce(project,'') = ?")
             params.append(project)
+        if projects:
+            clauses.append(f"coalesce(project,'') in ({','.join('?' * len(projects))})")
+            params.extend(projects)
         if kind:
             clauses.append("kind = ?")
             params.append(kind)
@@ -192,12 +196,12 @@ def recall(
             "notes": [_note_dict(row) for row in rows],
         }
         if since_epoch is not None or until_epoch is not None:
+            matched = conn.execute(f"select count(*) from notes {where}", tuple(params)).fetchone()[0]
             result["window"] = {
                 "since": _iso(since_epoch) if since_epoch is not None else None,
                 "until": _iso(until_epoch) if until_epoch is not None else None,
-                "matched_in_window": conn.execute(
-                    f"select count(*) from notes {where}", tuple(params)
-                ).fetchone()[0],
+                "matched_in_window": matched,
+                "complete": len(rows) == matched,
             }
         if len(rows) == limit:
             result["truncated"] = True

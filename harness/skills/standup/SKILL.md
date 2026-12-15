@@ -57,13 +57,27 @@ calendar_list_events(timeMin=<day start ISO>, timeMax=<day end ISO>)
 
 Meetings are work. A design review or an incident call belongs in **Done**. Skip declined events and solo focus blocks unless they carry real content.
 
-**Brain — decisions you already recorded that day:**
+**Brain: decisions and analysis you recorded that day.** Required, once per day in the window. Analysis and meeting prep often leave no commit, PR, or Slack message; a note may be the only trace.
 
 ```
-brain_recall(since="yesterday", until="yesterday")
+brain_recall(since="<day>", until="<day>", limit=50)
 ```
 
-Not an activity log, but notes stored that day often carry the *why* behind a commit, and name who agreed.
+- The result is complete only when `window.complete` is `true`. A bare `truncated` flag is not enough: summaries always set it, and the byte cap drops the oldest notes, so morning work goes missing first.
+- When `window.complete` is `false`, split the window in half with ISO timestamps (`since="<day>T00:00:00", until="<day>T11:59:59"`, then `since="<day>T12:00:00", until="<day>T23:59:59"`). Keep halving any part that is still incomplete. Never write the standup from an incomplete window.
+- For a work standup, pass `projects=[...]` with the work projects only, so side-project notes do not take the slots.
+
+Notes carry the *why* behind a commit and name who agreed. Fetch bodies with `brain_recall(ids=[...])` for the notes you use.
+
+**Local notes files: work that lives only on disk.** `recent_activity` sees git repos only. List notes files changed that day in the folders named by `AGENT_WORKBENCH_NOTES_DIRS` (colon-separated), or folders the user names:
+
+```bash
+printf '%s\n' "$AGENT_WORKBENCH_NOTES_DIRS" | tr ':' '\n' | while IFS= read -r dir; do
+  [ -n "$dir" ] && find "$dir" -type f -newermt "<day>" ! -newermt "<day after>" -not -path '*/.git/*'
+done
+```
+
+If the variable is unset and the user names no folder, say that notes files were not checked.
 
 ## 3. Verify before presenting
 
