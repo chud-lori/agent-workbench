@@ -380,8 +380,8 @@ def _rules_brief(config: WorkbenchConfig, session_id: str | None = None, fresh: 
 
 
 def _format_repairs(report: dict) -> str:
-    repairs = report["repairs"]
-    if not repairs:
+    repairs, manual = report["repairs"], report["manual"]
+    if not repairs and not manual:
         return "No rule has arguments swallowed into its statement."
     lines = []
     for repair in repairs:
@@ -391,10 +391,17 @@ def _format_repairs(report: dict) -> str:
                 lines.extend(_diff_lines("-", field, repair["before"][field]))
             lines.extend(_diff_lines("+", field, value))
         lines.append("")
+    for item in manual:
+        lines.append(f"rule#{item['id']} needs manual repair, left unchanged: {'; '.join(item['reasons'])}")
+    if manual:
+        lines.append("")
     if report["applied"]:
-        lines.append(f"Repaired {len(repairs)} rule(s).")
+        lines.append(f"Repaired {len(repairs)} rule(s); {len(manual)} need manual repair.")
     else:
-        lines.append(f"Dry run: {len(repairs)} rule(s) would change. Run export first, then rules-repair --apply.")
+        lines.append(
+            f"Dry run: {len(repairs)} rule(s) would change; {len(manual)} need manual repair. "
+            "Run export first, then rules-repair --apply."
+        )
     return "\n".join(lines)
 
 

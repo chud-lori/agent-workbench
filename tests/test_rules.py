@@ -400,7 +400,7 @@ class RuleInputTests(unittest.TestCase):
 
     def test_a_statement_holding_tool_call_markup_is_refused_naming_the_field(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            for tag in ("<parameter", "</statement>", "</why>"):
+            for tag in ("<parameter", "</statement>", "</why>", "</parameter>"):
                 result = rules.remember_rule(f"ask first {tag} more", config=self._config(tmp))
                 self.assertFalse(result["stored"], tag)
                 self.assertTrue(result["error"].startswith("statement "), tag)
@@ -444,8 +444,8 @@ class RulesRepairTests(unittest.TestCase):
         conn.execute("update rules set statement=? where id=?", (SWALLOWED, self.broken))
         conn.execute(
             "update rules set statement=? where id=?",
-            ('Run the suite</statement>\n<parameter name="why">CI is slow\n<parameter name="example">a newer case</example>\n'
-            '<parameter name="scope">["repo:demo"]', self.partial),
+            ('Run the suite</statement>\n<parameter name="why">CI is slow</parameter>\n<parameter name="example">a newer case</example>\n'
+            '<parameter name="scope">["repo:other"]</parameter>', self.partial),
         )
         conn.commit()
         conn.close()
@@ -512,6 +512,80 @@ class RulesRepairTests(unittest.TestCase):
         self.assertNotIn(self.broken, [rule["id"] for rule in elsewhere])
         self.assertEqual(rules.repair_rules(config=self.config)["repairs"], [])
         self.assertEqual(self._row(self.clean)["statement"], "keep commits small")
+
+
+class RulesRepairEdgeTests(unittest.TestCase):
+    """Rows the repair must not truncate, and swallowed arguments it cannot place."""
+
+    ROWS = {
+        100: ("Reject a rule whose statement contains </statement> or similar markup, and tell the user which field", "repo:x", None),
+        101: ('Always run tests first</statement>\n<parameter name="why">said so</parameter>\n'
+              '<parameter name="scope">["agent-workbench"]</parameter>', "global", None),
+        102: ('Prefer X</statement>\n<parameter name="why">w</parameter>\n'
+              '<parameter name="trigger">["deploy","release"]</parameter>', "repo:x", "old"),
+        103: ('Prefer Y</statement>\n<parameter name="why">w2</parameter>\n'
+              '<parameter name="scope">["repo:x","task:t"]</parameter>', "repo:x", None),
+        104: ('Prefer Z</statement>\n<parameter name="project">proj</parameter>\n<parameter name="why">w3</parameter>', "repo:x", None),
+        105: ('Prefer Q</parameter>\n<parameter name="why">w4</parameter>', "repo:x", None),
+        106: ('Quote <parameter name="why"> tags literally when documenting them', "repo:x", None),
+    }
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.config = WorkbenchConfig(workbench_home=Path(self.tmp.name))
+        rules.remember_rule("seed", scope=["repo:x"], config=self.config)
+        conn = rules._connect(self.config)
+        for rule_id, (statement, scope, trigger) in self.ROWS.items():
+            conn.execute(
+                "insert into rules(id, statement, scope, trigger, created_at, updated_at) values (?, ?, ?, ?, 0, 0)",
+                (rule_id, statement, scope, trigger),
+            )
+        conn.commit()
+        conn.close()
+
+    def _statement(self, rule_id: int) -> str:
+        conn = rules._connect(self.config)
+        try:
+            return conn.execute("select statement from rules where id=?", (rule_id,)).fetchone()[0]
+        finally:
+            conn.close()
+
+    def test_a_rule_that_only_mentions_markup_is_left_alone(self) -> None:
+        report = rules.repair_rules(config=self.config)
+        touched = [r["id"] for r in report["repairs"]] + [m["id"] for m in report["manual"]]
+        self.assertNotIn(100, touched)
+
+    def test_prose_that_does_not_parse_as_arguments_is_not_repaired(self) -> None:
+        report = rules.repair_rules(config=self.config)
+        self.assertNotIn(106, [r["id"] for r in report["repairs"]])
+        self.assertIn(106, [m["id"] for m in report["manual"]])
+
+    def test_arguments_that_cannot_be_placed_send_the_row_to_manual_repair(self) -> None:
+        manual = {m["id"]: " ".join(m["reasons"]) for m in rules.repair_rules(config=self.config)["manual"]}
+        self.assertIn('["agent-workbench"]', manual[101])
+        self.assertIn('["deploy","release"]', manual[102])
+        self.assertIn('["repo:x","task:t"]', manual[103])
+        self.assertIn("project", manual[104])
+
+    def test_a_swallow_opened_by_a_parameter_close_is_split_clean(self) -> None:
+        repairs = {r["id"]: r["after"] for r in rules.repair_rules(config=self.config)["repairs"]}
+        self.assertEqual(repairs, {105: {"statement": "Prefer Q", "why": "w4"}})
+
+    def test_apply_leaves_every_manual_row_unchanged(self) -> None:
+        rules.repair_rules(apply=True, config=self.config)
+        for rule_id in (100, 101, 102, 103, 104, 106):
+            self.assertEqual(self._statement(rule_id), self.ROWS[rule_id][0], rule_id)
+        self.assertEqual(self._statement(105), "Prefer Q")
+
+    def test_the_cli_dry_run_names_rows_left_for_manual_repair(self) -> None:
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out, mock.patch.object(
+            cli, "WorkbenchConfig", return_value=self.config
+        ):
+            cli.main(["rules-repair"])
+        text = out.getvalue()
+        self.assertIn("rule#103 needs manual repair, left unchanged:", text)
+        self.assertIn("Dry run: 1 rule(s) would change; 5 need manual repair.", text)
 
 
 if __name__ == "__main__":

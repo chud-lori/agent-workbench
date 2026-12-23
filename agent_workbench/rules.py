@@ -37,10 +37,11 @@ _KEY_RE = re.compile(r"^[a-z][a-z0-9_]*:[^\s]+$")
 
 STATEMENT_MAX_CHARS = 600
 # A tool call that misquotes its arguments lands why and example inside the statement.
-_SWALLOWED_MARKUP = ("<parameter", "</statement>", "</why>")
-_SWALLOWED_START = re.compile(r"</statement>|<parameter name=")
-_SWALLOWED_PARAM = re.compile(r'<parameter name="(\w+)">')
-_SWALLOWED_CLOSE = re.compile(r"(?:\s*</(?:parameter|invoke|statement|why|example|scope|trigger|source)>)+\s*$")
+_SWALLOWED_MARKUP = ("<parameter", "</parameter>", "</statement>", "</why>")
+_SWALLOWED_START = re.compile(r'(?:</(?:statement|parameter)>\s*)?<parameter name="')
+_SWALLOWED_BLOCK = re.compile(
+    r'<parameter name="(\w+)">(.*?)(?:\s*</(?:parameter|statement|why|example|scope|trigger|source)>)+(?:\s*</invoke>)?\s*', re.S
+)
 
 # scope and trigger are stored on the rule as text because that is what a human
 # reads back. These are the indexed form used to find candidates: without them
@@ -378,20 +379,23 @@ def forget_rule(rule_id: int, config: WorkbenchConfig | None = None) -> dict[str
 def repair_rules(apply: bool = False, config: WorkbenchConfig | None = None) -> dict[str, Any]:
     """Split arguments swallowed into a statement back into their own fields; writes only when apply is set.
 
-    Swallowed text is appended to a filled column rather than lost, and a
-    swallowed scope replaces the stored one only when the rule was stored global.
+    Swallowed text is appended to a filled column rather than lost. A row with
+    an argument that has no safe place, or markup that does not parse as whole
+    arguments, is left unchanged and listed under manual instead.
     """
     config = config or default_config()
     if not config.brain_path.exists():
-        return {"applied": False, "repairs": []}
+        return {"applied": False, "repairs": [], "manual": []}
     conn = _connect(config)
     conn.row_factory = sqlite3.Row
     try:
         _ensure_tables(conn)
-        repairs = []
+        repairs, manual = [], []
         for row in conn.execute("select * from rules order by id").fetchall():
-            changes = _swallowed_changes(row)
-            if changes:
+            changes, reasons = _swallowed_changes(row)
+            if reasons:
+                manual.append({"id": row["id"], "reasons": reasons})
+            elif changes:
                 repairs.append({"id": row["id"], "before": {field: row[field] for field in changes}, "after": changes})
         if apply:
             for repair in repairs:
@@ -401,32 +405,53 @@ def repair_rules(apply: bool = False, config: WorkbenchConfig | None = None) -> 
                 row = conn.execute("select scope, trigger from rules where id=?", (repair["id"],)).fetchone()
                 _reindex(conn, repair["id"], row["scope"], row["trigger"])
             conn.commit()
-        return {"applied": apply, "repairs": repairs}
+        return {"applied": apply, "repairs": repairs, "manual": manual}
     finally:
         conn.close()
 
 
-def _swallowed_changes(row: sqlite3.Row) -> dict[str, str]:
-    """The column values a swallowed statement should become, or {} when it is clean."""
+def _swallowed_changes(row: sqlite3.Row) -> tuple[dict[str, str], list[str]]:
+    """The column values a swallowed statement should become, and why it cannot be repaired automatically."""
     statement = row["statement"]
     start = _SWALLOWED_START.search(statement)
-    if not start or not statement[: start.start()].strip():
-        return {}
-    changes = {"statement": statement[: start.start()].strip()}
-    parts = _SWALLOWED_PARAM.split(statement[start.start() :])
-    for name, raw in zip(parts[1::2], parts[2::2]):
-        value = _SWALLOWED_CLOSE.sub("", raw).strip()
+    if not start:
+        return {}, []
+    head = statement[: start.start()].strip()
+    blocks, pos = [], statement.index("<parameter", start.start())
+    while pos < len(statement):
+        block = _SWALLOWED_BLOCK.match(statement, pos)
+        if not block or "<parameter" in block.group(2):
+            return {}, ["the markup does not parse as whole swallowed arguments"]
+        blocks.append((block.group(1), block.group(2).strip()))
+        pos = block.end()
+    if not head:
+        return {}, ["no statement text comes before the markup"]
+    changes, reasons = {"statement": head}, []
+    for name, value in blocks:
         if not value:
             continue
-        if name in ("why", "example", "source") and value not in (row[name] or ""):
-            changes[name] = f"{row[name]}\n{value}" if row[name] else value
-        elif name == "trigger" and not row["trigger"] and _tokens(_json_list(value)):
-            changes["trigger"] = " ".join(_tokens(_json_list(value)))
-        elif name == "scope" and row["scope"] == GLOBAL_SCOPE:
+        if name in ("why", "example", "source"):
+            if value not in (row[name] or ""):
+                changes[name] = f"{row[name]}\n{value}" if row[name] else value
+        elif name == "trigger":
+            tokens = _tokens(_json_list(value))
+            if not tokens:
+                reasons.append(f"trigger {value} has no usable words")
+            elif not row["trigger"]:
+                changes["trigger"] = " ".join(tokens)
+            elif not set(tokens) <= set(_tokens(row["trigger"])):
+                reasons.append(f"trigger {value} would replace stored trigger {row['trigger']}")
+        elif name == "scope":
             keys, bad = _normalise_scope(_json_list(value))
-            if keys and not bad:
+            if bad or not keys:
+                reasons.append(f"scope {value} is not type:value keys")
+            elif row["scope"] == GLOBAL_SCOPE:
                 changes["scope"] = " ".join(keys)
-    return changes
+            elif set(keys) != set(row["scope"].split()):
+                reasons.append(f"scope {value} would replace stored scope {row['scope']}")
+        else:
+            reasons.append(f"{name} is not a rule field")
+    return ({}, reasons) if reasons else (changes, [])
 
 
 def _json_list(value: str) -> list[str] | str:
