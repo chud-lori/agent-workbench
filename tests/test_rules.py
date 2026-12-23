@@ -528,6 +528,9 @@ class RulesRepairEdgeTests(unittest.TestCase):
         104: ('Prefer Z</statement>\n<parameter name="project">proj</parameter>\n<parameter name="why">w3</parameter>', "repo:x", None),
         105: ('Prefer Q</parameter>\n<parameter name="why">w4</parameter>', "repo:x", None),
         106: ('Quote <parameter name="why"> tags literally when documenting them', "repo:x", None),
+        107: ('Ask before deleting</statement>\n<parameter name="why">It is hard to undo</why>\n'
+              '<parameter name="example">A cache wipe lost a build</example>\n<parameter name="scope">["repo:demo"]\n', "global", None),
+        108: ('Prefer W</statement>\n<parameter name="why">unclosed in the middle\n<parameter name="example">e</example>', "repo:x", None),
     }
 
     def setUp(self) -> None:
@@ -570,11 +573,22 @@ class RulesRepairEdgeTests(unittest.TestCase):
 
     def test_a_swallow_opened_by_a_parameter_close_is_split_clean(self) -> None:
         repairs = {r["id"]: r["after"] for r in rules.repair_rules(config=self.config)["repairs"]}
-        self.assertEqual(repairs, {105: {"statement": "Prefer Q", "why": "w4"}})
+        self.assertEqual(repairs[105], {"statement": "Prefer Q", "why": "w4"})
+
+    def test_an_unclosed_last_argument_running_to_the_end_is_split(self) -> None:
+        repairs = {r["id"]: r["after"] for r in rules.repair_rules(config=self.config)["repairs"]}
+        self.assertEqual(
+            repairs[107],
+            {"statement": "Ask before deleting", "why": "It is hard to undo", "example": "A cache wipe lost a build", "scope": "repo:demo"},
+        )
+        self.assertEqual(sorted(repairs), [105, 107])
+
+    def test_an_unclosed_argument_in_the_middle_still_needs_manual_repair(self) -> None:
+        self.assertIn(108, [m["id"] for m in rules.repair_rules(config=self.config)["manual"]])
 
     def test_apply_leaves_every_manual_row_unchanged(self) -> None:
         rules.repair_rules(apply=True, config=self.config)
-        for rule_id in (100, 101, 102, 103, 104, 106):
+        for rule_id in (100, 101, 102, 103, 104, 106, 108):
             self.assertEqual(self._statement(rule_id), self.ROWS[rule_id][0], rule_id)
         self.assertEqual(self._statement(105), "Prefer Q")
 
@@ -585,7 +599,7 @@ class RulesRepairEdgeTests(unittest.TestCase):
             cli.main(["rules-repair"])
         text = out.getvalue()
         self.assertIn("rule#103 needs manual repair, left unchanged:", text)
-        self.assertIn("Dry run: 1 rule(s) would change; 5 need manual repair.", text)
+        self.assertIn("Dry run: 2 rule(s) would change; 6 need manual repair.", text)
 
 
 if __name__ == "__main__":

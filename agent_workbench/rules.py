@@ -42,6 +42,9 @@ _SWALLOWED_START = re.compile(r'(?:</(?:statement|parameter)>\s*)?<parameter nam
 _SWALLOWED_BLOCK = re.compile(
     r'<parameter name="(\w+)">(.*?)(?:\s*</(?:parameter|statement|why|example|scope|trigger|source)>)+(?:\s*</invoke>)?\s*', re.S
 )
+# The last swallowed argument often has no closing tag; accepted only after a </statement> or </parameter> opener.
+_SWALLOWED_LAST = re.compile(r'<parameter name="(\w+)">(.*?)\s*', re.S)
+_SWALLOWED_TAG = re.compile(r"</?(?:parameter|invoke|statement|why|example|scope|trigger|source)\b")
 
 # scope and trigger are stored on the rule as text because that is what a human
 # reads back. These are the indexed form used to find candidates: without them
@@ -418,9 +421,10 @@ def _swallowed_changes(row: sqlite3.Row) -> tuple[dict[str, str], list[str]]:
         return {}, []
     head = statement[: start.start()].strip()
     blocks, pos = [], statement.index("<parameter", start.start())
+    opened = pos > start.start()
     while pos < len(statement):
-        block = _SWALLOWED_BLOCK.match(statement, pos)
-        if not block or "<parameter" in block.group(2):
+        block = _SWALLOWED_BLOCK.match(statement, pos) or (opened and _SWALLOWED_LAST.fullmatch(statement, pos))
+        if not block or _SWALLOWED_TAG.search(block.group(2)):
             return {}, ["the markup does not parse as whole swallowed arguments"]
         blocks.append((block.group(1), block.group(2).strip()))
         pos = block.end()
