@@ -8,6 +8,7 @@ similarity, which is why they live in a plain table rather than the FTS one.
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 import time
@@ -33,6 +34,17 @@ FEEDBACK_OUTCOMES = ("corrected", "retire")
 # sharpens the existing rule instead of stacking a near-duplicate beside it.
 _SIMILAR_RATIO = 0.6
 _KEY_RE = re.compile(r"^[a-z][a-z0-9_]*:[^\s]+$")
+
+STATEMENT_MAX_CHARS = 600
+# A tool call that misquotes its arguments lands why and example inside the statement.
+_SWALLOWED_MARKUP = ("<parameter", "</parameter>", "</statement>", "</why>")
+_SWALLOWED_START = re.compile(r'(?:</(?:statement|parameter)>\s*)?<parameter name="')
+_SWALLOWED_BLOCK = re.compile(
+    r'<parameter name="(\w+)">(.*?)(?:\s*</(?:parameter|statement|why|example|scope|trigger|source)>)+(?:\s*</invoke>)?\s*', re.S
+)
+# The last swallowed argument often has no closing tag; accepted only after a </statement> or </parameter> opener.
+_SWALLOWED_LAST = re.compile(r'<parameter name="(\w+)">(.*?)\s*', re.S)
+_SWALLOWED_TAG = re.compile(r"</?(?:parameter|invoke|statement|why|example|scope|trigger|source)\b")
 
 # scope and trigger are stored on the rule as text because that is what a human
 # reads back. These are the indexed form used to find candidates: without them
@@ -181,6 +193,17 @@ def remember_rule(
     statement = (statement or "").strip()
     if not statement:
         return {"stored": False, "error": "statement is required"}
+    if len(statement) > STATEMENT_MAX_CHARS:
+        return {
+            "stored": False,
+            "error": f"statement is {len(statement)} chars; the limit is {STATEMENT_MAX_CHARS}. Put the reason in why and the case in example",
+        }
+    markup = [tag for tag in _SWALLOWED_MARKUP if tag in statement]
+    if markup:
+        return {
+            "stored": False,
+            "error": f"statement contains tool-call markup ({', '.join(markup)}); pass why and example as their own arguments",
+        }
     config = config or default_config()
     keys, bad = _normalise_scope(scope)
     if bad:
@@ -248,6 +271,7 @@ def rules_in_force(
     project: str | None = None,
     limit: int = 10,
     config: WorkbenchConfig | None = None,
+    record: bool = True,
 ) -> dict[str, Any]:
     """The rules that govern the active context, most specific first.
 
@@ -280,7 +304,8 @@ def rules_in_force(
             scored.append((_specificity(keys), _rule_dict(row, scope_hit=scope_hit, trigger_hit=trigger_hit)))
         scored.sort(key=lambda pair: (pair[0], pair[1].get("updated_at") or 0), reverse=True)
         chosen = [rule for _, rule in scored[:limit]]
-        _record_surfaced(conn, [rule["id"] for rule in chosen])
+        if record:
+            _record_surfaced(conn, [rule["id"] for rule in chosen])
         result: dict[str, Any] = {"active_context": active, "rules": chosen}
         if chosen:
             # Every rule returned is in force; they govern different things. The
@@ -352,6 +377,94 @@ def forget_rule(rule_id: int, config: WorkbenchConfig | None = None) -> dict[str
         return {"id": rule_id, "matched": True, "statement": row[0], "scope": row[1]}
     finally:
         conn.close()
+
+
+def repair_rules(apply: bool = False, config: WorkbenchConfig | None = None) -> dict[str, Any]:
+    """Split arguments swallowed into a statement back into their own fields; writes only when apply is set.
+
+    Swallowed text is appended to a filled column rather than lost. A row with
+    an argument that has no safe place, or markup that does not parse as whole
+    arguments, is left unchanged and listed under manual instead.
+    """
+    config = config or default_config()
+    if not config.brain_path.exists():
+        return {"applied": False, "repairs": [], "manual": []}
+    conn = _connect(config)
+    conn.row_factory = sqlite3.Row
+    try:
+        _ensure_tables(conn)
+        repairs, manual = [], []
+        for row in conn.execute("select * from rules order by id").fetchall():
+            changes, reasons = _swallowed_changes(row)
+            if reasons:
+                manual.append({"id": row["id"], "reasons": reasons})
+            elif changes:
+                repairs.append({"id": row["id"], "before": {field: row[field] for field in changes}, "after": changes})
+        if apply:
+            for repair in repairs:
+                after = repair["after"]
+                assignments = ", ".join(f"{field}=?" for field in after)
+                conn.execute(f"update rules set {assignments} where id=?", (*after.values(), repair["id"]))
+                row = conn.execute("select scope, trigger from rules where id=?", (repair["id"],)).fetchone()
+                _reindex(conn, repair["id"], row["scope"], row["trigger"])
+            conn.commit()
+        return {"applied": apply, "repairs": repairs, "manual": manual}
+    finally:
+        conn.close()
+
+
+def _swallowed_changes(row: sqlite3.Row) -> tuple[dict[str, str], list[str]]:
+    """The column values a swallowed statement should become, and why it cannot be repaired automatically."""
+    statement = row["statement"]
+    start = _SWALLOWED_START.search(statement)
+    if not start:
+        return {}, []
+    head = statement[: start.start()].strip()
+    blocks, pos = [], statement.index("<parameter", start.start())
+    opened = pos > start.start()
+    while pos < len(statement):
+        block = _SWALLOWED_BLOCK.match(statement, pos) or (opened and _SWALLOWED_LAST.fullmatch(statement, pos))
+        if not block or _SWALLOWED_TAG.search(block.group(2)):
+            return {}, ["the markup does not parse as whole swallowed arguments"]
+        blocks.append((block.group(1), block.group(2).strip()))
+        pos = block.end()
+    if not head:
+        return {}, ["no statement text comes before the markup"]
+    changes, reasons = {"statement": head}, []
+    for name, value in blocks:
+        if not value:
+            continue
+        if name in ("why", "example", "source"):
+            if value not in (row[name] or ""):
+                changes[name] = f"{row[name]}\n{value}" if row[name] else value
+        elif name == "trigger":
+            tokens = _tokens(_json_list(value))
+            if not tokens:
+                reasons.append(f"trigger {value} has no usable words")
+            elif not row["trigger"]:
+                changes["trigger"] = " ".join(tokens)
+            elif not set(tokens) <= set(_tokens(row["trigger"])):
+                reasons.append(f"trigger {value} would replace stored trigger {row['trigger']}")
+        elif name == "scope":
+            keys, bad = _normalise_scope(_json_list(value))
+            if bad or not keys:
+                reasons.append(f"scope {value} is not type:value keys")
+            elif row["scope"] == GLOBAL_SCOPE:
+                changes["scope"] = " ".join(keys)
+            elif set(keys) != set(row["scope"].split()):
+                reasons.append(f"scope {value} would replace stored scope {row['scope']}")
+        else:
+            reasons.append(f"{name} is not a rule field")
+    return ({}, reasons) if reasons else (changes, [])
+
+
+def _json_list(value: str) -> list[str] | str:
+    """A list argument arrives as JSON text, e.g. ["repo:x"]; anything else is taken as words."""
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        return value
+    return [str(item) for item in parsed] if isinstance(parsed, list) else value
 
 
 def context_view(key: str, config: WorkbenchConfig | None = None) -> dict[str, Any]:
@@ -452,6 +565,17 @@ def _clashes(scored: list[tuple[tuple[int, int], dict[str, Any]]]) -> list[list[
         if rivals:
             groups.append([rule["id"], *rivals])
     return groups
+
+
+def record_surfaced(rule_ids: list[int], config: WorkbenchConfig | None = None) -> None:
+    """Count an exposure for rules a caller of rules_in_force(record=False) actually showed."""
+    if not rule_ids:
+        return
+    conn = _connect(config or default_config())
+    try:
+        _record_surfaced(conn, rule_ids)
+    finally:
+        conn.close()
 
 
 def _record_surfaced(conn: sqlite3.Connection, rule_ids: list[int]) -> None:

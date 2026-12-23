@@ -227,6 +227,9 @@ Two layers, with different guarantees:
   (`.state/prompt-recall-sessions.json`, 24-hour expiry, 50 sessions max). Then
   `rules-brief` injects global rules and rules whose scope keys are all among the
   working directory's `repo:` and `branch:`; trigger words are not consulted.
+  The same sessions file records the rules shown, so each appears once until
+  `session-start.sh` sees a `compact` or `clear` and calls `rules-brief --fresh`.
+  Statements are cut to 200 characters and the block to 1,200.
 - `harness/hooks/subagent-recall.sh`, wired as `PreToolUse` (matcher `Agent`) and
   `SubagentStart`, through the `subagent-brief` CLI command. The first stashes the
   spawn prompt in `.state/spawn-prompts/` and prints nothing; the second claims it

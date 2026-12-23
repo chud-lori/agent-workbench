@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import io
+import json
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from agent_workbench import rules
+from agent_workbench import cli, rules
 from agent_workbench.config import WorkbenchConfig
 
 
@@ -372,6 +377,230 @@ class ContextualRuleTests(unittest.TestCase):
                 conn.close()
             rules.forget_rule(2, config=config)
             self.assertEqual(rules.remember_rule("third", scope=["repo:c"], config=config)["id"], 3)
+
+
+SWALLOWED = (
+    'Ask before pushing</statement>\n<parameter name="why">The branch is shared</why>\n'
+    '<parameter name="example">A push rewrote a teammate\'s commit</example>\n'
+    '<parameter name="scope">["repo:demo"]</parameter>\n<parameter name="trigger">["push"]</parameter>\n</invoke>'
+)
+REPO = Path(__file__).resolve().parents[1]
+
+
+class RuleInputTests(unittest.TestCase):
+    def _config(self, tmp: str) -> WorkbenchConfig:
+        return WorkbenchConfig(workbench_home=Path(tmp))
+
+    def test_an_overlong_statement_is_refused_naming_the_field(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = rules.remember_rule("x" * (rules.STATEMENT_MAX_CHARS + 1), config=self._config(tmp))
+            self.assertFalse(result["stored"])
+            self.assertTrue(result["error"].startswith("statement "))
+            self.assertTrue(rules.remember_rule("x" * rules.STATEMENT_MAX_CHARS, config=self._config(tmp))["stored"])
+
+    def test_a_statement_holding_tool_call_markup_is_refused_naming_the_field(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for tag in ("<parameter", "</statement>", "</why>", "</parameter>"):
+                result = rules.remember_rule(f"ask first {tag} more", config=self._config(tmp))
+                self.assertFalse(result["stored"], tag)
+                self.assertTrue(result["error"].startswith("statement "), tag)
+                self.assertIn(tag, result["error"])
+            self.assertFalse(self._config(tmp).brain_path.exists())
+
+    def test_the_cli_and_mcp_entry_points_return_the_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "AGENT_WORKBENCH_STATE_DIR": tmp}
+            out = subprocess.run(
+                ["python3", str(REPO / "run_cli.py"), "rule", "ask first</statement>"],
+                capture_output=True, text=True, env=env, timeout=30,
+            )
+            self.assertIn("statement contains tool-call markup", json.loads(out.stdout)["error"])
+            call = {
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "brain_rule_remember", "arguments": {"statement": "ask first</why>"}},
+            }
+            out = subprocess.run(
+                ["python3", str(REPO / "run_mcp.py")],
+                input=json.dumps(call) + "\n", capture_output=True, text=True, env=env, timeout=30,
+            )
+            result = json.loads(out.stdout)["result"]["structuredContent"]
+            self.assertFalse(result["stored"])
+            self.assertIn("statement contains tool-call markup", result["error"])
+
+
+class RulesRepairTests(unittest.TestCase):
+    """Rows written before input validation existed, inserted directly as they were found."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.config = WorkbenchConfig(workbench_home=Path(self.tmp.name))
+        self.clean = rules.remember_rule("keep commits small", config=self.config)["id"]
+        self.broken = rules.remember_rule("placeholder for a swallowed rule", config=self.config)["id"]
+        self.partial = rules.remember_rule(
+            "placeholder that already has an example", scope=["repo:other"], example="kept example", config=self.config
+        )["id"]
+        conn = rules._connect(self.config)
+        conn.execute("update rules set statement=? where id=?", (SWALLOWED, self.broken))
+        conn.execute(
+            "update rules set statement=? where id=?",
+            ('Run the suite</statement>\n<parameter name="why">CI is slow</parameter>\n<parameter name="example">a newer case</example>\n'
+            '<parameter name="scope">["repo:other"]</parameter>', self.partial),
+        )
+        conn.commit()
+        conn.close()
+
+    def _row(self, rule_id: int) -> dict:
+        conn = rules._connect(self.config)
+        conn.row_factory = rules.sqlite3.Row
+        try:
+            return dict(conn.execute("select * from rules where id=?", (rule_id,)).fetchone())
+        finally:
+            conn.close()
+
+    def test_a_dry_run_reports_the_split_and_changes_nothing(self) -> None:
+        before = self._row(self.broken)
+        report = rules.repair_rules(config=self.config)
+        self.assertFalse(report["applied"])
+        self.assertEqual([repair["id"] for repair in report["repairs"]], [self.broken, self.partial])
+        self.assertEqual(
+            report["repairs"][0]["after"],
+            {
+                "statement": "Ask before pushing",
+                "why": "The branch is shared",
+                "example": "A push rewrote a teammate's commit",
+                "scope": "repo:demo",
+                "trigger": "push",
+            },
+        )
+        self.assertEqual(
+            report["repairs"][1]["after"],
+            {"statement": "Run the suite", "why": "CI is slow", "example": "kept example\na newer case"},
+        )
+        self.assertEqual(self._row(self.broken), before)
+
+    def test_the_cli_dry_run_prints_a_diff(self) -> None:
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out, mock.patch.object(
+            cli, "WorkbenchConfig", return_value=self.config
+        ):
+            cli.main(["rules-repair"])
+        text = out.getvalue()
+        self.assertIn(f"rule#{self.broken}", text)
+        self.assertIn("+ statement: Ask before pushing", text)
+        self.assertIn("- scope: global", text)
+        self.assertIn('-   <parameter name="why">The branch is shared</why>', text)
+        self.assertIn("Dry run: 2 rule(s) would change", text)
+        self.assertEqual(self._row(self.broken)["statement"], SWALLOWED)
+
+    def test_apply_writes_the_split_and_reindexes_the_scope(self) -> None:
+        rules.repair_rules(apply=True, config=self.config)
+        row = self._row(self.broken)
+        self.assertEqual(row["statement"], "Ask before pushing")
+        self.assertEqual(row["scope"], "repo:demo")
+        self.assertEqual(self._row(self.partial)["example"], "kept example\na newer case")
+        self.assertEqual(self._row(self.partial)["scope"], "repo:other")
+        conn = rules._connect(self.config)
+        try:
+            keys = [r[0] for r in conn.execute("select key from rule_scope where rule_id=?", (self.broken,))]
+            tokens = [r[0] for r in conn.execute("select token from rule_trigger where rule_id=?", (self.broken,))]
+        finally:
+            conn.close()
+        self.assertEqual((keys, tokens), (["repo:demo"], ["push"]))
+        in_force = rules.rules_in_force(context=["repo:demo"], config=self.config)["rules"]
+        self.assertIn(self.broken, [rule["id"] for rule in in_force])
+        elsewhere = rules.rules_in_force(context=["repo:x"], config=self.config)["rules"]
+        self.assertNotIn(self.broken, [rule["id"] for rule in elsewhere])
+        self.assertEqual(rules.repair_rules(config=self.config)["repairs"], [])
+        self.assertEqual(self._row(self.clean)["statement"], "keep commits small")
+
+
+class RulesRepairEdgeTests(unittest.TestCase):
+    """Rows the repair must not truncate, and swallowed arguments it cannot place."""
+
+    ROWS = {
+        100: ("Reject a rule whose statement contains </statement> or similar markup, and tell the user which field", "repo:x", None),
+        101: ('Always run tests first</statement>\n<parameter name="why">said so</parameter>\n'
+              '<parameter name="scope">["agent-workbench"]</parameter>', "global", None),
+        102: ('Prefer X</statement>\n<parameter name="why">w</parameter>\n'
+              '<parameter name="trigger">["deploy","release"]</parameter>', "repo:x", "old"),
+        103: ('Prefer Y</statement>\n<parameter name="why">w2</parameter>\n'
+              '<parameter name="scope">["repo:x","task:t"]</parameter>', "repo:x", None),
+        104: ('Prefer Z</statement>\n<parameter name="project">proj</parameter>\n<parameter name="why">w3</parameter>', "repo:x", None),
+        105: ('Prefer Q</parameter>\n<parameter name="why">w4</parameter>', "repo:x", None),
+        106: ('Quote <parameter name="why"> tags literally when documenting them', "repo:x", None),
+        107: ('Ask before deleting</statement>\n<parameter name="why">It is hard to undo</why>\n'
+              '<parameter name="example">A cache wipe lost a build</example>\n<parameter name="scope">["repo:demo"]\n', "global", None),
+        108: ('Prefer W</statement>\n<parameter name="why">unclosed in the middle\n<parameter name="example">e</example>', "repo:x", None),
+    }
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.config = WorkbenchConfig(workbench_home=Path(self.tmp.name))
+        rules.remember_rule("seed", scope=["repo:x"], config=self.config)
+        conn = rules._connect(self.config)
+        for rule_id, (statement, scope, trigger) in self.ROWS.items():
+            conn.execute(
+                "insert into rules(id, statement, scope, trigger, created_at, updated_at) values (?, ?, ?, ?, 0, 0)",
+                (rule_id, statement, scope, trigger),
+            )
+        conn.commit()
+        conn.close()
+
+    def _statement(self, rule_id: int) -> str:
+        conn = rules._connect(self.config)
+        try:
+            return conn.execute("select statement from rules where id=?", (rule_id,)).fetchone()[0]
+        finally:
+            conn.close()
+
+    def test_a_rule_that_only_mentions_markup_is_left_alone(self) -> None:
+        report = rules.repair_rules(config=self.config)
+        touched = [r["id"] for r in report["repairs"]] + [m["id"] for m in report["manual"]]
+        self.assertNotIn(100, touched)
+
+    def test_prose_that_does_not_parse_as_arguments_is_not_repaired(self) -> None:
+        report = rules.repair_rules(config=self.config)
+        self.assertNotIn(106, [r["id"] for r in report["repairs"]])
+        self.assertIn(106, [m["id"] for m in report["manual"]])
+
+    def test_arguments_that_cannot_be_placed_send_the_row_to_manual_repair(self) -> None:
+        manual = {m["id"]: " ".join(m["reasons"]) for m in rules.repair_rules(config=self.config)["manual"]}
+        self.assertIn('["agent-workbench"]', manual[101])
+        self.assertIn('["deploy","release"]', manual[102])
+        self.assertIn('["repo:x","task:t"]', manual[103])
+        self.assertIn("project", manual[104])
+
+    def test_a_swallow_opened_by_a_parameter_close_is_split_clean(self) -> None:
+        repairs = {r["id"]: r["after"] for r in rules.repair_rules(config=self.config)["repairs"]}
+        self.assertEqual(repairs[105], {"statement": "Prefer Q", "why": "w4"})
+
+    def test_an_unclosed_last_argument_running_to_the_end_is_split(self) -> None:
+        repairs = {r["id"]: r["after"] for r in rules.repair_rules(config=self.config)["repairs"]}
+        self.assertEqual(
+            repairs[107],
+            {"statement": "Ask before deleting", "why": "It is hard to undo", "example": "A cache wipe lost a build", "scope": "repo:demo"},
+        )
+        self.assertEqual(sorted(repairs), [105, 107])
+
+    def test_an_unclosed_argument_in_the_middle_still_needs_manual_repair(self) -> None:
+        self.assertIn(108, [m["id"] for m in rules.repair_rules(config=self.config)["manual"]])
+
+    def test_apply_leaves_every_manual_row_unchanged(self) -> None:
+        rules.repair_rules(apply=True, config=self.config)
+        for rule_id in (100, 101, 102, 103, 104, 106, 108):
+            self.assertEqual(self._statement(rule_id), self.ROWS[rule_id][0], rule_id)
+        self.assertEqual(self._statement(105), "Prefer Q")
+
+    def test_the_cli_dry_run_names_rows_left_for_manual_repair(self) -> None:
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out, mock.patch.object(
+            cli, "WorkbenchConfig", return_value=self.config
+        ):
+            cli.main(["rules-repair"])
+        text = out.getvalue()
+        self.assertIn("rule#103 needs manual repair, left unchanged:", text)
+        self.assertIn("Dry run: 2 rule(s) would change; 6 need manual repair.", text)
+
 
 if __name__ == "__main__":
     unittest.main()

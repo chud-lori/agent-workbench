@@ -30,7 +30,7 @@ class InstallHooksTests(unittest.TestCase):
             set(cfg["hooks"]), {"SessionStart", "UserPromptSubmit", "Stop", "PreToolUse", "PostToolUse", "SubagentStart"}
         )
         session = cfg["hooks"]["SessionStart"][0]
-        self.assertEqual(session["matcher"], "startup|resume|compact")
+        self.assertEqual(session["matcher"], "startup|resume|clear|compact")
         self.assertIn("harness/hooks/session-start.sh", session["hooks"][0]["command"])
         self.assertEqual(cfg["hooks"]["PreToolUse"][0]["matcher"], "Bash")
 
@@ -69,7 +69,7 @@ class InstallHooksTests(unittest.TestCase):
             if any("session-start.sh" in h["command"] for h in e["hooks"])
         ]
         self.assertEqual(len(session_entries), 1)  # upgraded, not duplicated
-        self.assertEqual(session_entries[0]["matcher"], "startup|resume|compact")
+        self.assertEqual(session_entries[0]["matcher"], "startup|resume|clear|compact")
         # Command path re-pointed at this clone; unrelated settings untouched.
         self.assertIn(str(REPO), session_entries[0]["hooks"][0]["command"])
         self.assertEqual(cfg["other"], {"kept": True})

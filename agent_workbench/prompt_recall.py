@@ -64,21 +64,51 @@ def prompt_hits(
 
 def _unseen(hits: list[dict[str, Any]], session_id: str, config: WorkbenchConfig) -> list[dict[str, Any]]:
     """Drop hits this session already got at equal or greater strength, and record the rest."""
-    path = config.workbench_home / SESSIONS_FILE
-    now = int(time.time())
-    try:
-        stored = json.loads(path.read_text())
-        sessions = {
-            sid: entry
-            for sid, entry in stored.items()
-            if now - int(entry["at"]) < SESSION_TTL_SECONDS and isinstance(entry["notes"], dict)
-        }
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        sessions = {}
-    seen = sessions.get(session_id, {}).get("notes", {})
+    sessions = _load_sessions(config)
+    entry = sessions.setdefault(session_id, {"notes": {}})
+    seen = entry["notes"]
     fresh = [hit for hit in hits if hit["strength"] > seen.get(str(hit["id"]), 0)]
     seen.update({str(hit["id"]): hit["strength"] for hit in fresh})
-    sessions[session_id] = {"at": now, "notes": seen}
+    _save_sessions(sessions, session_id, config)
+    return fresh
+
+
+def rules_shown(session_id: str, config: WorkbenchConfig | None = None) -> set[int]:
+    """Rule ids already injected into this session since it started, compacted or cleared."""
+    entry = _load_sessions(config or default_config()).get(session_id, {})
+    return {int(rule_id) for rule_id in entry.get("rules", [])}
+
+
+def record_rules_shown(
+    session_id: str, rule_ids: list[int], config: WorkbenchConfig | None = None, replace: bool = False
+) -> None:
+    """Add rule ids to this session's shown set; replace starts the set over, as after a compaction."""
+    config = config or default_config()
+    sessions = _load_sessions(config)
+    entry = sessions.setdefault(session_id, {"notes": {}})
+    shown = set() if replace else set(entry.get("rules", []))
+    entry["rules"] = sorted(shown | set(rule_ids))
+    _save_sessions(sessions, session_id, config)
+
+
+def _load_sessions(config: WorkbenchConfig) -> dict[str, Any]:
+    now = int(time.time())
+    try:
+        stored = json.loads((config.workbench_home / SESSIONS_FILE).read_text())
+        return {
+            sid: entry
+            for sid, entry in stored.items()
+            if now - int(entry["at"]) < SESSION_TTL_SECONDS
+            and isinstance(entry["notes"], dict)
+            and isinstance(entry.get("rules", []), list)
+        }
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {}
+
+
+def _save_sessions(sessions: dict[str, Any], session_id: str, config: WorkbenchConfig) -> None:
+    path = config.workbench_home / SESSIONS_FILE
+    sessions[session_id]["at"] = int(time.time())
     newest = sorted(sessions, key=lambda sid: sessions[sid]["at"], reverse=True)[:MAX_SESSIONS]
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
@@ -86,7 +116,6 @@ def _unseen(hits: list[dict[str, Any]], session_id: str, config: WorkbenchConfig
         os.replace(tmp, path)
     except OSError:
         pass
-    return fresh
 
 
 SPAWN_DIR = "spawn-prompts"
