@@ -39,6 +39,7 @@ python3 "$WORKBENCH/run_cli.py" recall-brief "$prompt" --session "$HOOK_SESSION_
 
 # Rules match on scope only and need no threshold: a one-word prompt is
 # exactly where an unrepeated rule gets forgotten.
-python3 "$WORKBENCH/run_cli.py" rules-brief 2>/dev/null || true
+# Each rule is shown once per session; session-start.sh re-shows them after compact or clear.
+python3 "$WORKBENCH/run_cli.py" rules-brief --session "$HOOK_SESSION_ID" 2>/dev/null || true
 
 exit 0
