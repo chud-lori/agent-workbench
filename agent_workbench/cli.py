@@ -159,6 +159,8 @@ def main(argv: list[str] | None = None) -> int:
         "subagent-brief", help="Read a PreToolUse(Agent) or SubagentStart hook payload on stdin (used by the subagent hook)"
     )
 
+    sub.add_parser("skill-pack-brief", help="Read a SessionStart payload on stdin; name the installed principles pack's mode skill")
+
     repo_state_cmd = sub.add_parser("repo-state", help="Show a repo's branch/divergence vs origin/main")
     repo_state_cmd.add_argument("repo")
 
@@ -256,6 +258,14 @@ def main(argv: list[str] | None = None) -> int:
         import sys
 
         output = _subagent_brief(sys.stdin.read(), config)
+        if output:
+            print(output)
+    elif args.command == "skill-pack-brief":
+        import sys
+
+        from .skill_packs import session_brief
+
+        output = session_brief(sys.stdin.read(), config)
         if output:
             print(output)
     elif args.command == "rule":

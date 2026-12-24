@@ -155,4 +155,5 @@ PY
 fi
 remove_instructions "$HOME/.gemini/GEMINI.md"
 
+info "third-party plugins setup.sh offered (pstack, ponytail, caveman) stay installed; remove one with: claude plugin uninstall <name>@<marketplace>"
 info "done. .state/ (brain, index, guard patterns) was kept; delete it yourself if you really want it gone."
