@@ -350,12 +350,25 @@ if [ "$DO_CLAUDE" = "y" ]; then
   else
     info "node >=18 not found - skipping companion plugin offers (caveman and security-audit need it)."
   fi
-  if already_installed ponytail; then
-    info "ponytail: already installed - skipped."
+  # Installed whole from their own marketplaces; a re-run pulls each one's latest release.
+  if command -v claude >/dev/null 2>&1; then
+    for pack in "pstack|cursor-plugins|cursor/plugins|engineering principles and verified-work workflow" \
+                "ponytail|ponytail|DietrichGebert/ponytail|minimalist code generation"; do
+      IFS='|' read -r name market source what <<<"$pack"
+      if already_installed "$name"; then
+        claude plugin marketplace update "$market" >/dev/null 2>&1 \
+          && claude plugin update "$name@$market" >/dev/null 2>&1 \
+          && info "$name: already installed - updated to its latest release." \
+          || info "$name: already installed - update failed, run: claude plugin update $name@$market"
+      elif ask "Install $name ($what, github.com/$source)?" "y"; then
+        { claude plugin marketplace list 2>/dev/null | grep -q "$market" || claude plugin marketplace add "$source" >/dev/null; } \
+          && claude plugin install "$name@$market" >/dev/null \
+          && info "$name installed (restart Claude Code to load it)." \
+          || info "$name install failed - run: claude plugin marketplace add $source && claude plugin install $name@$market"
+      fi
+    done
   else
-    info "ponytail (minimalist code generation) installs from inside Claude Code - two separate prompts:"
-    info "  /plugin marketplace add DietrichGebert/ponytail"
-    info "  /plugin install ponytail@ponytail"
+    info "claude CLI not found - skipping pstack and ponytail (install them with: claude plugin install)."
   fi
 fi
 

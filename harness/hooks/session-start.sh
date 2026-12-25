@@ -23,6 +23,10 @@ if [ -n "$HOOK_SESSION_ID" ]; then
     echo "This session's id: $HOOK_SESSION_ID (pass it as session_id to brief_task)."
 fi
 
+# --- Principles pack --------------------------------------------------------
+# Its skills load only from a slash command, so point the session at its mode skill when installed.
+python3 "$WORKBENCH/run_cli.py" skill-pack-brief <<<"$HOOK_PAYLOAD" 2>/dev/null || true
+
 # --- Rules after compact or clear ---------------------------------------------
 # A compacted or cleared context lost the rules the prompt hook showed once, so show them again.
 source_pattern='"source"[[:space:]]*:[[:space:]]*"(compact|clear)"'
